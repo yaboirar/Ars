@@ -1,0 +1,152 @@
+name: Release
+on:
+  push:
+    branches: [main]
+    tags:
+      - 'v*'
+  workflow_dispatch:
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      should_release: ${{ steps.decide.outputs.should_release }}
+      version: ${{ steps.decide.outputs.version }}
+      tag: ${{ steps.decide.outputs.tag }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Get the source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check whether this version needs a release
+        id: decide
+        run: |
+          version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1 | tr -d '\r')
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            tag="${GITHUB_REF_NAME}"
+            should_release="true"
+          else
+            tag="v${version}"
+            if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+              should_release="true"
+            elif gh release view "$tag" >/dev/null 2>&1; then
+              should_release="false"
+            else
+              should_release="true"
+            fi
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "should_release=$should_release" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag version=$version should_release=$should_release"
+
+  windows:
+    needs: check
+    if: needs.check.outputs.should_release == 'true'
+    runs-on: windows-latest
+    steps:
+      - name: Get the source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: Cache Cargo builds
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: '. -> target'
+      - name: Install NSIS
+        shell: pwsh
+        run: |
+          choco install nsis -y --no-progress
+          'C:\Program Files (x86)\NSIS' | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Build Windows installer and portable ZIP
+        shell: pwsh
+        run: |
+          $version = '${{ needs.check.outputs.version }}'
+          ./installer/build.ps1
+          $stage = Join-Path $env:RUNNER_TEMP 'ars-win-zip'
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          $pkg = Join-Path $stage "Ars-v$version-windows"
+          New-Item -ItemType Directory -Path (Join-Path $pkg 'licenses') -Force | Out-Null
+          Copy-Item 'target\release\ars.exe' (Join-Path $pkg 'Ars.exe')
+          Copy-Item 'LICENSE' (Join-Path $pkg 'LICENSE')
+          Copy-Item 'README.md' (Join-Path $pkg 'README.md')
+          Copy-Item 'docs\licenses\third-party-notices.md' (Join-Path $pkg 'licenses\third-party-notices.md')
+          Copy-Item 'docs\licenses\dependency-licenses.md' (Join-Path $pkg 'licenses\dependency-licenses.md')
+          Copy-Item 'assets\fonts\allo\OFL.txt' (Join-Path $pkg 'licenses\Allo-OFL.txt')
+          Compress-Archive -Path $pkg -DestinationPath "dist\Ars-v$version-windows.zip" -CompressionLevel Optimal
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-windows
+          path: |
+            dist/*.exe
+            dist/*.zip
+          if-no-files-found: error
+
+  linux:
+    needs: check
+    if: needs.check.outputs.should_release == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Get the source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install build tools
+        run: sudo apt-get update && sudo apt-get install -y libx11-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev libegl1-mesa-dev libdbus-1-dev fonts-noto-cjk fonts-noto-core fonts-dejavu-core curl xz-utils
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: Cache Cargo builds
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: '. -> target'
+      - name: Package Linux downloads
+        run: sh installer/linux/package.sh
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-linux
+          path: |
+            dist/*.tar.gz
+            dist/*.deb
+          if-no-files-found: error
+
+  publish:
+    needs: [check, windows, linux]
+    if: needs.check.outputs.should_release == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Get the source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Download release artifacts
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Generate checksums and publish release
+        run: |
+          version="${{ needs.check.outputs.version }}"
+          tag="${{ needs.check.outputs.tag }}"
+          notes_file="${RUNNER_TEMP}/release-notes.md"
+          awk -v v="## ${version} " 'index($0, v)==1 {f=1; next} /^## / && f {exit} f' docs/changelog.md > "$notes_file"
+          if [ ! -s "$notes_file" ]; then
+            printf 'See [changelog](docs/changelog.md) for details on Ars %s.\n' "$version" > "$notes_file"
+          fi
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" * --clobber
+            gh release edit "$tag" --title "Ars $version" --notes-file "$notes_file" --latest
+          else
+            gh release create "$tag" * \
+              --title "Ars $version" \
+              --notes-file "$notes_file" \
+              --target "${GITHUB_SHA}" \
+              --latest
+          fi

@@ -1,0 +1,48 @@
+[package]
+name = "ars"
+version = "0.0.1"
+edition = "2024"
+build = "installer/build.rs"
+description = "A native video file manager with previews, custom formats, find & replace, and undo"
+license = "MIT"
+readme = "README.md"
+publish = false
+
+[dependencies]
+eframe = { version = "0.33.3", default-features = false, features = ["default_fonts", "glow", "wgpu"] }
+wgpu = { version = "27", default-features = false, features = ["dx12", "wgsl"] }
+egui_software_backend = { version = "=0.0.2", default-features = false, features = ["std"] }
+egui-winit = { version = "0.33.3", default-features = false, features = ["clipboard", "links"] }
+winit = "0.30"
+softbuffer = { version = "0.4", default-features = false }
+bytemuck = "1"
+regex = "1"
+arabic_reshaper = "0.4.2"
+unicode-bidi = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+walkdir = "2"
+rfd = "0.15"
+image = { version = "0.25", default-features = false, features = ["png"] }
+raw-window-handle = "0.6"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Security", "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Controls", "Win32_UI_Shell"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+softbuffer = { version = "0.4", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
+libc = "0.2"
+
+[build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+codegen-units = 1
+
+[workspace]
+members = ["shell", "maintenance"]
+default-members = ["."]
+resolver = "2"

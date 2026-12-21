@@ -1,0 +1,17 @@
+/target/
+/work/
+/dist/
+*.exe
+*.pdb
+*.log
+.vs/
+.idea/
+.DS_Store
+Thumbs.db
+*.pfx
+*.p12
+*.pem
+*.key
+.env
+.env.*
+/signing/

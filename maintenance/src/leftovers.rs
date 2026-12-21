@@ -1,0 +1,410 @@
+//! Ownership-based scan. No drive-wide filename matching or shared-log deletion.
+use std::{
+    ffi::OsString,
+    fs,
+    os::windows::ffi::{OsStrExt, OsStringExt},
+    path::{Path, PathBuf},
+};
+use windows_sys::Win32::{
+    Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_PATH_NOT_FOUND},
+    System::Registry::*,
+};
+fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
+    s.encode_wide().chain(Some(0)).collect()
+}
+struct Key(HKEY);
+impl Drop for Key {
+    fn drop(&mut self) {
+        unsafe {
+            RegCloseKey(self.0);
+        }
+    }
+}
+fn open(key: &str, write: bool) -> Result<Option<Key>, String> {
+    let mut handle = std::ptr::null_mut();
+    let name = wide(key.as_ref());
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            name.as_ptr(),
+            0,
+            KEY_READ | KEY_WOW64_64KEY | if write { KEY_SET_VALUE } else { 0 },
+            &mut handle,
+        )
+    };
+    if status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND {
+        return Ok(None);
+    }
+    if status != 0 {
+        return Err(format!(
+            "Cannot access Ars cleanup location {key}: Windows error {status}"
+        ));
+    }
+    Ok(Some(Key(handle)))
+}
+fn recorded_locations() -> Result<Vec<PathBuf>, String> {
+    let Some(key) = open("Software\\Ars\\InstallLocations", false)? else {
+        return Ok(vec![]);
+    };
+    let mut paths = Vec::new();
+    for index in 0..1024 {
+        let mut name = vec![0u16; 32768];
+        let mut length = name.len() as u32;
+        let status = unsafe {
+            RegEnumValueW(
+                key.0,
+                index,
+                name.as_mut_ptr(),
+                &mut length,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if status == ERROR_NO_MORE_ITEMS {
+            return Ok(paths);
+        }
+        if status != 0 {
+            return Err(format!(
+                "Cannot read installation inventory: Windows error {status}"
+            ));
+        }
+        let path = PathBuf::from(OsString::from_wide(&name[..length as usize]));
+        if !path.is_absolute() || path.components().count() < 3 {
+            return Err("Invalid recorded Ars installation folder.".into());
+        }
+        paths.push(path);
+    }
+    Err("Installation inventory exceeds the supported limit.".into())
+}
+fn remove_file(path: &Path, count: &mut usize) -> Result<(), String> {
+    if path.file_name().is_some_and(|n| {
+        let n = n.to_string_lossy().to_ascii_lowercase();
+        n == "ars-broker.exe" || n.starts_with("ars-shell-") && n.ends_with(".dll")
+    }) {
+        crate::shell_locks::unlink_image(path)?;
+        *count += 1;
+        return Ok(());
+    }
+    match fs::remove_file(path) {
+        Ok(()) => {
+            *count += 1;
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("Could not remove {}: {e}", path.display())),
+    }
+}
+fn program_leftovers(root: &Path, count: &mut usize) -> Result<(), String> {
+    let metadata = match fs::symlink_metadata(root) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.to_string()),
+    };
+    if crate::is_reparse_point(&metadata) {
+        return Err(format!(
+            "Recorded installation is a link; cleanup stopped: {}",
+            root.display()
+        ));
+    }
+    let is_real_dir = |p: &Path| {
+        fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !crate::is_reparse_point(&m))
+    };
+    let integration = root.join("Ars.Integration");
+    let assets = root.join("assets");
+    let screenshots = assets.join("screenshots");
+    if is_real_dir(&assets) && is_real_dir(&screenshots) {
+        for name in [
+            "home.png",
+            "light.png",
+            "settings.png",
+            "configuration.png",
+            "naming-rules.png",
+            "explorer-menu.png",
+            "home.jpg",
+            "linux.webp",
+        ] {
+            remove_file(&screenshots.join(name), count)?;
+        }
+        for folder in [&screenshots, &assets] {
+            match fs::remove_dir(folder) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {}
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+    }
+    let docs = root.join("docs");
+    if is_real_dir(&docs) {
+        for name in [
+            "usage.md",
+            "building.md",
+            "performance.md",
+            "signing.md",
+            "contributing.md",
+            "changelog.md",
+        ] {
+            remove_file(&docs.join(name), count)?;
+        }
+        let licenses = docs.join("licenses");
+        if is_real_dir(&licenses) {
+            for name in [
+                "third-party-notices.md",
+                "dependency-licenses.md",
+                "Allo-OFL.txt",
+            ] {
+                remove_file(&licenses.join(name), count)?;
+            }
+            match fs::remove_dir(&licenses) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {}
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        match fs::remove_dir(&docs) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    if is_real_dir(&integration) {
+        for name in ["Ars.identity.msix", "icon.png"] {
+            remove_file(&integration.join(name), count)?;
+        }
+        match fs::remove_dir(&integration) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    for entry in fs::read_dir(root).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        let owned = [
+            "ars.exe",
+            "ars-maintenance.exe",
+            "ars-broker.exe",
+            "uninstall.exe",
+            "license",
+            "readme.md",
+            "changelog.md",
+            "third_party_notices.md",
+            "dependency_licenses.md",
+            "nsis-license.txt",
+        ]
+        .contains(&name.as_str())
+            || (name.starts_with("ars-shell-") && name.ends_with(".dll"));
+        let path = entry.path();
+        if owned && fs::symlink_metadata(&path).is_ok_and(|m| !crate::is_dir_attr(&m)) {
+            remove_file(&path, count)?;
+        }
+    }
+    // A custom install folder may contain unrelated user files. Never recursively delete it.
+    match fs::remove_dir(root) {
+        Ok(()) => Ok(()),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+            ) =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+pub fn clean() -> Result<(), String> {
+    let locations = recorded_locations()?;
+    let mut count = 0;
+    println!("Scanning recorded Ars folders and app-specific Windows caches...");
+    for root in &locations {
+        program_leftovers(root, &mut count)?;
+    }
+    let mut executables: Vec<_> = locations
+        .iter()
+        .flat_map(|root| [root.join("Ars.exe"), root.join("Uninstall.exe")])
+        .collect();
+    if let Some(key) = open(
+        r"Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache",
+        false,
+    )? {
+        executables.extend(discover_cached_executables(&key)?);
+    }
+    executables.sort();
+    executables.dedup();
+    // Delete only exact executable-path values, preserving all other apps' cached entries.
+    for key_name in [
+        r"Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache",
+        r"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Compatibility Assistant\Store",
+    ] {
+        let Some(key) = open(key_name, true)? else {
+            continue;
+        };
+        for path in &executables {
+            for suffix in if key_name.ends_with("MuiCache") {
+                &[".FriendlyAppName", ".ApplicationCompany"][..]
+            } else {
+                &[""][..]
+            } {
+                let mut name = path.as_os_str().to_os_string();
+                name.push(suffix);
+                let name = wide(&name);
+                let status = unsafe { RegDeleteValueW(key.0, name.as_ptr()) };
+                if status == 0 {
+                    count += 1;
+                } else if status != ERROR_FILE_NOT_FOUND {
+                    return Err(format!(
+                        "Could not remove an Ars cache entry: Windows error {status}"
+                    ));
+                }
+            }
+        }
+    }
+    println!("Removed {count} verified leftover items.");
+    Ok(())
+}
+fn discover_cached_executables(key: &Key) -> Result<Vec<PathBuf>, String> {
+    let mut result = Vec::new();
+    let mut name = vec![0u16; 32768];
+    let mut data = vec![0u16; 32768];
+    for index in 0..65536 {
+        let mut length = name.len() as u32;
+        let mut bytes = (data.len() * 2) as u32;
+        let mut kind = 0;
+        let status = unsafe {
+            RegEnumValueW(
+                key.0,
+                index,
+                name.as_mut_ptr(),
+                &mut length,
+                std::ptr::null(),
+                &mut kind,
+                data.as_mut_ptr().cast(),
+                &mut bytes,
+            )
+        };
+        if status == ERROR_NO_MORE_ITEMS {
+            return Ok(result);
+        }
+        if status != 0 {
+            return Err(format!(
+                "Cannot finish app-cache scan: Windows error {status}"
+            ));
+        }
+        if kind != REG_SZ {
+            continue;
+        }
+        let units = (bytes as usize / 2).min(data.len());
+        let text = String::from_utf16_lossy(&data[..units])
+            .trim_end_matches('\0')
+            .to_ascii_lowercase();
+        if !["ars", "ars video manager", "ars installer"].contains(&text.as_str()) {
+            continue;
+        }
+        let count = (length as usize).min(name.len());
+        let label = String::from_utf16_lossy(&name[..count]).to_ascii_lowercase();
+        let suffix = ".friendlyappname";
+        if !label.ends_with(suffix) || count < suffix.len() {
+            continue;
+        }
+        let path = PathBuf::from(OsString::from_wide(&name[..count - suffix.len()]));
+        if path.is_absolute()
+            && path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+        {
+            result.push(path);
+        }
+    }
+    Err("App-cache scan exceeds the supported entry limit.".into())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn old_install_scan_preserves_unrelated_files() {
+        let root = std::env::temp_dir().join(format!("ars-leftover-scan-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("Ars.exe"), b"app").unwrap();
+        fs::write(root.join("ars-shell-012345abcdef.dll"), b"old component").unwrap();
+        fs::write(root.join("My video.mkv"), b"video").unwrap();
+        let screenshots = root.join("assets/screenshots");
+        fs::create_dir_all(&screenshots).unwrap();
+        for name in ["home.jpg", "explorer-menu.png", "linux.webp", "Keep.png"] {
+            fs::write(screenshots.join(name), b"fixture").unwrap();
+        }
+        fs::create_dir_all(root.join("docs")).unwrap();
+        fs::write(root.join("docs/performance.md"), b"report").unwrap();
+        fs::write(root.join("docs/Keep.md"), b"unrelated").unwrap();
+        fs::write(root.join("docs/changelog.md"), b"changelog").unwrap();
+        fs::create_dir_all(root.join("docs/licenses")).unwrap();
+        fs::write(
+            root.join("docs/licenses/dependency-licenses.md"),
+            b"licenses",
+        )
+        .unwrap();
+        fs::write(root.join("docs/licenses/Keep.txt"), b"unrelated").unwrap();
+        let mut count = 0;
+        program_leftovers(&root, &mut count).unwrap();
+        assert_eq!(count, 8);
+        assert!(!screenshots.join("linux.webp").exists());
+        assert!(!root.join("docs/licenses/dependency-licenses.md").exists());
+        assert!(!root.join("docs/changelog.md").exists());
+        assert!(root.join("docs/licenses/Keep.txt").is_file());
+        assert!(root.join("docs/Keep.md").is_file());
+        assert!(screenshots.join("Keep.png").is_file());
+        assert!(root.join("My video.mkv").is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn leftover_scan_refuses_junction_root_and_skips_junction_subdir() {
+        use std::os::windows::process::CommandExt;
+        let base =
+            std::env::temp_dir().join(format!("ars-leftover-junction-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("install");
+        let target = base.join("target");
+        let junction_root = base.join("install-link");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        let target_doc = target.join("changelog.md");
+        fs::write(&target_doc, b"unrelated").unwrap();
+        let cmd = std::env::var_os("SystemRoot")
+            .map(|r| PathBuf::from(r).join("System32").join("cmd.exe"))
+            .unwrap_or_else(|| PathBuf::from("cmd.exe"));
+        let docs_link = root.join("docs");
+        let s1 = std::process::Command::new(&cmd)
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &docs_link.to_string_lossy(),
+                &target.to_string_lossy(),
+            ])
+            .creation_flags(0x08000000)
+            .status()
+            .unwrap();
+        assert!(s1.success());
+        let s2 = std::process::Command::new(&cmd)
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction_root.to_string_lossy(),
+                &target.to_string_lossy(),
+            ])
+            .creation_flags(0x08000000)
+            .status()
+            .unwrap();
+        assert!(s2.success());
+        let mut count = 0;
+        assert!(program_leftovers(&junction_root, &mut count).is_err());
+        program_leftovers(&root, &mut count).unwrap();
+        assert_eq!(count, 0);
+        assert!(target_doc.is_file());
+        fs::remove_dir(&docs_link).unwrap();
+        fs::remove_dir(&junction_root).unwrap();
+        fs::remove_dir_all(base).unwrap();
+    }
+}
