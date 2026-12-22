@@ -37,8 +37,16 @@ pub(super) struct ExpectedOutput {
     pub min_size_if_no_duration: Option<u64>,
 }
 
+/// Puts a packet right after the one before it when its time stands still or jumps back. Every other
+/// packet keeps its exact time, so a healthy file keeps its timing.
+const EVEN_TIMING: &str = "setts=\
+dts='if(eq(DTS,NOPTS)+gt(DTS,PREV_OUTDTS),DTS,PREV_OUTDTS+max(PREV_OUTDURATION,1))':\
+pts='if(eq(PTS,NOPTS)+eq(DTS,NOPTS)+gt(DTS,PREV_OUTDTS),PTS,\
+if(gt(PTS,PREV_OUTDTS),max(PTS,PREV_OUTDTS+max(PREV_OUTDURATION,1)),\
+PTS-DTS+PREV_OUTDTS+max(PREV_OUTDURATION,1)))'";
+
 /// Track selection and codec options shared by Change Format and Fix.
-fn push_plan_args(args: &mut Vec<OsString>, plan: &RemuxPlan) {
+fn push_plan_args(args: &mut Vec<OsString>, plan: &RemuxPlan, even_timing: bool) {
     args.push(OsString::from("-map"));
     args.push(OsString::from("0"));
     for (stream, action) in &plan.stream_actions {
@@ -49,6 +57,12 @@ fn push_plan_args(args: &mut Vec<OsString>, plan: &RemuxPlan) {
     }
     args.push(OsString::from("-c"));
     args.push(OsString::from("copy"));
+    if even_timing {
+        for tracks in ["-bsf:v", "-bsf:a"] {
+            args.push(OsString::from(tracks));
+            args.push(OsString::from(EVEN_TIMING));
+        }
+    }
 
     let mut video = 0usize;
     let mut subtitles = 0usize;
@@ -63,7 +77,12 @@ fn push_plan_args(args: &mut Vec<OsString>, plan: &RemuxPlan) {
                 // MKV and MP4 store H.264 in a form AVI cannot read back.
                 if plan.target == TargetContainer::Avi && codec == "h264" {
                     args.push(OsString::from(format!("-bsf:v:{video}")));
-                    args.push(OsString::from("h264_mp4toannexb"));
+                    // This replaces the option above for this track, so it has to do both.
+                    args.push(OsString::from(if even_timing {
+                        format!("h264_mp4toannexb,{EVEN_TIMING}")
+                    } else {
+                        "h264_mp4toannexb".into()
+                    }));
                 }
                 video += 1;
             }
@@ -348,12 +367,20 @@ fn cannot_open_message(stderr: &str) -> &'static str {
     }
 }
 
-/// Whether a line of the deep scan is about timing, which a new container puts right.
+/// Whether a line of the deep scan is about timing, which Fix puts right.
 fn is_timing_error(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
-    ["timestamp", "non-monotonous dts", "pts", "moov", "seek"]
-        .iter()
-        .any(|word| lower.contains(word))
+    // FFmpeg has written "non monotonically", "non-monotonic" and "non-monotonous" over the years.
+    [
+        "timestamp",
+        "non monoton",
+        "non-monoton",
+        "pts",
+        "moov",
+        "seek",
+    ]
+    .iter()
+    .any(|word| lower.contains(word))
 }
 
 pub struct FfmpegBackend {
@@ -611,7 +638,7 @@ impl MediaBackend for FfmpegBackend {
         push_input_whitelists(&mut args);
         args.push(OsString::from("-i"));
         args.push(ffmpeg_file_arg(&req.source));
-        push_plan_args(&mut args, &req.plan);
+        push_plan_args(&mut args, &req.plan, false);
         args.push(ffmpeg_file_arg(&temp));
 
         on_progress(JobProgress {
@@ -783,6 +810,11 @@ impl MediaBackend for FfmpegBackend {
             push_input_whitelists(&mut args);
             args.push(OsString::from("-i"));
             args.push(ffmpeg_file_arg(path));
+            // FFmpeg counts in whole frames otherwise, and then reports every healthy video whose
+            // frames are not evenly spaced, such as one from a phone. Sound has no such problem,
+            // and its shortest frames do not fit the times MKV can store.
+            args.push(OsString::from("-enc_time_base:v"));
+            args.push(OsString::from("demux"));
             args.push(OsString::from("-f"));
             args.push(OsString::from("null"));
             args.push(OsString::from("-"));
@@ -796,7 +828,9 @@ impl MediaBackend for FfmpegBackend {
             let mut timing_errors = false;
             let mut broken_spots = false;
             let mut err_cb = |line: &str| {
-                if line.trim().is_empty() {
+                let line = line.trim();
+                // The second one only counts the line before it.
+                if line.is_empty() || line.starts_with("Last message repeated") {
                     return;
                 }
                 decode_error_count += 1;
@@ -907,14 +941,14 @@ impl MediaBackend for FfmpegBackend {
             OsString::from("-stats_period"),
             OsString::from("0.2"),
             OsString::from("-fflags"),
-            OsString::from("+genpts+igndts"),
+            OsString::from("+genpts"),
             OsString::from("-err_detect"),
             OsString::from("ignore_err"),
         ];
         push_input_whitelists(&mut args);
         args.push(OsString::from("-i"));
         args.push(ffmpeg_file_arg(&req.source));
-        push_plan_args(&mut args, &plan);
+        push_plan_args(&mut args, &plan, true);
         args.push(ffmpeg_file_arg(&temp));
 
         let expected = req.expected_duration_secs.or(probe.duration_secs);
@@ -2034,6 +2068,142 @@ mod tests {
         let fixed = fix(&wrong);
         assert_eq!(fixed.extension().unwrap(), "mkv");
         assert!(!scan(&fixed).has_fixable_issues());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn timing_lines_are_known_in_every_ffmpeg_version() {
+        for line in [
+            "[null @ 0x1] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 50 >= 50",
+            "[null @ 0x1] Non-monotonic DTS; previous: 50, current: 40; changing to 51.",
+            "[null @ 0x1] Non-monotonous DTS in output stream 0:0; previous: 50, current: 40",
+        ] {
+            assert!(is_timing_error(line), "{line}");
+        }
+        assert!(!is_timing_error(
+            "[h264 @ 0x1] error while decoding MB 12 7, bytestream -5"
+        ));
+    }
+
+    #[test]
+    fn real_ffmpeg_deep_scan_finds_uneven_timing_and_fix_removes_it() {
+        let Some(paths) = discover_ffmpeg(&crate::engine::data_dir()) else {
+            return;
+        };
+        let backend = FfmpegBackend::new(paths.clone());
+        let root = std::env::temp_dir().join(format!("ars-timing-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let cancel = AtomicBool::new(false);
+        let make = |options: &[&str], name: &str| {
+            let args: Vec<&str> = PICTURE
+                .iter()
+                .chain(&SOUND)
+                .chain(&["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+                .chain(options)
+                .chain(&[name])
+                .copied()
+                .collect();
+            run_ff(&paths, &root, &args);
+        };
+        let scan = |name: &str| {
+            backend
+                .scan(&root.join(name), ScanMode::Deep, &cancel, &mut |_| {})
+                .unwrap()
+        };
+        let fix = |name: &str| {
+            let request = FixRequest {
+                source: root.join(name),
+                replace_original: false,
+                expected_duration_secs: None,
+            };
+            let out = backend.fix(&request, &cancel, &mut |_| {}).unwrap();
+            let file = out.output_path.file_name().unwrap();
+            file.to_str().unwrap().to_owned()
+        };
+        let times = |name: &str| {
+            let mut args: Vec<OsString> = [
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "packet=pts_time",
+                "-of",
+                "csv=p=0",
+            ]
+            .map(OsString::from)
+            .into();
+            args.push(ffmpeg_file_arg(&root.join(name)));
+            run_command_cancelable(&paths.ffprobe, &args, &cancel, None)
+                .unwrap()
+                .stdout_lines
+        };
+
+        // Healthy, but the frames are not evenly spaced, like a video from a phone. The sound in
+        // the second one has frames shorter than MKV can tell apart.
+        make(
+            &[
+                "-vf",
+                "settb=1/90000,setpts='PTS+(0.012*sin(N*1.7)+0.010*sin(N*0.9))/TB'",
+                "-fps_mode",
+                "passthrough",
+                "-enc_time_base:v",
+                "1/90000",
+                "-c:a",
+                "aac",
+                "-movflags",
+                "+faststart",
+            ],
+            "phone.mp4",
+        );
+        make(&["-c:a", "truehd", "-strict", "-2"], "short.mkv");
+        for name in ["phone.mp4", "short.mkv"] {
+            let report = scan(name);
+            assert!(report.issues.is_empty(), "{name}: {:?}", report.issues);
+        }
+
+        // One second in, the picture's times jump back for a while.
+        make(&["-bf", "0", "-c:a", "aac"], "good.mkv");
+        run_ff(
+            &paths,
+            &root,
+            &[
+                "-i",
+                "good.mkv",
+                "-c",
+                "copy",
+                "-bsf:v",
+                "setts=ts='if(between(N,25,50),PTS-400,PTS)'",
+                "jump.mkv",
+            ],
+        );
+        // Two recordings in one file.
+        make(&["-c:a", "aac"], "part.ts");
+        let part = std::fs::read(root.join("part.ts")).unwrap();
+        std::fs::write(root.join("joined.ts"), [&part[..], &part[..]].concat()).unwrap();
+        for name in ["jump.mkv", "joined.ts"] {
+            let report = scan(name);
+            assert!(report.has_fixable_issues(), "{name}: {:?}", report.issues);
+            assert!(
+                report.issues.iter().all(|issue| issue.fixable),
+                "{name}: {:?}",
+                report.issues
+            );
+            let after = scan(&fix(name));
+            assert!(after.issues.is_empty(), "{name}: {:?}", after.issues);
+        }
+        // Every frame is back where it was, and a healthy file keeps its timing.
+        run_ff(
+            &paths,
+            &root,
+            &["-i", "good.mkv", "-c", "copy", "plain.mkv"],
+        );
+        let plain = times("plain.mkv");
+        assert_eq!(plain.len(), 100);
+        assert_ne!(times("jump.mkv"), times("good.mkv"));
+        assert_eq!(times("jump (fixed).mkv"), plain);
+        assert_eq!(times(&fix("good.mkv")), plain);
         let _ = std::fs::remove_dir_all(&root);
     }
 }
