@@ -219,6 +219,8 @@ struct App {
     close_requested: bool,
     rescan_pending: bool,
     receiver: Option<mpsc::Receiver<Work>>,
+    /// What was opened from Explorer during a job. It is loaded when the job is done.
+    waiting: std::collections::VecDeque<StartupSelection>,
     page: Page,
     home_tool: ui::HomeTool,
     media: ui::MediaState,
@@ -238,7 +240,7 @@ struct App {
     lang_search_at: Instant,
     effective_zoom: f32,
     logo: egui::TextureHandle,
-    welcome_logo: egui::TextureHandle,
+    welcome_logo: Option<egui::TextureHandle>,
     github_icon: egui::TextureHandle,
     smoke: Option<Smoke>,
     frames: u64,
@@ -324,20 +326,6 @@ impl App {
             ),
             egui::TextureOptions::LINEAR,
         );
-        let welcome_rgba = image::load_from_memory(include_bytes!("../assets/welcome-logo.png"))
-            .expect("Embedded welcome logo")
-            .to_rgba8();
-        let welcome_logo = ctx.load_texture(
-            "ars-welcome-logo",
-            egui::ColorImage::from_rgba_unmultiplied(
-                [
-                    welcome_rgba.width() as usize,
-                    welcome_rgba.height() as usize,
-                ],
-                welcome_rgba.as_raw(),
-            ),
-            egui::TextureOptions::LINEAR,
-        );
         let gh_source = image::load_from_memory(include_bytes!("../assets/github.png"))
             .expect("Embedded GitHub icon")
             .to_rgba8();
@@ -397,12 +385,13 @@ impl App {
             rows: vec![],
             counts: std::cell::Cell::new(None),
             root: None,
-            status: "Choose a folder to begin.".into(),
+            status: String::new(),
             error: false,
             busy: false,
             close_requested: false,
             rescan_pending: false,
             receiver: None,
+            waiting: std::collections::VecDeque::new(),
             page: if smoke.is_none() && restore_folder {
                 Page::Welcome
             } else {
@@ -426,7 +415,7 @@ impl App {
             lang_search_at: Instant::now(),
             effective_zoom: 1.,
             logo,
-            welcome_logo,
+            welcome_logo: None,
             github_icon,
             smoke: smoke.map(|dir| Smoke {
                 dir,
@@ -515,7 +504,7 @@ impl App {
             self.settings.last_folder = None
         }
         if let Err(e) = self.settings.save(&self.data.join("settings.json")) {
-            self.status = format!("Could not save settings: {e}");
+            self.status = format!("The settings could not be saved. ({e})");
             self.error = true
         }
     }
@@ -528,8 +517,9 @@ impl App {
             return;
         }
         self.rescan_pending = false;
+        let root = engine::real_folder(&root);
         if !root.is_dir() {
-            self.status = "Choose an existing folder first.".into();
+            self.status = "This folder does not exist.".into();
             self.error = true;
             return;
         }
@@ -555,14 +545,13 @@ impl App {
         let context = ctx.clone();
         self.receiver = Some(rx);
         self.busy = true;
-        self.status = "Reading video files…".into();
-        self.error = false;
+        self.clear_error();
         std::thread::spawn(move || {
             let result = if let Some(selected) = selected {
                 let kept: Vec<PathBuf> = selected
                     .iter()
                     .filter(|p| {
-                        selection::is_regular_file(p)
+                        selection::is_picked_file(p)
                             && p.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
                                 settings.container_enabled(&ext.to_ascii_lowercase())
                             })
@@ -581,12 +570,16 @@ impl App {
             context.request_repaint();
         });
     }
+    /// Takes the red message in the footer away.
+    fn clear_error(&mut self) {
+        self.status.clear();
+        self.error = false;
+    }
     fn load_typed_folder(&mut self, ctx: &Context) {
         self.folder_due = None;
         let path = self.folder.trim().trim_matches('"');
         if path.is_empty() {
-            self.error = false;
-            self.status.clear();
+            self.clear_error();
             return;
         }
         self.open(PathBuf::from(path), true, ctx);
@@ -613,7 +606,7 @@ impl App {
         let context = ctx.clone();
         self.receiver = Some(rx);
         self.busy = true;
-        self.status = "Loading selected videos...".into();
+        self.clear_error();
         std::thread::spawn(move || {
             if let Some(tool) = media_tool {
                 let result = match selection {
@@ -649,8 +642,9 @@ impl App {
         });
     }
     fn open_selection(&mut self, files: Vec<PathBuf>, ctx: &Context) {
+        let files = engine::in_real_folders(files);
         let Some(root) = selection::common_folder(&files) else {
-            self.status = "Select video files from the same drive.".into();
+            self.status = "Choose videos from the same drive.".into();
             self.error = true;
             return;
         };
@@ -681,8 +675,7 @@ impl App {
         self.files = Arc::new(Vec::new());
         self.dir_snapshot = Arc::new(std::collections::HashMap::new());
         self.preview_again = self.preview.is_some();
-        self.status.clear();
-        self.error = false;
+        self.clear_error();
         self.dirty = true;
         self.plan_due = None;
         if self.folder.trim().trim_matches('"').is_empty()
@@ -807,24 +800,16 @@ impl App {
                 self.dirty = false;
                 self.anchor = None;
                 self.check_anchor = None;
-                let ready = self.rows.iter().filter(|r| r.ready).count();
-                let skipped = self.rows.iter().filter(|r| r.status == "Skipped").count();
-                let assumed = self.rows.iter().filter(|r| r.assumed).count();
                 let conflicts = self
                     .rows
                     .iter()
                     .filter(|r| r.status == "Name conflict")
                     .count();
-                self.status = format!("{ready} ready · {skipped} skipped");
-                if assumed > 0 {
-                    self.status += &format!(
-                        " · {assumed} use S{:02} (no season found)",
-                        self.settings.default_season
-                    )
-                }
-                if conflicts > 0 {
-                    self.status += &format!(" · {conflicts} name conflicts")
-                }
+                self.status = match conflicts {
+                    0 => String::new(),
+                    1 => "1 new name is already taken.".into(),
+                    n => format!("{n} new names are already taken."),
+                };
                 self.error = conflicts > 0
             }
             Err(e) => {
@@ -905,7 +890,7 @@ impl App {
             }
         }
         if let Err(error) = self.store_media_markers(markers) {
-            self.status = format!("Could not save media marker: {error}");
+            self.status = format!("Your change could not be saved. ({error})");
             self.error = true;
         }
     }
@@ -946,7 +931,7 @@ impl App {
                 markers.insert(key, marker);
             }
             if let Err(error) = self.store_media_markers(markers) {
-                self.status = format!("Could not save episode marker: {error}");
+                self.status = format!("Your change could not be saved. ({error})");
                 self.error = true;
             }
         } else {
@@ -969,7 +954,7 @@ impl App {
             .and_then(|count| dialog.first_episode.checked_add(count.saturating_sub(1)))
             .is_none()
         {
-            dialog.error = Some("Episode number exceeds the supported range.".into());
+            dialog.error = Some("This episode number is too high.".into());
             self.episode_dialog = Some(dialog);
             return;
         }
@@ -1024,7 +1009,7 @@ impl App {
         let title = dialog.title.trim();
         if title.encode_utf16().count() > 255 || crate::naming::has_invalid_filename_char(title) {
             dialog.error = Some(
-                "Use a title of at most 255 characters without Windows filename symbols.".into(),
+                "This title is too long or has a character that file names can't have.".into(),
             );
             self.episode_title_dialog = Some(dialog);
             return;
@@ -1065,9 +1050,9 @@ impl App {
         }
         if let Some(result) = self.preview.as_ref().and_then(|r| match r.try_recv() {
             Ok(result) => Some(result),
-            Err(mpsc::TryRecvError::Disconnected) => {
-                Some(Err("Preview worker stopped. Refresh to retry.".into()))
-            }
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err(
+                "Something went wrong. Click refresh to try again.".into(),
+            )),
             Err(mpsc::TryRecvError::Empty) => None,
         }) {
             self.preview = None;
@@ -1081,7 +1066,7 @@ impl App {
         if let Some(result) = self.receiver.as_ref().and_then(|r| match r.try_recv() {
             Ok(result) => Some(result),
             Err(mpsc::TryRecvError::Disconnected) => Some(Work::Scanned(Err(
-                "Worker stopped. Refresh to retry.".into(),
+                "Something went wrong. Click refresh to try again.".into(),
             ))),
             Err(mpsc::TryRecvError::Empty) => None,
         }) {
@@ -1112,26 +1097,20 @@ impl App {
                     match tool {
                         ui::HomeTool::Remux => self.load_files_for_remux(files, ctx),
                         ui::HomeTool::Diagnose => self.load_files_for_diagnose(files, ctx),
-                        ui::HomeTool::Recover => {
-                            if let Some(first) = files.into_iter().find(|p| p.is_file()) {
-                                self.set_recover_broken(first, ctx);
-                            }
-                        }
+                        ui::HomeTool::Recover => self.load_files_for_recover(files, ctx),
                         ui::HomeTool::Tracks => self.load_files_for_tracks(files, ctx),
                         ui::HomeTool::Rename => {}
                     }
                 }
-                Work::MediaSelected(_, Err(error)) => {
-                    self.status = error;
-                    self.error = true;
+                Work::MediaSelected(tool, Err(error)) => {
+                    self.navigate(Page::Home, ctx);
+                    self.show_tool_error(tool, error);
                 }
                 Work::RenameDropped { files, first_dir } => {
                     if !files.is_empty() {
                         self.request_selection(StartupSelection::Files(files), ctx);
                     } else if let Some(dir) = first_dir {
                         self.open(dir, true, ctx);
-                    } else {
-                        self.status.clear();
                     }
                 }
                 Work::Scanned(Ok((files, snapshot))) => {
@@ -1145,7 +1124,6 @@ impl App {
                     self.error = true
                 }
                 Work::Changed(Ok(changes), undo) => {
-                    let n = changes.len();
                     if let Some(files) = &mut self.selected_files {
                         let moved: std::collections::HashMap<_, _> = changes
                             .iter()
@@ -1175,17 +1153,11 @@ impl App {
                     self.media_markers = Arc::new(markers);
                     self.undo_check = Instant::now() - Duration::from_secs(3);
                     self.undo_available = !undo;
-                    let message = if undo {
-                        format!("Restored {n} original filenames.")
-                    } else {
-                        format!("Renamed {n} files. Undo is available.")
-                    };
                     if let Some(root) = self.root.clone() {
                         self.open(root, false, ctx)
                     }
-                    self.status = message;
                     if let Err(error) = marker_save {
-                        self.status += &format!(" Could not save media markers: {error}");
+                        self.status = format!("Your change could not be saved. ({error})");
                         self.error = true;
                     }
                 }
@@ -1199,26 +1171,33 @@ impl App {
         }
     }
     fn receive_activation(&mut self, ctx: &Context) {
-        // While a media job is changing files, leave new Explorer requests queued so they
-        // are handled when it finishes instead of being refused with a hidden message.
-        if !self.busy
-            && self.preview.is_none()
-            && !self.media.has_running_mutating_job()
-            && let Some(selection) = instance::next()
-        {
+        while let Some(selection) = instance::next() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-            if let Some(selection) = selection {
-                if matches!(
-                    selection,
-                    StartupSelection::Request(_) | StartupSelection::Files(_)
-                ) {
-                    self.home_tool = ui::HomeTool::Rename;
-                    self.navigate(Page::Home, ctx);
-                }
-                self.request_selection(selection, ctx);
-            }
+            self.waiting.extend(selection);
         }
+        self.open_waiting(ctx);
+    }
+    /// Opens what was sent from Explorer, or says that it has to wait for the current job.
+    fn open_waiting(&mut self, ctx: &Context) {
+        if self.waiting.is_empty() || self.busy || self.preview.is_some() {
+            return;
+        }
+        if self.media.has_running_mutating_job() {
+            self.say_files_wait(ctx);
+            return;
+        }
+        let Some(selection) = self.waiting.pop_front() else {
+            return;
+        };
+        if matches!(
+            selection,
+            StartupSelection::Request(_) | StartupSelection::Files(_)
+        ) {
+            self.home_tool = ui::HomeTool::Rename;
+            self.navigate(Page::Home, ctx);
+        }
+        self.request_selection(selection, ctx);
     }
     fn execute(&mut self, undo: bool, ctx: &Context) {
         if self.busy || (!undo && self.dirty) {
@@ -1243,12 +1222,7 @@ impl App {
         let context = ctx.clone();
         self.receiver = Some(rx);
         self.busy = true;
-        self.status = if undo {
-            "Restoring original names…"
-        } else {
-            "Renaming files…"
-        }
-        .into();
+        self.clear_error();
         std::thread::spawn(move || {
             let result = if undo {
                 engine::undo_with_changes(&history)
@@ -1266,9 +1240,20 @@ impl App {
         self.navigate(Page::About, ctx);
     }
     pub(crate) fn sync_zoom(&mut self, ctx: &Context) {
-        let base = ctx.input(|i| i.content_rect().size()) * ctx.zoom_factor();
-        self.settings.window_width = base.x;
-        self.settings.window_height = base.y;
+        let (size, normal) = ctx.input(|i| {
+            let v = i.viewport();
+            let normal = [v.maximized, v.fullscreen, v.minimized]
+                .into_iter()
+                .all(|state| state != Some(true));
+            (i.content_rect().size(), normal)
+        });
+        let base = size * ctx.zoom_factor();
+        // Remember only the size of a normal window, so the app never reopens
+        // as a screen-sized window that is not actually maximized.
+        if normal {
+            self.settings.window_width = base.x;
+            self.settings.window_height = base.y;
+        }
         let fit = (base.x / 360.).min(base.y / 320.).max(0.5);
         let global_zoom = self.settings.zoom_percent as f32 / 100.;
         let target = if self.page == Page::Home {

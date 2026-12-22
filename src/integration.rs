@@ -15,13 +15,22 @@ pub struct Integration {
     checked: bool,
     receiver: Option<mpsc::Receiver<Result<bool, String>>>,
 }
+const BROKEN: &str = "Run the Ars setup again to repair the right-click menu.";
+const BUSY: &str = "Windows did not answer in time. Try again.";
+const REFUSED: &str = "Windows could not change the menu. It stays under Show more options.";
+
+/// The helper explains itself in technical English. People get a plain message instead.
+fn explain(stderr: &[u8], otherwise: &str) -> String {
+    let busy = String::from_utf8_lossy(stderr).contains("in a moment");
+    if busy { BUSY } else { otherwise }.into()
+}
 fn helper_path(root: &std::path::Path) -> Result<PathBuf, String> {
     if !root.is_absolute() {
-        return Err("Run setup to repair Explorer integration: invalid install location.".into());
+        return Err(BROKEN.into());
     }
     let helper = root.join("ars-maintenance.exe");
     if !crate::selection::is_regular_file(&helper) {
-        return Err("Run setup to repair Explorer integration: maintenance helper missing.".into());
+        return Err(BROKEN.into());
     }
     Ok(helper)
 }
@@ -57,7 +66,7 @@ fn run_command(command: &mut Command, timeout: Duration) -> Result<Output, Strin
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("Run setup to repair Explorer integration: {e}"))?;
+        .map_err(|_| BROKEN)?;
     let stdout_reader = drain_pipe(child.stdout.take());
     let stderr_reader = drain_pipe(child.stderr.take());
     let started = Instant::now();
@@ -65,12 +74,12 @@ fn run_command(command: &mut Command, timeout: Duration) -> Result<Output, Strin
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {}
-            Err(error) => {
+            Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = stdout_reader.join();
                 let _ = stderr_reader.join();
-                return Err(error.to_string());
+                return Err(BROKEN.into());
             }
         }
         if started.elapsed() >= timeout {
@@ -78,7 +87,7 @@ fn run_command(command: &mut Command, timeout: Duration) -> Result<Output, Strin
             let _ = child.wait();
             let _ = stdout_reader.join();
             let _ = stderr_reader.join();
-            return Err("Windows integration did not respond in time. Try again.".into());
+            return Err(BUSY.into());
         }
         std::thread::sleep(Duration::from_millis(10));
     };
@@ -111,7 +120,7 @@ impl Integration {
                 if repair {
                     let out = root_command(&root, "sync-menu")?;
                     if !out.status.success() {
-                        return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+                        return Err(explain(&out.stderr, BROKEN));
                     }
                 }
                 match enable {
@@ -121,10 +130,10 @@ impl Integration {
                         if !first.status.success() {
                             let text = String::from_utf8_lossy(&first.stderr);
                             if !text.contains("0x800B0109") && !text.contains("0x800b0109") {
-                                return Err(text.trim().to_owned());
+                                return Err(explain(&first.stderr, REFUSED));
                             }
                             if !command(&root, "trust-ready")?.status.success() {
-                                return Err("This build needs a trusted signing certificate. Install the latest setup.".into());
+                                return Err("Windows does not trust this version for the first menu. It stays under Show more options.".into());
                             }
                             crate::elevation::run(
                                 &root.join("ars-maintenance.exe"),
@@ -132,16 +141,14 @@ impl Integration {
                             )?;
                             let retry = register()?;
                             if !retry.status.success() {
-                                return Err(String::from_utf8_lossy(&retry.stderr)
-                                    .trim()
-                                    .to_owned());
+                                return Err(explain(&retry.stderr, REFUSED));
                             }
                         }
                     }
                     Some(false) => {
                         let out = root_command(&root, "classic-menu")?;
                         if !out.status.success() {
-                            return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+                            return Err(explain(&out.stderr, BROKEN));
                         }
                     }
                     None => {}
@@ -150,7 +157,7 @@ impl Integration {
                 match out.status.code() {
                     Some(0) => Ok(true),
                     Some(10) => Ok(false),
-                    _ => Err(String::from_utf8_lossy(&out.stderr).trim().to_owned()),
+                    _ => Err(explain(&out.stderr, BROKEN)),
                 }
             })();
             let _ = send.send(result);
@@ -183,7 +190,7 @@ impl Integration {
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.pending = false;
                     self.receiver = None;
-                    self.message = "Integration check interrupted. Reopen Ars to retry.".into();
+                    self.message = "Something went wrong. Reopen Ars to try again.".into();
                 }
                 Err(mpsc::TryRecvError::Empty) => {
                     ctx.request_repaint_after(std::time::Duration::from_millis(100))
@@ -210,8 +217,15 @@ mod tests {
                 .env("ARS_TIMEOUT_TEST_CHILD", "1"),
             Duration::from_millis(80),
         );
-        assert!(result.unwrap_err().contains("did not respond"));
+        assert!(result.unwrap_err().contains("did not answer"));
         assert!(started.elapsed() < Duration::from_secs(3));
+    }
+    #[test]
+    fn the_helpers_own_words_never_reach_the_screen() {
+        let closing = b"The menu host is still closing. Retry in a moment.";
+        assert_eq!(explain(closing, REFUSED), BUSY);
+        assert_eq!(explain(b"0x80073CF9 Install failed", REFUSED), REFUSED);
+        assert_eq!(explain(b"", BROKEN), BROKEN);
     }
     #[test]
     fn failed_checks_leave_the_button_ready_to_retry() {

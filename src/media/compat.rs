@@ -18,50 +18,147 @@ fn is_bitmap_sub(codec: &str) -> bool {
     )
 }
 
-fn is_webm_video(codec: &str) -> bool {
-    matches!(codec, "vp8" | "vp9" | "av1")
+/// The subtitles MKV has a name for. FFmpeg refuses the whole file for any other kind, such as the
+/// teletext of a TV recording.
+fn mkv_holds_subtitle(codec: &str) -> bool {
+    is_text_sub(codec)
+        || matches!(
+            codec,
+            "hdmv_pgs_subtitle"
+                | "hdmv_text_subtitle"
+                | "dvd_subtitle"
+                | "dvb_subtitle"
+                | "arib_caption"
+        )
 }
 
-fn is_webm_audio(codec: &str) -> bool {
-    matches!(codec, "opus" | "vorbis")
-}
-
-fn is_flv_video(codec: &str) -> bool {
+/// Containers built on the MP4 layout, which share subtitle and header handling.
+pub(super) fn is_mp4_family(target: TargetContainer) -> bool {
     matches!(
-        codec,
-        "h264" | "flv1" | "vp6" | "vp6f" | "vp6a" | "h263" | "mpeg4"
+        target,
+        TargetContainer::Mp4
+            | TargetContainer::M4v
+            | TargetContainer::Mov
+            | TargetContainer::ThreeGp
     )
 }
 
-fn is_flv_audio(codec: &str) -> bool {
-    matches!(
-        codec,
-        "aac" | "mp3" | "nellymoser" | "speex" | "pcm_s16le" | "pcm_s16be" | "adpcm_swf"
-    )
+/// The container a file extension already stands for, or `None` when Ars writes that
+/// kind of video as MKV instead.
+pub(super) fn container_for_ext(ext: &str) -> Option<TargetContainer> {
+    Some(match ext.to_ascii_lowercase().as_str() {
+        "mkv" => TargetContainer::Mkv,
+        "mp4" => TargetContainer::Mp4,
+        "m4v" => TargetContainer::M4v,
+        "mov" => TargetContainer::Mov,
+        "3gp" => TargetContainer::ThreeGp,
+        "webm" => TargetContainer::WebM,
+        "avi" | "divx" => TargetContainer::Avi,
+        "flv" => TargetContainer::Flv,
+        "wmv" | "asf" => TargetContainer::Wmv,
+        "ts" => TargetContainer::Ts,
+        "m2ts" | "mts" => TargetContainer::M2ts,
+        "mpg" | "mpeg" | "mpe" => TargetContainer::Mpg,
+        "ogv" => TargetContainer::Ogv,
+        "mxf" => TargetContainer::Mxf,
+        _ => return None,
+    })
 }
 
-fn is_mpg_video(codec: &str) -> bool {
-    matches!(codec, "mpeg1video" | "mpeg2video")
+// The two tables below follow what FFmpeg really writes, not what each format allows on
+// paper. Some pairs (HEVC in AVI, ProRes in WMV, VP9 in TS) finish without an error but
+// leave a file that nothing can play.
+fn can_hold_video(target: TargetContainer, codec: &str) -> bool {
+    match target {
+        TargetContainer::Mkv => true,
+        TargetContainer::Mp4 | TargetContainer::M4v => !matches!(
+            codec,
+            "vp8"
+                | "prores"
+                | "dnxhd"
+                | "theora"
+                | "h263"
+                | "flv1"
+                | "wmv1"
+                | "wmv2"
+                | "wmv3"
+                | "msmpeg4v1"
+                | "msmpeg4v2"
+                | "msmpeg4v3"
+                | "dvvideo"
+                | "cinepak"
+                | "huffyuv"
+                | "utvideo"
+                | "rawvideo"
+                | "cfhd"
+                | "qtrle"
+        ),
+        TargetContainer::Mov => !matches!(codec, "vp8" | "vp9" | "av1"),
+        TargetContainer::WebM => matches!(codec, "vp8" | "vp9" | "av1"),
+        TargetContainer::Avi => !matches!(codec, "hevc" | "av1"),
+        TargetContainer::Flv => matches!(codec, "h264" | "flv1" | "vp6" | "vp6f" | "vp6a"),
+        TargetContainer::Wmv => !matches!(codec, "hevc" | "vvc" | "prores" | "dnxhd" | "qtrle"),
+        TargetContainer::Ts | TargetContainer::M2ts => matches!(
+            codec,
+            "h264" | "hevc" | "vvc" | "mpeg1video" | "mpeg2video" | "mpeg4" | "vc1" | "dirac"
+        ),
+        TargetContainer::Mpg => matches!(codec, "mpeg1video" | "mpeg2video"),
+        TargetContainer::Ogv => matches!(codec, "theora" | "vp8" | "dirac"),
+        TargetContainer::ThreeGp => matches!(codec, "h264" | "mpeg4" | "h263"),
+        TargetContainer::Mxf => matches!(
+            codec,
+            "h264" | "mpeg2video" | "prores" | "dnxhd" | "ffv1" | "jpeg2000" | "dvvideo"
+        ),
+    }
 }
 
-fn is_mpg_audio(codec: &str) -> bool {
-    matches!(codec, "mp2" | "mp3" | "ac3" | "pcm_s16be" | "pcm_dvd")
-}
-
-fn is_ogv_video(codec: &str) -> bool {
-    matches!(codec, "theora" | "vp8" | "dirac")
-}
-
-fn is_ogv_audio(codec: &str) -> bool {
-    matches!(codec, "vorbis" | "opus" | "flac")
-}
-
-fn is_3gp_video(codec: &str) -> bool {
-    matches!(codec, "h264" | "mpeg4" | "h263")
-}
-
-fn is_3gp_audio(codec: &str) -> bool {
-    matches!(codec, "aac" | "amr_nb" | "amr_wb")
+fn can_hold_audio(target: TargetContainer, codec: &str) -> bool {
+    match target {
+        TargetContainer::Mkv => codec != "adpcm_ima_qt",
+        TargetContainer::Mp4 | TargetContainer::M4v => {
+            !codec.starts_with("wma")
+                && !codec.starts_with("adpcm_")
+                && !matches!(
+                    codec,
+                    "amr_nb" | "amr_wb" | "pcm_u8" | "pcm_alaw" | "pcm_mulaw"
+                )
+        }
+        TargetContainer::Mov => {
+            !codec.starts_with("wma") && !matches!(codec, "flac" | "opus" | "truehd")
+        }
+        TargetContainer::WebM => matches!(codec, "opus" | "vorbis"),
+        TargetContainer::Avi | TargetContainer::Wmv => {
+            !matches!(codec, "opus" | "truehd" | "alac" | "pcm_s16be")
+        }
+        TargetContainer::Flv => matches!(
+            codec,
+            "aac" | "mp3" | "nellymoser" | "speex" | "pcm_s16le" | "pcm_s16be" | "adpcm_swf"
+        ),
+        TargetContainer::Ts | TargetContainer::M2ts => matches!(
+            codec,
+            "aac"
+                | "aac_latm"
+                | "mp1"
+                | "mp2"
+                | "mp3"
+                | "ac3"
+                | "eac3"
+                | "dts"
+                | "truehd"
+                | "opus"
+                | "pcm_bluray"
+                | "s302m"
+        ),
+        TargetContainer::Mpg => {
+            matches!(
+                codec,
+                "mp2" | "mp3" | "ac3" | "dts" | "pcm_s16be" | "pcm_dvd"
+            )
+        }
+        TargetContainer::Ogv => matches!(codec, "vorbis" | "opus" | "flac"),
+        TargetContainer::ThreeGp => matches!(codec, "aac" | "amr_nb" | "amr_wb"),
+        TargetContainer::Mxf => matches!(codec, "pcm_s16le" | "pcm_s24le"),
+    }
 }
 
 pub fn plan_remux(
@@ -81,385 +178,128 @@ fn plan_remux_inner(
     reserved: Option<&mut std::collections::HashSet<String>>,
 ) -> RemuxPlan {
     let mut actions = Vec::with_capacity(probe.streams.len());
-    let mut advisories = Vec::new();
+    let mut advisories: Vec<RemuxAdvisory> = Vec::new();
     let mut blocked = false;
 
+    let mut dropped_covers = 0usize;
     let mut dropped_bitmap_subs = 0usize;
     let mut dropped_attachments = 0usize;
     let mut dropped_other_subs = 0usize;
     let mut converted_ass_subs = 0usize;
     let mut converted_text_subs = 0usize;
-    let mut has_flac_in_mp4 = false;
+    let mut has_lossless_in_mp4 = false;
     let mut has_opus_in_mp4 = false;
 
     for s in &probe.streams {
         let codec = s.codec.to_ascii_lowercase();
-        let action = match (target, s.kind) {
-            (TargetContainer::Mkv, _) => StreamAction::Copy,
-            (
-                TargetContainer::Mp4 | TargetContainer::Mov | TargetContainer::M4v,
-                StreamKind::Video,
-            ) => StreamAction::Copy,
-            (
-                TargetContainer::Mp4 | TargetContainer::Mov | TargetContainer::M4v,
-                StreamKind::Audio,
-            ) => {
-                if codec == "flac" {
-                    has_flac_in_mp4 = true;
-                } else if codec == "opus" {
-                    has_opus_in_mp4 = true;
-                }
-                StreamAction::Copy
-            }
-            (
-                TargetContainer::Mp4 | TargetContainer::Mov | TargetContainer::M4v,
-                StreamKind::Subtitle,
-            ) => {
-                if codec == "mov_text" {
+        let action = match s.kind {
+            StreamKind::Video if s.is_attached_pic => {
+                if matches!(
+                    target,
+                    TargetContainer::Mkv | TargetContainer::Mp4 | TargetContainer::M4v
+                ) {
                     StreamAction::Copy
-                } else if codec == "ass" || codec == "ssa" {
-                    converted_ass_subs += 1;
-                    StreamAction::ConvertSubtitle("mov_text")
-                } else if is_text_sub(&codec) {
-                    converted_text_subs += 1;
-                    StreamAction::ConvertSubtitle("mov_text")
-                } else if is_bitmap_sub(&codec) {
-                    dropped_bitmap_subs += 1;
-                    StreamAction::Drop
                 } else {
-                    dropped_other_subs += 1;
+                    dropped_covers += 1;
                     StreamAction::Drop
                 }
             }
-            (
-                TargetContainer::Mp4 | TargetContainer::Mov | TargetContainer::M4v,
-                StreamKind::Attachment,
-            ) => {
-                dropped_attachments += 1;
-                StreamAction::Drop
-            }
-            (
-                TargetContainer::Mp4 | TargetContainer::Mov | TargetContainer::M4v,
-                StreamKind::Data | StreamKind::Unknown,
-            ) => StreamAction::Drop,
-            (TargetContainer::WebM, StreamKind::Video) => {
-                if s.is_attached_pic {
-                    dropped_attachments += 1;
-                    StreamAction::Drop
-                } else if is_webm_video(&codec) {
+            StreamKind::Video | StreamKind::Audio => {
+                let (holds, what) = if s.kind == StreamKind::Video {
+                    (can_hold_video(target, &codec), "video")
+                } else {
+                    (can_hold_audio(target, &codec), "audio")
+                };
+                if holds {
+                    if s.kind == StreamKind::Audio
+                        && matches!(target, TargetContainer::Mp4 | TargetContainer::M4v)
+                    {
+                        has_lossless_in_mp4 |= matches!(codec.as_str(), "flac" | "truehd");
+                        has_opus_in_mp4 |= codec == "opus";
+                    }
                     StreamAction::Copy
                 } else {
                     blocked = true;
-                    advisories.push(RemuxAdvisory {
+                    let other = if target == TargetContainer::Mkv {
+                        TargetContainer::Mov
+                    } else {
+                        TargetContainer::Mkv
+                    };
+                    let advisory = RemuxAdvisory {
                         severity: AdvisorySeverity::Loss,
                         message: format!(
-                            "WebM cannot hold {} video without re-encoding (needs VP8, VP9, or AV1).",
-                            codec.to_uppercase()
+                            "{} can't hold this {what}. Try {}.",
+                            target.label(),
+                            other.label()
                         ),
-                    });
+                    };
+                    if !advisories.contains(&advisory) {
+                        advisories.push(advisory);
+                    }
                     StreamAction::Drop
                 }
             }
-            (TargetContainer::WebM, StreamKind::Audio) => {
-                if is_webm_audio(&codec) {
-                    StreamAction::Copy
-                } else {
-                    blocked = true;
-                    advisories.push(RemuxAdvisory {
-                        severity: AdvisorySeverity::Loss,
-                        message: format!(
-                            "WebM cannot hold {} audio without re-encoding (needs Opus or Vorbis).",
-                            codec.to_uppercase()
-                        ),
-                    });
-                    StreamAction::Drop
+            StreamKind::Subtitle => match target {
+                TargetContainer::Mkv => {
+                    // MKV has no slot for the MP4 subtitle type, so those become SRT.
+                    if matches!(codec.as_str(), "mov_text" | "text") {
+                        StreamAction::ConvertSubtitle("srt")
+                    } else if mkv_holds_subtitle(&codec) {
+                        StreamAction::Copy
+                    } else {
+                        dropped_other_subs += 1;
+                        StreamAction::Drop
+                    }
                 }
-            }
-            (TargetContainer::WebM, StreamKind::Subtitle) => {
-                if codec == "webvtt" {
-                    StreamAction::Copy
-                } else if is_text_sub(&codec) {
+                _ if is_mp4_family(target) => {
+                    if codec == "mov_text" {
+                        StreamAction::Copy
+                    } else if codec == "ass" || codec == "ssa" {
+                        converted_ass_subs += 1;
+                        StreamAction::ConvertSubtitle("mov_text")
+                    } else if is_text_sub(&codec) {
+                        converted_text_subs += 1;
+                        StreamAction::ConvertSubtitle("mov_text")
+                    } else if is_bitmap_sub(&codec) {
+                        dropped_bitmap_subs += 1;
+                        StreamAction::Drop
+                    } else {
+                        dropped_other_subs += 1;
+                        StreamAction::Drop
+                    }
+                }
+                TargetContainer::WebM if codec == "webvtt" => StreamAction::Copy,
+                TargetContainer::WebM if is_text_sub(&codec) => {
                     converted_text_subs += 1;
                     StreamAction::ConvertSubtitle("webvtt")
-                } else {
+                }
+                TargetContainer::Ts | TargetContainer::M2ts
+                    if codec == "dvb_subtitle" || codec == "hdmv_pgs_subtitle" =>
+                {
+                    StreamAction::Copy
+                }
+                _ => {
                     dropped_other_subs += 1;
                     StreamAction::Drop
                 }
-            }
-            (TargetContainer::WebM, StreamKind::Attachment) => {
+            },
+            StreamKind::Attachment if target == TargetContainer::Mkv => StreamAction::Copy,
+            StreamKind::Attachment => {
                 dropped_attachments += 1;
                 StreamAction::Drop
             }
-            (TargetContainer::WebM, StreamKind::Data | StreamKind::Unknown) => StreamAction::Drop,
-            (TargetContainer::Avi, StreamKind::Video) => {
-                if s.is_attached_pic {
-                    dropped_attachments += 1;
-                    StreamAction::Drop
-                } else if codec == "av1" {
-                    blocked = true;
-                    advisories.push(RemuxAdvisory {
-                        severity: AdvisorySeverity::Loss,
-                        message: "AVI cannot hold AV1 video without re-encoding.".into(),
-                    });
-                    StreamAction::Drop
-                } else {
-                    StreamAction::Copy
-                }
+            // GoPro motion and GPS data. Timecode and chapter tracks are left out on purpose:
+            // FFmpeg writes those again by itself, and copying them makes it refuse the file.
+            StreamKind::Data
+                if codec == "gpmd"
+                    && matches!(
+                        target,
+                        TargetContainer::Mp4 | TargetContainer::M4v | TargetContainer::Mov
+                    ) =>
+            {
+                StreamAction::Copy
             }
-            (TargetContainer::Avi, StreamKind::Audio) => StreamAction::Copy,
-            (TargetContainer::Avi, StreamKind::Subtitle) => {
-                dropped_other_subs += 1;
-                StreamAction::Drop
-            }
-            (TargetContainer::Avi, StreamKind::Attachment) => {
-                dropped_attachments += 1;
-                StreamAction::Drop
-            }
-            (TargetContainer::Avi, StreamKind::Data | StreamKind::Unknown) => StreamAction::Drop,
-            (TargetContainer::Flv, StreamKind::Video) => {
-                if s.is_attached_pic {
-                    dropped_attachments += 1;
-                    StreamAction::Drop
-                } else if is_flv_video(&codec) {
-                    StreamAction::Copy
-                } else {
-                    blocked = true;
-                    advisories.push(RemuxAdvisory {
-                        severity: AdvisorySeverity::Loss,
-                        message: format!(
-                            "FLV cannot hold {} video without re-encoding.",
-                            codec.to_uppercase()
-                        ),
-                    });
-                    StreamAction::Drop
-                }
-            }
-            (TargetContainer::Flv, StreamKind::Audio) => {
-                if is_flv_audio(&codec) {
-                    StreamAction::Copy
-                } else {
-                    blocked = true;
-                    advisories.push(RemuxAdvisory {
-                        severity: AdvisorySeverity::Loss,
-                        message: format!(
-                            "FLV cannot hold {} audio without re-encoding.",
-                            codec.to_uppercase()
-                        ),
-                    });
-                    StreamAction::Drop
-                }
-            }
-            (TargetContainer::Flv, StreamKind::Subtitle) => {
-                dropped_other_subs += 1;
-                StreamAction::Drop
-            }
-            (TargetContainer::Flv, StreamKind::Attachment) => {
-                dropped_attachments += 1;
-                StreamAction::Drop
-            }
-            (TargetContainer::Flv, StreamKind::Data | StreamKind::Unknown) => StreamAction::Drop,
-            (TargetContainer::Wmv, StreamKind::Video) => {
-                if s.is_attached_pic {
-                    dropped_attachments += 1;
-                    StreamAction::Drop
-                } else {
-                    StreamAction::Copy
-                }
-            }
-            (TargetContainer::Wmv, StreamKind::Audio) => StreamAction::Copy,
-            (TargetContainer::Wmv, StreamKind::Subtitle) => {
-                dropped_other_subs += 1;
-                StreamAction::Drop
-            }
-            (TargetContainer::Wmv, StreamKind::Attachment) => {
-                dropped_attachments += 1;
-                StreamAction::Drop
-            }
-            (TargetContainer::Wmv, StreamKind::Data | StreamKind::Unknown) => StreamAction::Drop,
-            (TargetContainer::Ts | TargetContainer::M2ts, StreamKind::Video) => {
-                if s.is_attached_pic {
-                    dropped_attachments += 1;
-                    StreamAction::Drop
-                } else {
-                    StreamAction::Copy
-                }
-            }
-            (TargetContainer::Ts | TargetContainer::M2ts, StreamKind::Audio) => StreamAction::Copy,
-            (TargetContainer::Ts | TargetContainer::M2ts, StreamKind::Subtitle) => {
-                if codec == "dvb_subtitle" || codec == "hdmv_pgs_subtitle" {
-                    StreamAction::Copy
-                } else {
-                    dropped_other_subs += 1;
-                    StreamAction::Drop
-                }
-            }
-            (TargetContainer::Ts | TargetContainer::M2ts, StreamKind::Attachment) => {
-                dropped_attachments += 1;
-                StreamAction::Drop
-            }
-            (
-                TargetContainer::Ts | TargetContainer::M2ts,
-                StreamKind::Data | StreamKind::Unknown,
-            ) => StreamAction::Drop,
-            (TargetContainer::Mpg, StreamKind::Video) => {
-                if s.is_attached_pic {
-                    dropped_attachments += 1;
-                    StreamAction::Drop
-                } else if is_mpg_video(&codec) {
-                    StreamAction::Copy
-                } else {
-                    blocked = true;
-                    advisories.push(RemuxAdvisory {
-                        severity: AdvisorySeverity::Loss,
-                        message: format!(
-                            "MPG cannot hold {} video without re-encoding (needs MPEG-1 or MPEG-2).",
-                            codec.to_uppercase()
-                        ),
-                    });
-                    StreamAction::Drop
-                }
-            }
-            (TargetContainer::Mpg, StreamKind::Audio) => {
-                if is_mpg_audio(&codec) {
-                    StreamAction::Copy
-                } else {
-                    blocked = true;
-                    advisories.push(RemuxAdvisory {
-                        severity: AdvisorySeverity::Loss,
-                        message: format!(
-                            "MPG cannot hold {} audio without re-encoding.",
-                            codec.to_uppercase()
-                        ),
-                    });
-                    StreamAction::Drop
-                }
-            }
-            (TargetContainer::Mpg, StreamKind::Subtitle) => {
-                dropped_other_subs += 1;
-                StreamAction::Drop
-            }
-            (TargetContainer::Mpg, StreamKind::Attachment) => {
-                dropped_attachments += 1;
-                StreamAction::Drop
-            }
-            (TargetContainer::Mpg, StreamKind::Data | StreamKind::Unknown) => StreamAction::Drop,
-            (TargetContainer::Ogv, StreamKind::Video) => {
-                if s.is_attached_pic {
-                    dropped_attachments += 1;
-                    StreamAction::Drop
-                } else if is_ogv_video(&codec) {
-                    StreamAction::Copy
-                } else {
-                    blocked = true;
-                    advisories.push(RemuxAdvisory {
-                        severity: AdvisorySeverity::Loss,
-                        message: format!(
-                            "OGV cannot hold {} video without re-encoding (needs Theora, VP8, or Dirac).",
-                            codec.to_uppercase()
-                        ),
-                    });
-                    StreamAction::Drop
-                }
-            }
-            (TargetContainer::Ogv, StreamKind::Audio) => {
-                if is_ogv_audio(&codec) {
-                    StreamAction::Copy
-                } else {
-                    blocked = true;
-                    advisories.push(RemuxAdvisory {
-                        severity: AdvisorySeverity::Loss,
-                        message: format!(
-                            "OGV cannot hold {} audio without re-encoding (needs Vorbis, Opus, or FLAC).",
-                            codec.to_uppercase()
-                        ),
-                    });
-                    StreamAction::Drop
-                }
-            }
-            (TargetContainer::Ogv, StreamKind::Subtitle) => {
-                dropped_other_subs += 1;
-                StreamAction::Drop
-            }
-            (TargetContainer::Ogv, StreamKind::Attachment) => {
-                dropped_attachments += 1;
-                StreamAction::Drop
-            }
-            (TargetContainer::Ogv, StreamKind::Data | StreamKind::Unknown) => StreamAction::Drop,
-            (TargetContainer::ThreeGp, StreamKind::Video) => {
-                if s.is_attached_pic {
-                    dropped_attachments += 1;
-                    StreamAction::Drop
-                } else if is_3gp_video(&codec) {
-                    StreamAction::Copy
-                } else {
-                    blocked = true;
-                    advisories.push(RemuxAdvisory {
-                        severity: AdvisorySeverity::Loss,
-                        message: format!(
-                            "3GP cannot hold {} video without re-encoding (needs H.264, MPEG-4, or H.263).",
-                            codec.to_uppercase()
-                        ),
-                    });
-                    StreamAction::Drop
-                }
-            }
-            (TargetContainer::ThreeGp, StreamKind::Audio) => {
-                if is_3gp_audio(&codec) {
-                    StreamAction::Copy
-                } else {
-                    blocked = true;
-                    advisories.push(RemuxAdvisory {
-                        severity: AdvisorySeverity::Loss,
-                        message: format!(
-                            "3GP cannot hold {} audio without re-encoding (needs AAC or AMR).",
-                            codec.to_uppercase()
-                        ),
-                    });
-                    StreamAction::Drop
-                }
-            }
-            (TargetContainer::ThreeGp, StreamKind::Subtitle) => {
-                if codec == "mov_text" {
-                    StreamAction::Copy
-                } else if codec == "ass" || codec == "ssa" {
-                    converted_ass_subs += 1;
-                    StreamAction::ConvertSubtitle("mov_text")
-                } else if is_text_sub(&codec) {
-                    converted_text_subs += 1;
-                    StreamAction::ConvertSubtitle("mov_text")
-                } else if is_bitmap_sub(&codec) {
-                    dropped_bitmap_subs += 1;
-                    StreamAction::Drop
-                } else {
-                    dropped_other_subs += 1;
-                    StreamAction::Drop
-                }
-            }
-            (TargetContainer::ThreeGp, StreamKind::Attachment) => {
-                dropped_attachments += 1;
-                StreamAction::Drop
-            }
-            (TargetContainer::ThreeGp, StreamKind::Data | StreamKind::Unknown) => {
-                StreamAction::Drop
-            }
-            (TargetContainer::Mxf, StreamKind::Video) => {
-                if s.is_attached_pic {
-                    dropped_attachments += 1;
-                    StreamAction::Drop
-                } else {
-                    StreamAction::Copy
-                }
-            }
-            (TargetContainer::Mxf, StreamKind::Audio) => StreamAction::Copy,
-            (TargetContainer::Mxf, StreamKind::Subtitle) => {
-                dropped_other_subs += 1;
-                StreamAction::Drop
-            }
-            (TargetContainer::Mxf, StreamKind::Attachment) => {
-                dropped_attachments += 1;
-                StreamAction::Drop
-            }
-            (TargetContainer::Mxf, StreamKind::Data | StreamKind::Unknown) => StreamAction::Drop,
+            StreamKind::Data | StreamKind::Unknown => StreamAction::Drop,
         };
         actions.push((s.clone(), action));
     }
@@ -494,7 +334,13 @@ fn plan_remux_inner(
             message: "Embedded fonts will be skipped.".into(),
         });
     }
-    if has_flac_in_mp4 {
+    if dropped_covers > 0 {
+        advisories.push(RemuxAdvisory {
+            severity: AdvisorySeverity::Loss,
+            message: "The cover picture will be skipped.".into(),
+        });
+    }
+    if has_lossless_in_mp4 {
         advisories.push(RemuxAdvisory {
             severity: AdvisorySeverity::Warning,
             message: "Lossless audio may not play on older players.".into(),
@@ -529,7 +375,7 @@ fn plan_remux_inner(
             let first = if replace_original && !same_ext {
                 parent.join(format!("{stem}.{clean_ext}"))
             } else if same_ext {
-                parent.join(format!("{stem} (remuxed).{clean_ext}"))
+                parent.join(format!("{stem} (converted).{clean_ext}"))
             } else {
                 parent.join(format!("{stem}.{clean_ext}"))
             };
@@ -539,16 +385,16 @@ fn plan_remux_inner(
                 let mut found = None;
                 for n in 1..10_000u32 {
                     let cand = if n == 1 && same_ext && !replace_original {
-                        parent.join(format!("{stem} (remuxed 2).{clean_ext}"))
+                        parent.join(format!("{stem} (converted 2).{clean_ext}"))
                     } else if n == 1 && !same_ext {
-                        parent.join(format!("{stem} (remuxed).{clean_ext}"))
+                        parent.join(format!("{stem} (converted).{clean_ext}"))
                     } else {
                         let num = if same_ext && !replace_original {
                             n + 1
                         } else {
                             n
                         };
-                        parent.join(format!("{stem} (remuxed {num}).{clean_ext}"))
+                        parent.join(format!("{stem} (converted {num}).{clean_ext}"))
                     };
                     if let Some(chosen) = pick(&cand) {
                         found = Some(chosen);
@@ -565,12 +411,12 @@ fn plan_remux_inner(
         if std::fs::symlink_metadata(crate::engine::extended_path(&direct)).is_err() {
             direct
         } else {
-            fs_safe::non_colliding_output_path(source, target.ext(), "remuxed").unwrap_or(direct)
+            fs_safe::non_colliding_output_path(source, target.ext(), "converted").unwrap_or(direct)
         }
     } else if replace_original && same_ext {
         source.to_path_buf()
     } else {
-        fs_safe::non_colliding_output_path(source, target.ext(), "remuxed")
+        fs_safe::non_colliding_output_path(source, target.ext(), "converted")
             .unwrap_or_else(|_| source.with_extension(target.ext()))
     };
 
@@ -733,7 +579,10 @@ mod tests {
         let probe = sample_anime_probe();
         let plan = plan_remux(&probe, TargetContainer::WebM, &probe.path, false);
         assert!(plan.blocked);
-        assert!(plan.advisories.iter().any(|a| a.message.contains("VP8")));
+        assert_eq!(
+            plan.advisories[0].message,
+            "WebM can't hold this video. Try MKV."
+        );
     }
 
     #[test]
@@ -748,6 +597,11 @@ mod tests {
         );
 
         let avi = plan_remux(&probe, TargetContainer::Avi, &probe.path, false);
+        // FFmpeg writes HEVC into AVI without an error, but nothing can play the result.
+        assert!(avi.blocked);
+        let mut h264 = sample_anime_probe();
+        h264.streams[0].codec = "h264".into();
+        let avi = plan_remux(&h264, TargetContainer::Avi, &h264.path, false);
         assert!(!avi.blocked);
         assert_eq!(avi.stream_actions[0].1, StreamAction::Copy);
         assert_eq!(avi.stream_actions[3].1, StreamAction::Drop);
@@ -760,7 +614,12 @@ mod tests {
         let flv = plan_remux(&probe, TargetContainer::Flv, &probe.path, false);
         assert!(flv.blocked);
 
+        // The sample has a FLAC track, which TS files cannot carry.
         let m2ts = plan_remux(&probe, TargetContainer::M2ts, &probe.path, false);
+        assert!(m2ts.blocked);
+        let mut ac3 = sample_anime_probe();
+        ac3.streams[1].codec = "ac3".into();
+        let m2ts = plan_remux(&ac3, TargetContainer::M2ts, &ac3.path, false);
         assert!(!m2ts.blocked);
         assert_eq!(m2ts.stream_actions[4].1, StreamAction::Copy);
 
@@ -772,5 +631,54 @@ mod tests {
 
         let gp = plan_remux(&probe, TargetContainer::ThreeGp, &probe.path, false);
         assert!(gp.blocked);
+    }
+
+    #[test]
+    fn mkv_converts_mp4_subtitles_and_leaves_out_data_tracks() {
+        let mut probe = sample_anime_probe();
+        probe.streams[3].codec = "mov_text".into();
+        probe.streams[5].kind = StreamKind::Data;
+        probe.streams[5].codec = "tmcd".into();
+        let mkv = plan_remux(&probe, TargetContainer::Mkv, &probe.path, false);
+        assert!(!mkv.blocked);
+        assert_eq!(
+            mkv.stream_actions[3].1,
+            StreamAction::ConvertSubtitle("srt")
+        );
+        assert_eq!(mkv.stream_actions[4].1, StreamAction::Copy);
+        assert_eq!(mkv.stream_actions[5].1, StreamAction::Drop);
+
+        probe.streams[5].codec = "gpmd".into();
+        let mov = plan_remux(&probe, TargetContainer::Mp4, &probe.path, false);
+        assert_eq!(mov.stream_actions[5].1, StreamAction::Copy);
+    }
+
+    #[test]
+    fn teletext_does_not_stop_a_tv_recording_from_becoming_an_mkv() {
+        let mut probe = sample_anime_probe();
+        let subtitle = probe
+            .streams
+            .iter_mut()
+            .find(|s| s.kind == StreamKind::Subtitle);
+        subtitle.unwrap().codec = "dvb_teletext".into();
+        let plan = plan_remux(&probe, TargetContainer::Mkv, Path::new("a.ts"), false);
+        assert!(!plan.blocked);
+        let teletext = plan
+            .stream_actions
+            .iter()
+            .find(|(s, _)| s.codec == "dvb_teletext");
+        assert_eq!(teletext.unwrap().1, StreamAction::Drop);
+        let skipped = "Unsupported subtitles will be skipped.";
+        assert!(plan.advisories.iter().any(|a| a.message == skipped));
+    }
+
+    #[test]
+    fn repeated_blocked_tracks_are_explained_once() {
+        let mut probe = sample_anime_probe();
+        probe.streams[1].codec = "aac".into();
+        let webm = plan_remux(&probe, TargetContainer::WebM, &probe.path, false);
+        let audio = "WebM can't hold this audio. Try MKV.";
+        let said = webm.advisories.iter().filter(|a| a.message == audio);
+        assert_eq!(said.count(), 1);
     }
 }

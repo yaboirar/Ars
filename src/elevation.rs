@@ -6,38 +6,40 @@ use std::path::Path;
 use windows_sys::Win32::{
     Foundation::*, System::Threading::*, UI::Shell::*, UI::WindowsAndMessaging::SW_HIDE,
 };
+const BROKEN: &str = "Run the Ars setup again to repair the right-click menu.";
+#[cfg(windows)]
+const REFUSED: &str = "Windows could not change the menu. It stays under Show more options.";
 #[cfg(windows)]
 pub fn run(path: &Path, action: &str) -> Result<(), String> {
     use std::os::windows::fs::MetadataExt;
     if !matches!(action, "trust-modern" | "remove-modern-trust") {
-        return Err("Unsupported elevated maintenance action.".into());
+        return Err(BROKEN.into());
     }
     if !path.is_absolute() {
-        return Err("Maintenance helper path must be absolute.".into());
+        return Err(BROKEN.into());
     }
-    let meta = std::fs::symlink_metadata(path)
-        .map_err(|_| "Maintenance helper executable is missing.".to_owned())?;
+    let meta = std::fs::symlink_metadata(path).map_err(|_| BROKEN)?;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
     if !meta.file_type().is_file()
         || meta.file_type().is_symlink()
         || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
     {
-        return Err("Maintenance helper path is not a regular file.".into());
+        return Err(BROKEN.into());
     }
-    let path_canon = path.canonicalize().map_err(|e| e.to_string())?;
+    let path_canon = path.canonicalize().map_err(|_| BROKEN)?;
     let exe_canon = std::env::current_exe()
         .and_then(|p| p.canonicalize())
-        .map_err(|e| e.to_string())?;
+        .map_err(|_| BROKEN)?;
     if path_canon.parent() != exe_canon.parent()
         || !path_canon
             .file_name()
             .is_some_and(|n| n.eq_ignore_ascii_case("ars-maintenance.exe"))
     {
-        return Err("Refusing to elevate an untrusted maintenance helper.".into());
+        return Err(BROKEN.into());
     }
     let dir_wide: Vec<u16> = path_canon
         .parent()
-        .ok_or("Invalid maintenance helper directory.")?
+        .ok_or(BROKEN)?
         .as_os_str()
         .encode_wide()
         .chain(Some(0))
@@ -60,13 +62,13 @@ pub fn run(path: &Path, action: &str) -> Result<(), String> {
         info.nShow = SW_HIDE;
         if ShellExecuteExW(&mut info) == 0 {
             return Err(if GetLastError() == ERROR_CANCELLED {
-                "Windows approval was cancelled. Nothing was enabled.".into()
+                "You did not allow it, so nothing changed.".into()
             } else {
-                std::io::Error::last_os_error().to_string()
+                REFUSED.into()
             });
         }
         if info.hProcess.is_null() {
-            return Err("Windows returned no integration process.".into());
+            return Err(REFUSED.into());
         }
         let wait = WaitForSingleObject(info.hProcess, 120_000);
         let mut exit = 1;
@@ -77,12 +79,12 @@ pub fn run(path: &Path, action: &str) -> Result<(), String> {
         };
         CloseHandle(info.hProcess);
         if wait != WAIT_OBJECT_0 || read == 0 || exit != 0 {
-            return Err("Windows could not complete the integration change. The classic menu remains available.".into());
+            return Err(REFUSED.into());
         }
     }
     Ok(())
 }
 #[cfg(not(windows))]
 pub fn run(_path: &Path, _action: &str) -> Result<(), String> {
-    Err("This action is only available on Windows.".into())
+    Err(BROKEN.into())
 }

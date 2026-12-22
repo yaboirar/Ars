@@ -12,7 +12,7 @@
 
 use super::MediaError;
 use super::aac_parse;
-use super::ffmpeg::ffmpeg_file_arg;
+use super::ffmpeg::{ProgressReader, ffmpeg_file_arg};
 use super::fs_safe;
 use super::install::FfmpegPaths;
 use super::process::{ProcessError, run_command_cancelable};
@@ -27,11 +27,20 @@ const COPY_BUF_SIZE: usize = 64 * 1024;
 const MAX_MOOV_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_SINGLE_NAL: usize = 16 * 1024 * 1024;
 
+/// How much of a broken video a trial rebuild reads, and how many frames of it must play.
+const TRIAL_BYTES: u64 = 12 * 1024 * 1024;
+const TRIAL_FRAMES: usize = 45;
+/// Videos tried from one folder before giving up. The closest in time come first.
+const MAX_CANDIDATES: usize = 24;
+
 const MAX_REF_MKV_HEADER: usize = 2 * 1024 * 1024;
 const MKV_EBML_MAGIC: [u8; 4] = [0x1A, 0x45, 0xDF, 0xA3];
 const MKV_SEGMENT_ID: [u8; 4] = [0x18, 0x53, 0x80, 0x67];
 const MKV_TRACKS_ID: [u8; 4] = [0x16, 0x54, 0xAE, 0x6B];
 const MKV_CLUSTER_ID: [u8; 4] = [0x1F, 0x43, 0xB6, 0x75];
+
+/// Shown on a file that cannot be rebuilt by itself when its folder has nothing to borrow from.
+pub const NEEDS_GOOD_VIDEO: &str = "Needs a good video from the same camera";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecoveryMode {
@@ -45,12 +54,26 @@ pub struct BrokenAssessment {
     pub mode: RecoveryMode,
     pub size_bytes: u64,
     pub format_label: String,
+    /// Nothing is cut off and the index is there, so the file is probably fine.
+    pub complete: bool,
+    /// Its end or its index is missing for sure. Some formats do not tell either way.
+    pub cut_off: bool,
 }
 
-fn mp4_has_moov(path: &Path, file_len: u64) -> bool {
+/// Whether an AVI ends before its own header says it should. A recording that crashed never got
+/// its size written.
+fn avi_is_cut_off(head: &[u8], file_len: u64) -> bool {
+    let size = head.get(4..8).and_then(|b| b.try_into().ok());
+    let size = size.map_or(0, u32::from_le_bytes);
+    head.starts_with(b"RIFF") && (size == 0 || u64::from(size) > file_len)
+}
+
+/// Whether an MP4 still has its index, and whether nothing is cut off at its end.
+fn mp4_index(path: &Path, file_len: u64) -> (bool, bool) {
     let Ok(mut file) = File::open(crate::engine::extended_path(path)) else {
-        return false;
+        return (false, false);
     };
+    let mut found = false;
     let mut offset = 0u64;
     let mut hdr_buf = [0u8; 16];
     for _ in 0..1024 {
@@ -75,12 +98,30 @@ fn mp4_has_moov(path: &Path, file_len: u64) -> bool {
         if box_len < hdr || offset.saturating_add(box_len) > file_len {
             break;
         }
-        if &kind == b"moov" && box_len > hdr {
-            return true;
-        }
+        found |= &kind == b"moov" && box_len > hdr;
         offset += box_len;
     }
-    false
+    (found, found && offset == file_len)
+}
+
+/// Whether an MKV or WebM is as long as its header says.
+fn mkv_is_whole(head: &[u8], file_len: u64) -> bool {
+    let Some(at) = head.windows(4).position(|w| w == MKV_SEGMENT_ID) else {
+        return false;
+    };
+    let Some(&first) = head.get(at + 4) else {
+        return false;
+    };
+    let extra = first.leading_zeros() as usize;
+    let Some(rest) = head.get(at + 5..at + 5 + extra).filter(|_| extra < 8) else {
+        return false;
+    };
+    let mask = 0x7Fu8.checked_shr(extra as u32).unwrap_or(0);
+    let unknown = first & mask == mask && rest.iter().all(|&b| b == 0xFF);
+    let size = rest
+        .iter()
+        .fold(u64::from(first & mask), |n, &b| (n << 8) | u64::from(b));
+    !unknown && (at as u64 + 5 + extra as u64).saturating_add(size) <= file_len
 }
 
 /// Fast (<2 ms) pure-Rust check to classify what a broken video needs without spawning FFmpeg.
@@ -113,7 +154,8 @@ pub fn inspect_broken(path: &Path) -> BrokenAssessment {
     let looks_isobmff = matches!(ext.as_str(), "mp4" | "mov" | "m4v" | "3gp")
         || (head.len() >= 8 && &head[4..8] == b"ftyp");
     if looks_isobmff {
-        let mode = if mp4_has_moov(path, size_bytes) {
+        let (has_index, complete) = mp4_index(path, size_bytes);
+        let mode = if has_index {
             RecoveryMode::DirectSalvage
         } else {
             RecoveryMode::NeedsReferenceMp4
@@ -122,6 +164,8 @@ pub fn inspect_broken(path: &Path) -> BrokenAssessment {
             mode,
             size_bytes,
             format_label,
+            complete,
+            cut_off: !complete,
         };
     }
 
@@ -134,10 +178,13 @@ pub fn inspect_broken(path: &Path) -> BrokenAssessment {
         } else {
             RecoveryMode::NeedsReferenceMkv
         };
+        let complete = mode == RecoveryMode::DirectSalvage && mkv_is_whole(&head, size_bytes);
         return BrokenAssessment {
             mode,
             size_bytes,
             format_label,
+            complete,
+            cut_off: !complete,
         };
     }
 
@@ -145,22 +192,21 @@ pub fn inspect_broken(path: &Path) -> BrokenAssessment {
         mode: RecoveryMode::DirectSalvage,
         size_bytes,
         format_label,
+        complete: false,
+        cut_off: avi_is_cut_off(&head, size_bytes),
     }
-}
-
-#[derive(Clone, Debug)]
-pub struct RecoverProgress {
-    pub fraction: Option<f32>,
-    pub status: String,
 }
 
 #[derive(Clone, Debug)]
 pub struct RecoverOutcome {
     pub output_path: PathBuf,
+    #[allow(dead_code)]
     pub video_frames: usize,
     #[allow(dead_code)]
     pub audio_frames: usize,
     pub duration_secs: Option<f64>,
+    /// The good video has sound, but none could be found in the broken one.
+    pub sound_lost: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -197,6 +243,17 @@ enum AudioCodec {
     },
 }
 
+/// A piece of sound or camera data that looks like nothing in particular. Only its size, which
+/// is the same in every video of that camera, tells where it ends.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct KnownChunk {
+    size: usize,
+    sound: bool,
+}
+
+/// More sizes than this in one track mean that they follow no pattern.
+const MAX_CHUNK_SIZES: usize = 24;
+
 struct TrackTemplate {
     tkhd_raw: Vec<u8>,
     mdhd_raw: Vec<u8>,
@@ -206,6 +263,17 @@ struct TrackTemplate {
     dinf_raw: Vec<u8>,
     stsd_raw: Vec<u8>,
     sample_delta: u32,
+    /// Bytes per sample of uncompressed sound, which is kept in whole chunks.
+    pcm_frame: Option<u32>,
+}
+
+impl TrackTemplate {
+    fn sample_count(&self, entries: &[SampleEntry]) -> u32 {
+        match self.pcm_frame {
+            Some(frame) => entries.iter().map(|e| e.size / frame).sum(),
+            None => entries.len() as u32,
+        }
+    }
 }
 
 struct RefInfo {
@@ -214,6 +282,11 @@ struct RefInfo {
     mvhd_timescale: u32,
     video: Option<(TrackTemplate, VideoCodec)>,
     audio: Option<(TrackTemplate, AudioCodec)>,
+    has_sound: bool,
+    known: Vec<KnownChunk>,
+    /// Its sound is of an unknown kind with pieces of any size, so nothing says what follows a
+    /// frame.
+    loose: bool,
     ext: String,
 }
 
@@ -431,6 +504,59 @@ fn parse_stsz_stats(body: &[u8]) -> (u32, usize) {
     (0, max_sz)
 }
 
+/// The sizes in bytes of the chunks of a track, the most common ones first. Empty when they
+/// follow no pattern.
+fn chunk_sizes(stbl: &[u8], sample_size: Option<usize>) -> Vec<usize> {
+    let child = |kind: &[u8; 4]| find_child(stbl, kind).map_or(&[][..], |(_, body)| body);
+    let number = |body: &[u8], at: usize| -> usize {
+        let bytes = body.get(at..at + 4).and_then(|b| b.try_into().ok());
+        bytes.map_or(0, |b| u32::from_be_bytes(b) as usize)
+    };
+    let (stsc, stsz) = (child(b"stsc"), child(b"stsz"));
+    let chunks = number(child(b"stco"), 4).max(number(child(b"co64"), 4));
+    let sample_size = sample_size.or(Some(number(stsz, 4)).filter(|n| *n > 0));
+    let runs = number(stsc, 4).min(stsc.len().saturating_sub(8) / 12);
+    let samples = number(stsz, 8).min(stsz.len().saturating_sub(12) / 4);
+    let mut sizes: Vec<(usize, usize)> = Vec::new();
+    let mut sample = 0;
+    for run in 0..runs {
+        let at = 8 + run * 12;
+        let (first, each) = (number(stsc, at), number(stsc, at + 4));
+        let next = if run + 1 < runs {
+            number(stsc, at + 12)
+        } else {
+            chunks + 1
+        };
+        let mut left = next.saturating_sub(first);
+        while left > 0 {
+            let (size, count) = if let Some(size) = sample_size {
+                (each.saturating_mul(size), left)
+            } else if sample + each <= samples {
+                let size = (sample..sample + each)
+                    .map(|i| number(stsz, 12 + i * 4))
+                    .sum();
+                sample += each;
+                (size, 1)
+            } else {
+                break;
+            };
+            left -= count;
+            match sizes.iter().position(|(known, _)| *known == size) {
+                Some(at) => sizes[at].1 += count,
+                None if size == 0 => {}
+                None if sizes.len() == MAX_CHUNK_SIZES => return Vec::new(),
+                None => sizes.push((size, count)),
+            }
+            if each == 0 {
+                break;
+            }
+        }
+    }
+    sizes.retain(|(size, _)| *size <= MAX_SINGLE_NAL);
+    sizes.sort_by_key(|(_, seen)| std::cmp::Reverse(*seen));
+    sizes.into_iter().map(|(size, _)| size).collect()
+}
+
 fn parse_video_codec(stsd_body: &[u8], max_sample: usize) -> Option<VideoCodec> {
     if stsd_body.len() < 16 {
         return None;
@@ -524,14 +650,28 @@ fn parse_audio_codec(stsd_body: &[u8], fixed_sz: u32, max_sample: usize) -> Opti
                     });
                 }
             }
-            b"ac-3" => {
+            b"ac-3" | b"ec-3" => {
                 let max_s = max_sample.max(4096);
                 return Some(AudioCodec::Ac3 { max_sample: max_s });
             }
-            b"sowt" | b"twos" | b"lpcm" | b"fl32" | b"in24" | b"in32" if fixed_sz > 0 => {
-                return Some(AudioCodec::FixedPcm {
-                    sample_size: fixed_sz as usize,
-                });
+            b"sowt" | b"twos" | b"lpcm" | b"fl32" | b"fl64" | b"in24" | b"in32" | b"raw "
+            | b"ipcm" | b"fpcm" | b"alaw" | b"ulaw"
+                if fixed_sz > 0 =>
+            {
+                // Older QuickTime files say 1 here and mean one sample of every channel.
+                let channels = usize::from(u16::from_be_bytes(body[16..18].try_into().ok()?));
+                let bits = usize::from(u16::from_be_bytes(body[18..20].try_into().ok()?));
+                let bits = if matches!(&kind, b"alaw" | b"ulaw") {
+                    8
+                } else {
+                    bits
+                };
+                let sample_size = if fixed_sz == 1 {
+                    (channels * bits / 8).max(1)
+                } else {
+                    fixed_sz as usize
+                };
+                return Some(AudioCodec::FixedPcm { sample_size });
             }
             _ => {}
         }
@@ -600,6 +740,9 @@ fn parse_reference(path: &Path) -> Result<RefInfo, String> {
 
     let mut video = None;
     let mut audio = None;
+    let mut has_sound = false;
+    let mut known: Vec<KnownChunk> = Vec::new();
+    let mut loose = false;
 
     for (kind, _raw, trak_body) in iter_boxes(&moov) {
         if &kind != b"trak" {
@@ -624,9 +767,16 @@ fn parse_reference(path: &Path) -> Result<RefInfo, String> {
             continue;
         }
         let handler: [u8; 4] = hdlr_body[8..12].try_into().unwrap();
+        has_sound |= &handler == b"soun";
         let Some((_, minf)) = find_child(mdia, b"minf") else {
             continue;
         };
+        if !matches!(&handler, b"vide" | b"soun")
+            && let Some((_, stbl)) = find_child(minf, b"stbl")
+        {
+            let sizes = chunk_sizes(stbl, None).into_iter();
+            known.extend(sizes.map(|size| KnownChunk { size, sound: false }));
+        }
         let media_header_raw = find_child(minf, b"vmhd")
             .or_else(|| find_child(minf, b"smhd"))
             .map(|(r, _)| r.to_vec());
@@ -649,7 +799,7 @@ fn parse_reference(path: &Path) -> Result<RefInfo, String> {
             .map(|(_, b)| parse_stsz_stats(b))
             .unwrap_or((0, 0));
 
-        let tmpl = TrackTemplate {
+        let mut tmpl = TrackTemplate {
             tkhd_raw: tkhd_raw.to_vec(),
             mdhd_raw: mdhd_raw.to_vec(),
             mdhd_timescale,
@@ -658,16 +808,31 @@ fn parse_reference(path: &Path) -> Result<RefInfo, String> {
             dinf_raw: dinf_raw.to_vec(),
             stsd_raw: stsd_raw.to_vec(),
             sample_delta,
+            pcm_frame: None,
         };
 
         if &handler == b"vide" && video.is_none() {
             if let Some(vc) = parse_video_codec(stsd_body, max_sample) {
                 video = Some((tmpl, vc));
             }
-        } else if &handler == b"soun"
-            && audio.is_none()
-            && let Some(ac) = parse_audio_codec(stsd_body, fixed_sz, max_sample)
-        {
+        } else if &handler == b"soun" && audio.is_none() {
+            let Some(ac) = parse_audio_codec(stsd_body, fixed_sz, max_sample) else {
+                // It cannot be rebuilt, but it can still be stepped over.
+                let sizes = chunk_sizes(stbl, None);
+                loose |= sizes.is_empty();
+                known.extend(
+                    sizes
+                        .into_iter()
+                        .map(|size| KnownChunk { size, sound: false }),
+                );
+                continue;
+            };
+            if let AudioCodec::FixedPcm { sample_size } = ac {
+                tmpl.pcm_frame = u32::try_from(sample_size).ok();
+                let sizes = chunk_sizes(stbl, Some(sample_size)).into_iter();
+                let sizes = sizes.map(|size| KnownChunk { size, sound: true });
+                known.splice(0..0, sizes);
+            }
             audio = Some((tmpl, ac));
         }
     }
@@ -678,6 +843,7 @@ fn parse_reference(path: &Path) -> Result<RefInfo, String> {
         );
     }
 
+    let audio_is_unknown = audio.is_none();
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -691,6 +857,9 @@ fn parse_reference(path: &Path) -> Result<RefInfo, String> {
         mvhd_timescale,
         video,
         audio,
+        has_sound,
+        loose: loose && audio_is_unknown,
+        known,
         ext,
     })
 }
@@ -975,8 +1144,17 @@ const AC3_FRAME_SIZES: [[u16; 3]; 38] = [
 ];
 
 fn match_ac3_frame(data: &[u8]) -> Option<usize> {
-    if data.len() < 5 || data[0] != 0x0B || data[1] != 0x77 {
+    if data.len() < 6 || data[0] != 0x0B || data[1] != 0x77 {
         return None;
+    }
+    // Dolby Digital Plus writes its size as a number. The extra channels of one moment follow as
+    // frames of their own and belong to the same sample.
+    if (11..=16).contains(&(data[5] >> 3)) {
+        let len = (usize::from(data[2] & 7) << 8 | usize::from(data[3])) * 2 + 2;
+        let rest = data.get(len..)?;
+        let is_extra = rest.len() >= 6 && rest[..2] == [0x0B, 0x77] && rest[2] >> 6 == 1;
+        let extra = is_extra.then(|| match_ac3_frame(rest)).flatten();
+        return Some(len + extra.unwrap_or(0));
     }
     let fscod = usize::from(data[4] >> 6);
     let frmsizecod = usize::from(data[4] & 0x3F);
@@ -1027,25 +1205,81 @@ fn match_audio(data: &[u8], ac: AudioCodec, vc: VideoCodec) -> Option<usize> {
             let len = match_ac3_frame(data)?;
             (len <= max_sample).then_some(len)
         }
-        AudioCodec::FixedPcm { sample_size } => {
-            (sample_size > 0 && data.len() >= sample_size).then_some(sample_size)
-        }
+        // Any bytes at all can be uncompressed sound. It is found by the size of its chunks.
+        AudioCodec::FixedPcm { .. } => None,
     }
 }
 
+/// Whether what comes after a frame makes sense: another frame, sound, one or two chunks of a
+/// known size and then a frame, or the end of the data.
+fn frame_is_followed(
+    rest: &[u8],
+    vc: VideoCodec,
+    ac: Option<AudioCodec>,
+    known: &[KnownChunk],
+) -> bool {
+    rest.len() <= 32
+        || match_video(rest, vc).is_some()
+        || ac.is_some_and(|ac| match_audio(rest, ac, vc).is_some())
+        || chunks_before_frame(rest, vc, known).is_some()
+}
+
+/// One or two chunks of a known size that end where a frame starts.
+fn chunks_before_frame(
+    data: &[u8],
+    vc: VideoCodec,
+    known: &[KnownChunk],
+) -> Option<(KnownChunk, Option<KnownChunk>)> {
+    let ends_at_frame = |rest: &[u8]| rest.len() <= 32 || match_video(rest, vc).is_some();
+    let after = |chunk: &KnownChunk| data.get(chunk.size..);
+    if let Some(one) = known.iter().find(|c| after(c).is_some_and(ends_at_frame)) {
+        return Some((*one, None));
+    }
+    known.iter().find_map(|first| {
+        let rest = after(first)?;
+        let second = known
+            .iter()
+            .find(|c| rest.get(c.size..).is_some_and(ends_at_frame))?;
+        Some((*first, Some(*second)))
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn scan_mdat(
     file: &mut File,
     mdat_start: u64,
     mdat_end: u64,
     vc: VideoCodec,
     ac: Option<AudioCodec>,
+    known: &[KnownChunk],
+    loose: bool,
     cancel: &AtomicBool,
-    on_progress: &mut dyn FnMut(RecoverProgress),
+    on_progress: &mut dyn FnMut(Option<f32>),
 ) -> Result<(Vec<SampleEntry>, Vec<SampleEntry>), MediaError> {
     let total_len = mdat_end.saturating_sub(mdat_start).max(1);
     let mut video_samples = Vec::new();
     let mut audio_samples = Vec::new();
-    let mut buf = vec![0u8; SCAN_BUF_SIZE];
+    // A frame is only recognised when all of it is in memory, and 4K keyframes can be several
+    // megabytes, so always keep room for the largest one ahead of the read position, and for
+    // the chunks and the frame after it.
+    let max_sample = match vc {
+        VideoCodec::H264 { max_sample, .. } | VideoCodec::H265 { max_sample, .. } => max_sample,
+    };
+    let max_chunk = known.iter().map(|c| c.size).max().unwrap_or(0);
+    let lookahead = 2 * max_sample + 2 * max_chunk;
+    // True while each piece starts right where the last one ended.
+    let mut in_step = true;
+    // Any bytes can look like a frame by chance. One that is not followed by something that makes
+    // sense waits here, and only counts when the next piece does not start in the middle of it.
+    let mut unsure: Option<SampleEntry> = None;
+    let settle = |unsure: &mut Option<SampleEntry>, video: &mut Vec<SampleEntry>, next: u64| {
+        if let Some(frame) = unsure.take()
+            && frame.offset + u64::from(frame.size) <= next
+        {
+            video.push(frame);
+        }
+    };
+    let mut buf = vec![0u8; SCAN_BUF_SIZE.max(lookahead * 2)];
     let mut buf_start = mdat_start;
     let mut buf_len = 0usize;
     let mut pos = mdat_start;
@@ -1087,7 +1321,7 @@ fn scan_mdat(
         let need_refill = pos < buf_start
             || pos >= buf_start + buf_len as u64
             || ((buf_start + buf_len as u64) < mdat_end
-                && (buf_start + buf_len as u64 - pos) < 512 * 1024);
+                && buf_start + (buf_len as u64) - pos < lookahead as u64);
         if need_refill {
             buf_start = pos;
             buf_len = refill(file, pos, &mut buf)?;
@@ -1102,28 +1336,29 @@ fn scan_mdat(
         let pct = (((pos - mdat_start) as f64 / total_len as f64) * 100.0) as u32;
         if pct != last_pct {
             last_pct = pct;
-            on_progress(RecoverProgress {
-                fraction: Some((pos - mdat_start) as f32 / total_len as f32),
-                status: format!("Scanning damaged video… {pct}%"),
-            });
+            on_progress(Some((pos - mdat_start) as f32 / total_len as f32));
         }
 
-        if let Some((au_len, is_key)) = match_video(slice, vc) {
-            if let Ok(sz) = u32::try_from(au_len) {
-                video_samples.push(SampleEntry {
-                    offset: pos,
-                    size: sz,
-                    is_keyframe: is_key,
-                });
-            }
-            pos += au_len as u64;
+        let frame = match_video(slice, vc).map(|(len, is_keyframe)| SampleEntry {
+            offset: pos,
+            size: len as u32,
+            is_keyframe,
+        });
+        if let Some(frame) = frame
+            && frame_is_followed(&slice[frame.size as usize..], vc, ac, known)
+        {
+            settle(&mut unsure, &mut video_samples, pos);
+            video_samples.push(frame);
+            in_step = true;
+            pos += u64::from(frame.size);
             continue;
         }
 
         if let Some(audio_codec) = ac
-            && !matches!(audio_codec, AudioCodec::FixedPcm { .. })
             && let Some(a_len) = match_audio(slice, audio_codec, vc)
         {
+            settle(&mut unsure, &mut video_samples, pos);
+            in_step = true;
             if let Ok(sz) = u32::try_from(a_len) {
                 audio_samples.push(SampleEntry {
                     offset: pos,
@@ -1135,8 +1370,31 @@ fn scan_mdat(
             continue;
         }
 
+        if in_step && let Some((first, second)) = chunks_before_frame(slice, vc, known) {
+            for chunk in std::iter::once(first).chain(second) {
+                if chunk.sound {
+                    audio_samples.push(SampleEntry {
+                        offset: pos,
+                        size: chunk.size as u32,
+                        is_keyframe: true,
+                    });
+                }
+                pos += chunk.size as u64;
+            }
+            continue;
+        }
+
+        if let Some(frame) = frame.filter(|_| in_step || loose) {
+            let free = unsure.is_none_or(|u| u.offset + u64::from(u.size) <= pos);
+            if free {
+                settle(&mut unsure, &mut video_samples, pos);
+                unsure = Some(frame);
+            }
+        }
+        in_step = false;
         pos += 1;
     }
+    settle(&mut unsure, &mut video_samples, mdat_end);
 
     Ok((video_samples, audio_samples))
 }
@@ -1202,7 +1460,7 @@ fn build_trak(
     mvhd_timescale: u32,
     include_stss: bool,
 ) -> Vec<u8> {
-    let sample_count = samples.len() as u32;
+    let sample_count = tmpl.sample_count(samples);
     let mdhd_dur = u64::from(sample_count).saturating_mul(u64::from(tmpl.sample_delta));
     let mvhd_dur = if tmpl.mdhd_timescale > 0 {
         ((mdhd_dur as u128) * u128::from(mvhd_timescale) / u128::from(tmpl.mdhd_timescale))
@@ -1240,22 +1498,39 @@ fn build_trak(
         None
     };
 
-    // stsc: 1 sample per chunk for exact random-access reconstruction.
-    let mut stsc_p = Vec::with_capacity(20);
+    // stsc: 1 sample per chunk for exact random-access reconstruction. Uncompressed sound has
+    // many small samples of one size, so there each chunk stays whole.
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    match tmpl.pcm_frame {
+        None => runs.push((1, 1)),
+        Some(frame) => {
+            for (i, chunk) in samples.iter().enumerate() {
+                let each = chunk.size / frame;
+                if runs.last().is_none_or(|(_, last)| *last != each) {
+                    runs.push((i as u32 + 1, each));
+                }
+            }
+        }
+    }
+    let mut stsc_p = Vec::with_capacity(8 + runs.len() * 12);
     stsc_p.extend_from_slice(&0u32.to_be_bytes());
-    stsc_p.extend_from_slice(&1u32.to_be_bytes());
-    stsc_p.extend_from_slice(&1u32.to_be_bytes());
-    stsc_p.extend_from_slice(&1u32.to_be_bytes());
-    stsc_p.extend_from_slice(&1u32.to_be_bytes());
+    stsc_p.extend_from_slice(&(runs.len() as u32).to_be_bytes());
+    for (first, each) in runs {
+        stsc_p.extend_from_slice(&first.to_be_bytes());
+        stsc_p.extend_from_slice(&each.to_be_bytes());
+        stsc_p.extend_from_slice(&1u32.to_be_bytes());
+    }
     let stsc = make_box(b"stsc", &stsc_p);
 
     // stsz
     let mut stsz_p = Vec::with_capacity(12 + samples.len() * 4);
     stsz_p.extend_from_slice(&0u32.to_be_bytes());
-    stsz_p.extend_from_slice(&0u32.to_be_bytes());
+    stsz_p.extend_from_slice(&tmpl.pcm_frame.unwrap_or(0).to_be_bytes());
     stsz_p.extend_from_slice(&sample_count.to_be_bytes());
-    for s in samples {
-        stsz_p.extend_from_slice(&s.size.to_be_bytes());
+    if tmpl.pcm_frame.is_none() {
+        for s in samples {
+            stsz_p.extend_from_slice(&s.size.to_be_bytes());
+        }
     }
     let stsz = make_box(b"stsz", &stsz_p);
 
@@ -1337,7 +1612,7 @@ fn build_moov(
     if let Some((atmpl, _)) = &ref_info.audio
         && !audio_samples.is_empty()
     {
-        let mdhd_dur = u64::from(audio_samples.len() as u32) * u64::from(atmpl.sample_delta);
+        let mdhd_dur = u64::from(atmpl.sample_count(audio_samples)) * u64::from(atmpl.sample_delta);
         let d = (mdhd_dur as u128 * u128::from(ref_info.mvhd_timescale)
             / u128::from(atmpl.mdhd_timescale.max(1))) as u64;
         max_dur_mvhd = max_dur_mvhd.max(d);
@@ -1394,27 +1669,17 @@ fn verify_with_ffprobe(ffprobe: &Path, file: &Path, cancel: &AtomicBool) -> bool
     out.success && out.stdout_lines.iter().any(|l| !l.trim().is_empty())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn write_recovered_mp4(
+/// Writes the found frames into `dest` with the index borrowed from the good video, and returns
+/// how long the result is.
+fn mux_mp4(
     src: &mut File,
     ref_info: &RefInfo,
-    broken: &Path,
     video_samples: &[SampleEntry],
     audio_samples: &[SampleEntry],
-    ffmpeg_paths: Option<&FfmpegPaths>,
+    dest: &Path,
     cancel: &AtomicBool,
-    on_progress: &mut dyn FnMut(RecoverProgress),
-) -> Result<RecoverOutcome, MediaError> {
-    let parent = broken
-        .parent()
-        .ok_or_else(|| MediaError::Failed("Invalid broken video path.".into()))?;
-    let temp_path =
-        fs_safe::create_sibling_temp_path(parent, &ref_info.ext).map_err(MediaError::Failed)?;
-    let mut guard = TempFileGuard {
-        path: temp_path.clone(),
-        armed: true,
-    };
-
+    on_progress: &mut dyn FnMut(Option<f32>),
+) -> Result<Option<f64>, MediaError> {
     let total_payload: u64 = video_samples
         .iter()
         .chain(audio_samples.iter())
@@ -1449,13 +1714,10 @@ fn write_recovered_mp4(
     );
     debug_assert_eq!(moov.len(), dummy_moov.len());
 
-    on_progress(RecoverProgress {
-        fraction: Some(0.0),
-        status: "Saving recovered video…".into(),
-    });
+    on_progress(Some(0.0));
 
     {
-        let out_file = File::create(crate::engine::extended_path(&temp_path))
+        let out_file = File::create(crate::engine::extended_path(dest))
             .map_err(|e| MediaError::Failed(format!("Could not create output file: {e}")))?;
         let mut w = BufWriter::with_capacity(COPY_BUF_SIZE, out_file);
         w.write_all(&ref_info.ftyp_raw)
@@ -1495,10 +1757,7 @@ fn write_recovered_mp4(
                 let pct = ((written as f64 / total_payload as f64) * 100.0) as u32;
                 if pct != last_pct {
                     last_pct = pct;
-                    on_progress(RecoverProgress {
-                        fraction: Some(written as f32 / total_payload as f32),
-                        status: format!("Saving recovered video… {pct}%"),
-                    });
+                    on_progress(Some(written as f32 / total_payload as f32));
                 }
             }
         }
@@ -1506,21 +1765,128 @@ fn write_recovered_mp4(
             .map_err(|e| MediaError::Failed(format!("Could not finish writing output: {e}")))?;
     }
 
+    Ok(duration_secs)
+}
+
+/// Cameras and OBS often store frames in another order than they are shown. A rebuilt index only
+/// has the stored order, which makes the picture jump back and forth, so FFmpeg works out the
+/// right one and writes it into a new file. `None` when there is nothing to put right.
+fn restore_frame_order(
+    paths: &FfmpegPaths,
+    rebuilt: &Path,
+    ext: &str,
+    duration_secs: Option<f64>,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(Option<f32>),
+) -> Result<Option<TempFileGuard>, MediaError> {
+    let mut ask: Vec<OsString> = ["-v", "error", "-select_streams", "v:0", "-show_entries"]
+        .map(OsString::from)
+        .into();
+    ask.extend(["stream=has_b_frames", "-of", "csv=p=0"].map(OsString::from));
+    super::ffmpeg::push_input_whitelists(&mut ask);
+    ask.push(ffmpeg_file_arg(rebuilt));
+    let limit = Some(std::time::Duration::from_secs(30));
+    let out =
+        super::process::run_command_cancelable_ex(&paths.ffprobe, &ask, cancel, limit, None, None);
+    let reordered = out.is_ok_and(|out| {
+        let count = out.stdout_lines.first().map(|l| l.trim().parse::<u32>());
+        count.is_some_and(|n| n.is_ok_and(|n| n > 0))
+    });
+    let size = fs::metadata(crate::engine::extended_path(rebuilt)).map_or(0, |m| m.len());
+    let parent = rebuilt.parent().unwrap_or_else(|| Path::new("."));
+    // Without room for a second file the first one is still worth having.
+    if !reordered || fs_safe::check_free_space(parent, fs_safe::required_space_for(size)).is_err() {
+        return Ok(None);
+    }
+    let path = fs_safe::create_sibling_temp_path(parent, ext).map_err(MediaError::Failed)?;
+    let guard = TempFileGuard { path, armed: true };
+    let mut args: Vec<OsString> = ["-nostdin", "-y", "-v", "error", "-progress", "pipe:1"]
+        .map(OsString::from)
+        .into();
+    super::ffmpeg::push_input_whitelists(&mut args);
+    args.push(OsString::from("-i"));
+    args.push(ffmpeg_file_arg(rebuilt));
+    let copy = ["-map", "0", "-c", "copy", "-bsf:v", "dts2pts"];
+    args.extend(copy.map(OsString::from));
+    args.extend(["-movflags", "+faststart"].map(OsString::from));
+    args.push(ffmpeg_file_arg(&guard.path));
+    let mut reader = ProgressReader::new("Recovering", None).or_by_size(size);
+    let mut cb = |line: &str| {
+        if let Some(step) = reader.read(line) {
+            on_progress(step.fraction);
+        }
+    };
+    match run_command_cancelable(&paths.ffmpeg, &args, cancel, Some(&mut cb)) {
+        Err(ProcessError::Canceled) => Err(MediaError::Canceled),
+        Ok(out) if out.success => {
+            let whole = match (duration_secs, probe_duration(paths, &guard.path)) {
+                (Some(before), Some(after)) => after + 1. >= before,
+                (_, after) => after.is_some(),
+            };
+            Ok(whole.then_some(guard))
+        }
+        _ => Ok(None),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_recovered_mp4(
+    src: &mut File,
+    ref_info: &RefInfo,
+    broken: &Path,
+    video_samples: &[SampleEntry],
+    audio_samples: &[SampleEntry],
+    ffmpeg_paths: Option<&FfmpegPaths>,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(Option<f32>),
+) -> Result<RecoverOutcome, MediaError> {
+    let parent = broken
+        .parent()
+        .ok_or_else(|| MediaError::Failed("Invalid broken video path.".into()))?;
+    let temp_path =
+        fs_safe::create_sibling_temp_path(parent, &ref_info.ext).map_err(MediaError::Failed)?;
+    let mut guard = TempFileGuard {
+        path: temp_path,
+        armed: true,
+    };
+
+    let duration_secs = mux_mp4(
+        src,
+        ref_info,
+        video_samples,
+        audio_samples,
+        &guard.path,
+        cancel,
+        on_progress,
+    )?;
+
     if let Some(paths) = ffmpeg_paths {
-        on_progress(RecoverProgress {
-            fraction: None,
-            status: "Verifying recovered video…".into(),
-        });
-        if !verify_with_ffprobe(&paths.ffprobe, &temp_path, cancel) {
+        on_progress(None);
+        if !verify_with_ffprobe(&paths.ffprobe, &guard.path, cancel) {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(MediaError::Canceled);
+            }
             return Err(MediaError::Failed(
-                "The rebuilt video still could not be read. Try a different working clip recorded with the same device and settings.".into(),
+                "The rebuilt video still could not be read. Try another good video from the same camera.".into(),
             ));
+        }
+        let ordered = restore_frame_order(
+            paths,
+            &guard.path,
+            &ref_info.ext,
+            duration_secs,
+            cancel,
+            on_progress,
+        )?;
+        if let Some(ordered) = ordered {
+            // The first file is deleted here.
+            guard = ordered;
         }
     }
 
     let final_path = fs_safe::non_colliding_output_path(broken, &ref_info.ext, "recovered")
         .map_err(MediaError::Failed)?;
-    crate::engine::move_no_replace(&temp_path, &final_path)
+    crate::engine::move_no_replace(&guard.path, &final_path)
         .map_err(|e| MediaError::Failed(format!("Could not save recovered video: {e}")))?;
     guard.armed = false;
 
@@ -1529,6 +1895,7 @@ fn write_recovered_mp4(
         video_frames: video_samples.len(),
         audio_frames: audio_samples.len(),
         duration_secs,
+        sound_lost: ref_info.has_sound && audio_samples.is_empty(),
     })
 }
 
@@ -1564,7 +1931,7 @@ fn find_first_mkv_cluster(
     file: &mut File,
     file_len: u64,
     cancel: &AtomicBool,
-    on_progress: &mut dyn FnMut(RecoverProgress),
+    on_progress: &mut dyn FnMut(Option<f32>),
 ) -> Result<Option<u64>, MediaError> {
     let mut buf = vec![0u8; SCAN_BUF_SIZE];
     let mut offset = 0u64;
@@ -1596,10 +1963,7 @@ fn find_first_mkv_cluster(
         let pct = ((offset as f64 / file_len.max(1) as f64) * 100.0) as u32;
         if pct != last_pct {
             last_pct = pct;
-            on_progress(RecoverProgress {
-                fraction: Some(offset as f32 / file_len.max(1) as f32),
-                status: format!("Scanning damaged video… {pct}%"),
-            });
+            on_progress(Some(offset as f32 / file_len.max(1) as f32));
         }
         for i in 0..got - 4 {
             if buf[i..i + 4] == MKV_CLUSTER_ID && buf[i + 4] != 0 {
@@ -1622,15 +1986,10 @@ fn probe_duration(paths: &FfmpegPaths, file: &Path) -> Option<f64> {
         .and_then(|p| p.duration_secs)
 }
 
-fn recover_mkv_with_reference(
-    reference: &Path,
-    broken: &Path,
-    ffmpeg_paths: Option<&FfmpegPaths>,
-    cancel: &AtomicBool,
-    on_progress: &mut dyn FnMut(RecoverProgress),
-) -> Result<RecoverOutcome, MediaError> {
+/// Everything a good MKV or WebM has before its first block of video.
+fn reference_mkv_header(reference: &Path) -> Result<Vec<u8>, MediaError> {
     let mut ref_file = File::open(crate::engine::extended_path(reference))
-        .map_err(|e| MediaError::Failed(format!("Could not open working clip: {e}")))?;
+        .map_err(|e| MediaError::Failed(format!("Could not open the good video: {e}")))?;
     let ref_len = ref_file
         .metadata()
         .map_err(|e| MediaError::Failed(e.to_string()))?
@@ -1639,19 +1998,30 @@ fn recover_mkv_with_reference(
     let mut ref_head = vec![0u8; read_len];
     ref_file
         .read_exact(&mut ref_head)
-        .map_err(|e| MediaError::Failed(format!("Could not read working clip: {e}")))?;
+        .map_err(|e| MediaError::Failed(format!("Could not read the good video: {e}")))?;
     if !ref_head.starts_with(&MKV_EBML_MAGIC) {
         return Err(MediaError::Failed(
-            "Working clip must be a valid MKV or WebM video.".into(),
+            "The good video must be an MKV or WebM.".into(),
         ));
     }
     let Some(cluster_pos) = ref_head.windows(4).position(|w| w == MKV_CLUSTER_ID) else {
         return Err(MediaError::Failed(
-            "Could not read header from the working clip.".into(),
+            "The good video could not be read.".into(),
         ));
     };
     let mut header = ref_head[..cluster_pos].to_vec();
     patch_ebml_segment_unknown_size(&mut header);
+    Ok(header)
+}
+
+fn recover_mkv_with_reference(
+    reference: &Path,
+    broken: &Path,
+    ffmpeg_paths: Option<&FfmpegPaths>,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(Option<f32>),
+) -> Result<RecoverOutcome, MediaError> {
+    let header = reference_mkv_header(reference)?;
 
     let mut broken_file = File::open(crate::engine::extended_path(broken))
         .map_err(|e| MediaError::Failed(format!("Could not open broken video: {e}")))?;
@@ -1663,7 +2033,7 @@ fn recover_mkv_with_reference(
         find_first_mkv_cluster(&mut broken_file, broken_len, cancel, on_progress)?
     else {
         return Err(MediaError::Failed(
-            "No playable video blocks were found inside this file.".into(),
+            "No playable video frames were found inside this file.".into(),
         ));
     };
 
@@ -1692,10 +2062,7 @@ fn recover_mkv_with_reference(
         armed: true,
     };
 
-    on_progress(RecoverProgress {
-        fraction: Some(0.0),
-        status: "Saving recovered video…".into(),
-    });
+    on_progress(Some(0.0));
     {
         let out_file = File::create(crate::engine::extended_path(&raw_tmp))
             .map_err(|e| MediaError::Failed(format!("Could not create output file: {e}")))?;
@@ -1725,10 +2092,7 @@ fn recover_mkv_with_reference(
             let pct = ((written as f64 / total as f64) * 100.0) as u32;
             if pct != last_pct {
                 last_pct = pct;
-                on_progress(RecoverProgress {
-                    fraction: Some(written as f32 / total as f32),
-                    status: format!("Saving recovered video… {pct}%"),
-                });
+                on_progress(Some(written as f32 / total as f32));
             }
         }
         w.flush()
@@ -1739,10 +2103,7 @@ fn recover_mkv_with_reference(
         .map_err(MediaError::Failed)?;
 
     if let Some(paths) = ffmpeg_paths {
-        on_progress(RecoverProgress {
-            fraction: None,
-            status: "Rebuilding seek index…".into(),
-        });
+        on_progress(None);
         let clean_tmp =
             fs_safe::create_sibling_temp_path(parent, &ext).map_err(MediaError::Failed)?;
         let mut clean_guard = TempFileGuard {
@@ -1780,6 +2141,7 @@ fn recover_mkv_with_reference(
                 video_frames: 0,
                 audio_frames: 0,
                 duration_secs,
+                sound_lost: false,
             });
         }
         if !verify_with_ffprobe(&paths.ffprobe, &raw_tmp, cancel) {
@@ -1787,7 +2149,7 @@ fn recover_mkv_with_reference(
                 return Err(MediaError::Canceled);
             }
             return Err(MediaError::Failed(
-                "The rebuilt video still could not be read. Try a different working clip from the same recorder.".into(),
+                "The rebuilt video still could not be read. Try another good video from the same camera.".into(),
             ));
         }
         let duration_secs = probe_duration(paths, &raw_tmp);
@@ -1799,6 +2161,7 @@ fn recover_mkv_with_reference(
             video_frames: 0,
             audio_frames: 0,
             duration_secs,
+            sound_lost: false,
         });
     }
 
@@ -1810,6 +2173,7 @@ fn recover_mkv_with_reference(
         video_frames: 0,
         audio_frames: 0,
         duration_secs: None,
+        sound_lost: false,
     })
 }
 
@@ -1817,7 +2181,7 @@ fn fallback_ffmpeg_remux(
     broken: &Path,
     paths: &FfmpegPaths,
     cancel: &AtomicBool,
-    on_progress: &mut dyn FnMut(RecoverProgress),
+    on_progress: &mut dyn FnMut(Option<f32>),
 ) -> Result<RecoverOutcome, MediaError> {
     let parent = broken
         .parent()
@@ -1838,15 +2202,14 @@ fn fallback_ffmpeg_remux(
         armed: true,
     };
 
-    on_progress(RecoverProgress {
-        fraction: None,
-        status: "Recovering video…".into(),
-    });
+    on_progress(None);
     let mut args = vec![
         OsString::from("-nostdin"),
         OsString::from("-y"),
         OsString::from("-v"),
         OsString::from("error"),
+        OsString::from("-progress"),
+        OsString::from("pipe:1"),
         OsString::from("-err_detect"),
         OsString::from("ignore_err"),
         OsString::from("-fflags"),
@@ -1857,6 +2220,9 @@ fn fallback_ffmpeg_remux(
     args.push(ffmpeg_file_arg(broken));
     args.push(OsString::from("-map"));
     args.push(OsString::from("0"));
+    // Timecode and other data tracks make FFmpeg refuse the whole file.
+    args.push(OsString::from("-dn"));
+    args.push(OsString::from("-ignore_unknown"));
     args.push(OsString::from("-c"));
     args.push(OsString::from("copy"));
     if matches!(ext.as_str(), "mp4" | "mov" | "m4v" | "3gp") {
@@ -1864,16 +2230,21 @@ fn fallback_ffmpeg_remux(
         args.push(OsString::from("+faststart"));
     }
     args.push(ffmpeg_file_arg(&temp_path));
-    let out = run_command_cancelable(&paths.ffmpeg, &args, cancel, None).map_err(|e| match e {
-        ProcessError::Canceled => MediaError::Canceled,
-        ProcessError::Io(m) => MediaError::Failed(m),
-    })?;
+    let size = fs::metadata(crate::engine::extended_path(broken)).map_or(0, |m| m.len());
+    let mut reader = ProgressReader::new("Recovering", None).or_by_size(size);
+    let mut cb = |line: &str| {
+        if let Some(step) = reader.read(line) {
+            on_progress(step.fraction);
+        }
+    };
+    let out = run_command_cancelable(&paths.ffmpeg, &args, cancel, Some(&mut cb));
+    let out = out.map_err(super::ffmpeg::map_proc_err)?;
     if !out.success || !verify_with_ffprobe(&paths.ffprobe, &temp_path, cancel) {
         if cancel.load(Ordering::Relaxed) {
             return Err(MediaError::Canceled);
         }
         return Err(MediaError::Failed(
-            "This file is missing its header. Add a working clip from the same camera, phone, or recorder and try again.".into(),
+            "This video could not be rebuilt by itself. Add a good video from the same camera and try again.".into(),
         ));
     }
     let duration_secs = probe_duration(paths, &temp_path);
@@ -1888,6 +2259,7 @@ fn fallback_ffmpeg_remux(
         video_frames: 0,
         audio_frames: 0,
         duration_secs,
+        sound_lost: false,
     })
 }
 
@@ -1897,23 +2269,20 @@ fn recover_mp4_with_reference(
     broken_len: u64,
     ffmpeg_paths: Option<&FfmpegPaths>,
     cancel: &AtomicBool,
-    on_progress: &mut dyn FnMut(RecoverProgress),
+    on_progress: &mut dyn FnMut(Option<f32>),
 ) -> Result<RecoverOutcome, MediaError> {
-    on_progress(RecoverProgress {
-        fraction: None,
-        status: "Reading working reference video…".into(),
-    });
+    on_progress(None);
     let ref_info = parse_reference(reference).map_err(MediaError::Failed)?;
     let mut broken_file = File::open(crate::engine::extended_path(broken))
         .map_err(|e| MediaError::Failed(format!("Could not open broken video: {e}")))?;
     let Some((mdat_start, mdat_end)) = find_mdat_range(&mut broken_file, broken_len) else {
         return Err(MediaError::Failed(
-            "Could not find video data inside the broken file.".into(),
+            "No playable video frames were found inside this file.".into(),
         ));
     };
     let Some((_, vc)) = ref_info.video.as_ref() else {
         return Err(MediaError::Failed(
-            "The working clip has no supported video track.".into(),
+            "The good video has no supported video track.".into(),
         ));
     };
     let ac = ref_info.audio.as_ref().map(|(_, c)| *c);
@@ -1923,6 +2292,8 @@ fn recover_mp4_with_reference(
         mdat_end,
         *vc,
         ac,
+        &ref_info.known,
+        ref_info.loose,
         cancel,
         on_progress,
     )?;
@@ -1943,16 +2314,222 @@ fn recover_mp4_with_reference(
     )
 }
 
+/// Whether two videos can share an index: MP4 needs MP4, and MKV needs MKV.
+fn same_family(a: &Path, b: &Path) -> bool {
+    let family = |p: &Path| {
+        let ext = p.extension()?.to_str()?.to_ascii_lowercase();
+        match ext.as_str() {
+            "mp4" | "mov" | "m4v" | "3gp" => Some(0),
+            "mkv" | "webm" => Some(1),
+            _ => None,
+        }
+    };
+    family(a).is_some() && family(a) == family(b)
+}
+
+/// Whether reading this file would first download it, as with OneDrive files kept online only.
+fn is_online_only(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+        };
+        meta.file_attributes() & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)
+            != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+/// Healthy videos beside the broken one, the ones filmed closest to it first.
+fn nearby_videos(broken: &Path) -> Vec<PathBuf> {
+    let Some(entries) = broken.parent().and_then(|dir| fs::read_dir(dir).ok()) else {
+        return Vec::new();
+    };
+    let own = crate::engine::key(broken);
+    let when = |p: &Path| fs::metadata(crate::engine::extended_path(p))?.modified();
+    let filmed = when(broken).ok();
+    let own_ext = broken.extension().map(|e| e.to_ascii_lowercase());
+    let mut found: Vec<(bool, std::time::Duration, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .take(5000)
+        .map(|entry| entry.path())
+        .filter(|p| same_family(p, broken) && crate::engine::key(p) != own)
+        .filter_map(|p| {
+            let meta = fs::symlink_metadata(crate::engine::extended_path(&p)).ok()?;
+            if !meta.is_file()
+                || crate::engine::is_reparse_or_symlink(&p, &meta)
+                || is_online_only(&meta)
+            {
+                return None;
+            }
+            let apart = match (filmed, meta.modified().ok()) {
+                (Some(a), Some(b)) => a.duration_since(b).unwrap_or_else(|e| e.duration()),
+                _ => std::time::Duration::MAX,
+            };
+            let other_ext = p.extension().map(|e| e.to_ascii_lowercase()) != own_ext;
+            Some((other_ext, apart, p))
+        })
+        .collect();
+    found.sort();
+    found.into_iter().map(|(_, _, p)| p).collect()
+}
+
+/// Finds a good video the broken one can borrow its index from: first the ones in `known`, which
+/// already worked for another file, then the ones in the same folder.
+pub fn find_reference(
+    broken: &Path,
+    known: &[PathBuf],
+    paths: &FfmpegPaths,
+    cancel: &AtomicBool,
+) -> Option<PathBuf> {
+    let mut best: Option<(f64, PathBuf)> = None;
+    let mut tried = Vec::new();
+    for candidate in known.iter().cloned().chain(nearby_videos(broken)) {
+        if cancel.load(Ordering::Relaxed) || tried.len() >= MAX_CANDIDATES {
+            break;
+        }
+        if tried.contains(&candidate) {
+            continue;
+        }
+        let fit = reference_fit(&candidate, broken, paths, cancel);
+        tried.push(candidate.clone());
+        let Some(fit) = fit else { continue };
+        if fit >= 0.9 {
+            return Some(candidate);
+        }
+        if best.as_ref().is_none_or(|(score, _)| fit > *score) {
+            best = Some((fit, candidate));
+        }
+    }
+    best.map(|(_, path)| path)
+}
+
+/// Rebuilds the first seconds of `broken` with `reference` and plays them. Returns how much of
+/// that part was understood, or `None` when the two do not belong together.
+pub fn reference_fit(
+    reference: &Path,
+    broken: &Path,
+    paths: &FfmpegPaths,
+    cancel: &AtomicBool,
+) -> Option<f64> {
+    if !same_family(reference, broken)
+        || inspect_broken(reference).mode != RecoveryMode::DirectSalvage
+    {
+        return None;
+    }
+    let ext = reference.extension()?.to_str()?.to_ascii_lowercase();
+    let folder = TrialFolder::new()?;
+    let trial = folder.0.join(format!("trial.{ext}"));
+    let fit = if matches!(ext.as_str(), "mkv" | "webm") {
+        trial_mkv(reference, broken, &trial, cancel)?
+    } else {
+        trial_mp4(reference, broken, &trial, cancel)?
+    };
+    plays(&trial, paths, cancel).then_some(fit)
+}
+
+/// A new folder of its own for a trial rebuild. The shared temp folder can hold a link with any
+/// name that can be guessed, so nothing is written there directly.
+struct TrialFolder(PathBuf);
+
+impl TrialFolder {
+    fn new() -> Option<Self> {
+        static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let count = COUNT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("ars-trial-{}-{count}", std::process::id()));
+        #[allow(unused_mut)]
+        let mut folder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
+        // Fails when something with this name is already there, also when it is a link.
+        folder.create(&path).ok()?;
+        Some(Self(path))
+    }
+}
+
+impl Drop for TrialFolder {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn trial_mp4(reference: &Path, broken: &Path, dest: &Path, cancel: &AtomicBool) -> Option<f64> {
+    let info = parse_reference(reference).ok()?;
+    let vc = info.video.as_ref()?.1;
+    let ac = info.audio.as_ref().map(|(_, codec)| *codec);
+    let mut file = File::open(crate::engine::extended_path(broken)).ok()?;
+    let len = file.metadata().ok()?.len();
+    let (start, end) = find_mdat_range(&mut file, len)?;
+    let end = end.min(start + TRIAL_BYTES);
+    let (video, audio) = scan_mdat(
+        &mut file,
+        start,
+        end,
+        vc,
+        ac,
+        &info.known,
+        info.loose,
+        cancel,
+        &mut |_| {},
+    )
+    .ok()?;
+    let read_to = video
+        .iter()
+        .chain(&audio)
+        .map(|s| s.offset + u64::from(s.size))
+        .max()?;
+    let found: u64 = video.iter().chain(&audio).map(|s| u64::from(s.size)).sum();
+    let first_key = video.iter().position(|s| s.is_keyframe)?;
+    let shown = &video[first_key..video.len().min(first_key + TRIAL_FRAMES)];
+    mux_mp4(&mut file, &info, shown, &[], dest, cancel, &mut |_| {}).ok()?;
+    Some(found as f64 / (read_to - start).max(1) as f64)
+}
+
+fn trial_mkv(reference: &Path, broken: &Path, dest: &Path, cancel: &AtomicBool) -> Option<f64> {
+    let header = reference_mkv_header(reference).ok()?;
+    let mut file = File::open(crate::engine::extended_path(broken)).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = find_first_mkv_cluster(&mut file, len, cancel, &mut |_| {}).ok()??;
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut out = File::create(dest).ok()?;
+    out.write_all(&header).ok()?;
+    std::io::copy(&mut file.take(TRIAL_BYTES), &mut out).ok()?;
+    Some(1.)
+}
+
+/// Plays the start of a trial rebuild. A video from another camera makes the player complain
+/// about nearly every frame.
+fn plays(trial: &Path, paths: &FfmpegPaths, cancel: &AtomicBool) -> bool {
+    let mut args: Vec<OsString> = ["-nostdin", "-v", "error"].map(OsString::from).into();
+    super::ffmpeg::push_input_whitelists(&mut args);
+    args.push(OsString::from("-i"));
+    args.push(ffmpeg_file_arg(trial));
+    let frames = TRIAL_FRAMES.to_string();
+    let rest = ["-map", "0:v:0", "-frames:v", &frames, "-f", "null", "-"];
+    args.extend(rest.map(OsString::from));
+    let limit = Some(std::time::Duration::from_secs(30));
+    super::process::run_command_cancelable_ex(&paths.ffmpeg, &args, cancel, limit, None, None)
+        .is_ok_and(|out| {
+            let complaints = out.stderr.lines().filter(|l| !l.trim().is_empty()).count();
+            out.success && complaints * 10 <= TRIAL_FRAMES
+        })
+}
+
 /// Recovers a corrupted or truncated video. Formats with intact headers (MKV, WebM,
-/// AVI, FLV, TS, WMV, MPG, etc.) work without a reference clip; headerless MP4/MOV or
-/// header-damaged MKV/WebM files use an optional working clip from the same recorder.
+/// AVI, FLV, TS, WMV, MPG, etc.) work without one; headerless MP4/MOV or
+/// header-damaged MKV/WebM files borrow it from `reference`, a good video from the same camera.
 /// Neither input file is modified.
 pub fn recover_video(
     reference: Option<&Path>,
     broken: &Path,
     ffmpeg_paths: Option<&FfmpegPaths>,
     cancel: &AtomicBool,
-    on_progress: &mut dyn FnMut(RecoverProgress),
+    on_progress: &mut dyn FnMut(Option<f32>),
 ) -> Result<RecoverOutcome, MediaError> {
     let broken_meta = fs::symlink_metadata(crate::engine::extended_path(broken))
         .map_err(|e| MediaError::Failed(format!("Broken video unavailable: {e}")))?;
@@ -1965,11 +2542,11 @@ pub fn recover_video(
     }
     if let Some(ref_p) = reference {
         let ref_meta = fs::symlink_metadata(crate::engine::extended_path(ref_p))
-            .map_err(|e| MediaError::Failed(format!("Working clip unavailable: {e}")))?;
+            .map_err(|e| MediaError::Failed(format!("The good video is not available: {e}")))?;
         if !ref_meta.file_type().is_file() || crate::engine::is_reparse_or_symlink(ref_p, &ref_meta)
         {
             return Err(MediaError::Failed(
-                "Working clip must be a regular file.".into(),
+                "The good video must be a regular file.".into(),
             ));
         }
     }
@@ -1995,8 +2572,13 @@ pub fn recover_video(
             };
             match fallback_ffmpeg_remux(broken, paths, cancel, on_progress) {
                 Ok(out) => Ok(out),
+                Err(MediaError::Canceled) => Err(MediaError::Canceled),
                 Err(direct_err) => {
-                    if let Some(ref_p) = reference {
+                    let found = match reference {
+                        Some(chosen) => Some(chosen.to_path_buf()),
+                        None => find_reference(broken, &[], paths, cancel),
+                    };
+                    if let Some(ref_p) = found.as_deref() {
                         if matches!(ext.as_str(), "mkv" | "webm") {
                             recover_mkv_with_reference(
                                 ref_p,
@@ -2025,9 +2607,7 @@ pub fn recover_video(
         }
         RecoveryMode::NeedsReferenceMp4 => {
             let Some(ref_p) = reference else {
-                return Err(MediaError::Failed(
-                    "Add a working clip from the same camera, phone, or recorder to rebuild this video.".into(),
-                ));
+                return Err(MediaError::Failed(NEEDS_GOOD_VIDEO.into()));
             };
             recover_mp4_with_reference(
                 ref_p,
@@ -2040,9 +2620,7 @@ pub fn recover_video(
         }
         RecoveryMode::NeedsReferenceMkv => {
             let Some(ref_p) = reference else {
-                return Err(MediaError::Failed(
-                    "The start of this file is damaged. Add a working MKV or WebM clip from the same recorder to rebuild it.".into(),
-                ));
+                return Err(MediaError::Failed(NEEDS_GOOD_VIDEO.into()));
             };
             recover_mkv_with_reference(ref_p, broken, ffmpeg_paths, cancel, on_progress)
         }
@@ -2263,5 +2841,254 @@ mod tests {
         assert!(dec.success, "recovered MKV decode failed: {}", dec.stderr);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Cuts off the end of an MP4, where its index is.
+    fn cut_index(full: &Path, broken: &Path) {
+        let mut bytes = fs::read(full).unwrap();
+        bytes.truncate(bytes.len() * 4 / 5);
+        fs::write(broken, &bytes).unwrap();
+    }
+
+    #[test]
+    fn the_matching_good_video_is_found_in_the_folder() {
+        let Some(paths) = discover_ffmpeg(&crate::engine::data_dir()) else {
+            return;
+        };
+        let root = std::env::temp_dir().join(format!("ars-find-ref-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let cancel = AtomicBool::new(false);
+        let run = |args: &[&str], dest: &Path| {
+            let mut all: Vec<OsString> = args.iter().map(OsString::from).collect();
+            all.push(ffmpeg_file_arg(dest));
+            let out = run_command_cancelable(&paths.ffmpeg, &all, &cancel, None).unwrap();
+            assert!(out.success, "{}", out.stderr);
+        };
+        let full = root.join("full.mp4");
+        let broken = root.join("clip 2.mp4");
+        make_mp4(&paths.ffmpeg, &full, "3");
+        cut_index(&full, &broken);
+        fs::remove_file(&full).unwrap();
+        assert_eq!(
+            inspect_broken(&broken).mode,
+            RecoveryMode::NeedsReferenceMp4
+        );
+
+        // A video from another camera, a broken neighbour and an MKV are no help.
+        let other = root.join("other camera.mp4");
+        let input = ["-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i"];
+        let smaller = [
+            "testsrc2=duration=2:size=640x480:rate=25",
+            "-c:v",
+            "libx264",
+        ];
+        let options = ["-profile:v", "baseline", "-pix_fmt", "yuv420p", "-qp", "35"];
+        run(&[&input[..], &smaller[..], &options[..]].concat(), &other);
+        fs::copy(&broken, root.join("also broken.mp4")).unwrap();
+        make_mp4(&paths.ffmpeg, &root.join("clip.mkv"), "1");
+        assert_eq!(find_reference(&broken, &[], &paths, &cancel), None);
+        assert_eq!(reference_fit(&other, &broken, &paths, &cancel), None);
+
+        let good = root.join("clip 1.mp4");
+        make_mp4(&paths.ffmpeg, &good, "2");
+        let found = find_reference(&broken, &[], &paths, &cancel);
+        assert_eq!(found.as_ref(), Some(&good));
+        assert!(reference_fit(&good, &broken, &paths, &cancel).unwrap() > 0.9);
+        let files = || fs::read_dir(&root).unwrap().count();
+        assert_eq!(files(), 5, "looking must not leave files behind");
+        let done = recover_video(
+            found.as_deref(),
+            &broken,
+            Some(&paths),
+            &cancel,
+            &mut |_| {},
+        );
+        assert!(done.unwrap().video_frames > 30);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recovered_frames_play_in_the_right_order_and_lost_sound_is_told() {
+        let Some(paths) = discover_ffmpeg(&crate::engine::data_dir()) else {
+            return;
+        };
+        let root = std::env::temp_dir().join(format!("ars-order-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let cancel = AtomicBool::new(false);
+        // FFmpeg can sort H.265 frames since 8.1. Ars comes with a newer one, but the tests may
+        // run with an older one.
+        let help = std::process::Command::new(&paths.ffmpeg)
+            .args(["-v", "error", "-h", "bsf=dts2pts"])
+            .output()
+            .unwrap();
+        let sorts_h265 = String::from_utf8_lossy(&help.stdout).contains("hevc");
+        // OBS and many cameras store frames out of order (B-frames), some with plain PCM sound.
+        for (codec, name, sound, keeps_sound) in [
+            ("libx264", "obs.mp4", "aac", true),
+            ("libx265", "phone.mp4", "aac", true),
+            ("libx264", "camera.mov", "pcm_s16le", true),
+            ("libx264", "camera 24.mov", "pcm_s24le", true),
+            ("libx264", "door bell.mov", "pcm_mulaw", true),
+            ("libx264", "movie.mp4", "eac3", true),
+            // These kinds of sound cannot be rebuilt, so Ars has to say so.
+            ("libx264", "old.mov", "mp3", false),
+            ("libx264", "call.mp4", "libopus", false),
+        ] {
+            if codec == "libx265" && !sorts_h265 {
+                continue;
+            }
+            let make = |file: &Path, seconds: &str| {
+                let picture = format!("testsrc2=duration={seconds}:size=320x180:rate=30");
+                let tone = format!("sine=duration={seconds}:sample_rate=48000");
+                std::process::Command::new(&paths.ffmpeg)
+                    .args([
+                        "-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i", &picture,
+                    ])
+                    .args(["-f", "lavfi", "-i", &tone, "-c:v", codec, "-bf", "3"])
+                    .args(["-pix_fmt", "yuv420p", "-c:a", sound])
+                    .arg(file)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            };
+            let good = root.join(format!("good {name}"));
+            let broken = root.join(name);
+            if !make(&good, "2") || !make(&broken, "4") {
+                let may_miss = [codec, sound]
+                    .iter()
+                    .any(|c| ["libx265", "libopus"].contains(c));
+                assert!(may_miss, "{name}: only these are missing in some builds");
+                continue;
+            }
+            cut_index(&broken, &broken);
+            assert_eq!(
+                inspect_broken(&broken).mode,
+                RecoveryMode::NeedsReferenceMp4
+            );
+            let done = recover_video(Some(&good), &broken, Some(&paths), &cancel, &mut |_| {});
+            let done = done.unwrap();
+            assert_eq!(done.sound_lost, !keeps_sound, "{name}");
+            let out = std::process::Command::new(&paths.ffprobe)
+                .args(["-v", "error", "-select_streams", "v:0"])
+                .args(["-show_entries", "frame=pts_time", "-of", "csv=p=0"])
+                .arg(ffmpeg_file_arg(&done.output_path))
+                .output()
+                .unwrap();
+            let times: Vec<f64> = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter_map(|l| l.trim().trim_end_matches(',').parse().ok())
+                .collect();
+            assert!(times.len() > 60, "{name}: only {} frames", times.len());
+            let steady = times
+                .windows(2)
+                .filter(|t| (t[1] - t[0] - 1. / 30.).abs() < 0.005);
+            let steady = steady.count();
+            assert!(
+                steady + 4 >= times.len(),
+                "{name}: {steady} of {}",
+                times.len()
+            );
+            if keeps_sound {
+                let out = std::process::Command::new(&paths.ffmpeg)
+                    .args(["-v", "error", "-i"])
+                    .arg(ffmpeg_file_arg(&done.output_path))
+                    .args(["-map", "0:a", "-f", "s16le", "-ac", "1", "-ar", "8000", "-"])
+                    .output()
+                    .unwrap();
+                let complaints = String::from_utf8_lossy(&out.stderr).into_owned();
+                assert_eq!(complaints, "", "{name}");
+                let seconds = out.stdout.len() as f64 / 16_000.;
+                let picture = times.len() as f64 / 30.;
+                assert!(
+                    (seconds - picture).abs() < 0.3,
+                    "{name}: {seconds} of {picture} s"
+                );
+                // A steady tone crosses zero 880 times a second. Noise would do so far more often.
+                let wave: Vec<i16> = out
+                    .stdout
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|b| i16::from_le_bytes(*b))
+                    .collect();
+                let crossed = wave.windows(2).filter(|w| (w[0] < 0) != (w[1] < 0)).count();
+                let rate = crossed as f64 / seconds;
+                assert!((rate - 880.).abs() < 90., "{name}: {rate}");
+            }
+            let left = fs::read_dir(&root).unwrap().filter_map(Result::ok);
+            let left = left.filter(|e| e.file_name().to_string_lossy().starts_with(".ars"));
+            assert_eq!(left.count(), 0, "temporary files must be gone");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_crashed_avi_recording_is_told_from_a_finished_one() {
+        let finished = [&b"RIFF"[..], &1000u32.to_le_bytes(), b"AVI "].concat();
+        assert!(!avi_is_cut_off(&finished, 1008));
+        assert!(avi_is_cut_off(&finished, 900));
+        let crashed = [&b"RIFF"[..], &0u32.to_le_bytes(), b"AVI "].concat();
+        assert!(avi_is_cut_off(&crashed, 5000));
+        assert!(!avi_is_cut_off(b"\x47\x40\x11", 5000), "not an AVI");
+    }
+
+    #[test]
+    fn a_headerless_mkv_finds_its_good_video_too() {
+        let Some(paths) = discover_ffmpeg(&crate::engine::data_dir()) else {
+            return;
+        };
+        let root = std::env::temp_dir().join(format!("ars-find-mkv-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let cancel = AtomicBool::new(false);
+        let good = root.join("a.mkv");
+        let broken = root.join("b.mkv");
+        make_mp4(&paths.ffmpeg, &good, "2");
+        make_mp4(&paths.ffmpeg, &broken, "3");
+        let mut bytes = fs::read(&broken).unwrap();
+        let cluster = bytes.windows(4).position(|w| w == MKV_CLUSTER_ID).unwrap();
+        bytes[..cluster].fill(0);
+        fs::write(&broken, &bytes).unwrap();
+        assert_eq!(find_reference(&broken, &[], &paths, &cancel), Some(good));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn keyframes_larger_than_one_read_are_all_found() {
+        let path = std::env::temp_dir().join(format!("ars-bigframes-{}.bin", std::process::id()));
+        // Eight 1.5 MB keyframes back to back, the size a 4K camera writes.
+        const FRAME: usize = 1_500_000;
+        let mut data = Vec::with_capacity(FRAME * 8);
+        for _ in 0..8 {
+            data.extend_from_slice(&((FRAME - 4) as u32).to_be_bytes());
+            data.extend_from_slice(&[0x65, 0x88]);
+            data.resize(data.len() + FRAME - 6, 0xFF);
+        }
+        fs::write(&path, &data).unwrap();
+        let (video, audio) = scan_mdat(
+            &mut File::open(&path).unwrap(),
+            0,
+            data.len() as u64,
+            VideoCodec::H264 {
+                nal_len_size: 4,
+                max_sample: FRAME * 3,
+            },
+            None,
+            &[],
+            false,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .unwrap();
+        let _ = fs::remove_file(&path);
+        assert!(audio.is_empty());
+        assert_eq!(video.len(), 8);
+        for (i, sample) in video.iter().enumerate() {
+            assert_eq!(sample.offset, (i * FRAME) as u64);
+            assert!(sample.is_keyframe);
+        }
     }
 }

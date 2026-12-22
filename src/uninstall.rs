@@ -50,16 +50,17 @@ pub fn trusted_install_root() -> Option<PathBuf> {
 pub fn installed() -> Option<PathBuf> {
     trusted_install_root().map(|dir| dir.join("Uninstall.exe"))
 }
+const NOT_OPENED: &str = "The uninstaller did not open. Run the Ars setup again.";
 pub fn launch(path: &Path, parent_pid: u32) -> Result<(), String> {
     if !path.is_absolute()
         || !crate::selection::is_regular_file(path)
         || !trusted_install_root().is_some_and(|dir| path == dir.join("Uninstall.exe"))
     {
-        return Err("The installed uninstaller is missing. Run setup to repair Ars.".into());
+        return Err(NOT_OPENED.into());
     }
     std::process::Command::new(path)
         .arg(format!("/FROMAPP={parent_pid}"))
         .spawn()
         .map(|_| ())
-        .map_err(|e| format!("Could not open the uninstaller: {e}"))
+        .map_err(|_| NOT_OPENED.into())
 }

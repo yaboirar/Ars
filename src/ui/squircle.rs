@@ -131,6 +131,16 @@ pub fn paint_squircle(painter: &Painter, rect: Rect, radius: f32, fill: Color32,
     paint_squircle_stroke(painter, rect, radius, stroke);
 }
 
+fn padded(text: Vec2, min_size: Vec2) -> Vec2 {
+    (text + Vec2::new(28.0, 16.0)).max(min_size)
+}
+
+/// The size `squircle_button` takes for this label, for laying things out around it.
+pub fn button_size(painter: &Painter, label: &str, font: FontId, min_size: Vec2) -> Vec2 {
+    let galley = painter.layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
+    padded(galley.size(), min_size)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn squircle_button(
     ui: &mut Ui,
@@ -151,11 +161,7 @@ pub fn squircle_button(
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_owned(), font, text_color);
-    let pad = Vec2::new(14.0, 8.0);
-    let desired = Vec2::new(
-        (galley.size().x + pad.x * 2.0).max(min_size.x),
-        (galley.size().y + pad.y * 2.0).max(min_size.y),
-    );
+    let desired = padded(galley.size(), min_size);
     let sense = if enabled {
         Sense::click()
     } else {

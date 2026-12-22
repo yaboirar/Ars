@@ -17,7 +17,7 @@
 | Supplied Ars artwork | Separate artwork notice below |
 | Installer components | [NSIS license notices](https://github.com/yaboirar/Ars/blob/main/installer/NSIS-LICENSE.txt) |
 | Rust dependencies and fallback fonts | [Dependency licenses](dependency-licenses.md) |
-| Optional runtime FFmpeg download | Upstream license (downloaded only on first media-tool use if missing from `PATH`) |
+| FFmpeg | GPLv3 in the Windows downloads, LGPL in the Linux archive. See FFmpeg below |
 
 ---
 
@@ -29,9 +29,14 @@ The installer uses unmodified NSIS components, including Modern UI, the System p
 
 `assets/icon.png` is the Ars logo supplied by the maintainer for use in the app, Linux desktop icon, and public repository; `assets/icon.ico` is generated from it for Windows executables and installers. `assets/welcome-logo.png` is the artwork displayed on the Welcome screen, and `assets/github.png` is the repository icon shown inside the app. No separate artwork license has been specified; the source-code MIT license does not automatically grant additional logo or artwork rights.
 
-## Optional FFmpeg download
+## FFmpeg
 
-Ars installers and archives do **not** bundle FFmpeg. When a media tool (**Change Format**, **Diagnose & Fix**, **Recover Video**, or **Audio & Subtitles**) needs `ffmpeg` or `ffprobe` and none is found on your system `PATH`, Ars offers to download a build into your local Ars data directory after verifying its SHA-256 checksum: [GyanD/codexffmpeg](https://github.com/GyanD/codexffmpeg) essentials on Windows x86_64, and [FFmpeg-Builds/FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds) LGPL builds on Windows ARM64 and Linux. Each external download remains subject to its upstream license terms.
+Ars runs [FFmpeg](https://ffmpeg.org) as a separate program and does not link to it. The unmodified programs are in the `ffmpeg` folder of the app (`/usr/lib/ars/ffmpeg` for the `.deb`), together with their license.
+
+- **Windows downloads:** FFmpeg 9.1 essentials from [GyanD/codexffmpeg](https://github.com/GyanD/codexffmpeg), under the **GNU General Public License, version 3**. Source code: https://github.com/FFmpeg/FFmpeg, with build details in the release at that address.
+- **Linux downloads:** the LGPL build from [FFmpeg-Builds/FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds), which also has its build scripts and sources.
+
+If those programs are missing, Ars uses FFmpeg from `PATH`, or downloads the same builds and checks their SHA-256 checksum. The MIT license of Ars does not apply to FFmpeg.
 
 ## Fonts
 

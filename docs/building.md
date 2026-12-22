@@ -19,7 +19,7 @@
 | Windows linker and build tools | GNU tools or Visual Studio C++ build tools for your Rust target |
 | NSIS | Packages the Windows installer |
 | Windows SDK tools | Needed when building the optional Windows 11 menu identity |
-| `curl` and `xz-utils` (Linux) | Needed only for optional on-demand FFmpeg download (`ffmpeg` on `PATH` avoids downloading) |
+| `curl` and `xz-utils` (Linux) | Fetch the FFmpeg that goes into the portable archive |
 
 The project is tested with Rust `1.99.1+` (`1.100.1` on Linux) and `x86_64-pc-windows-gnu`. Using an MSVC target requires its corresponding Visual Studio build tools.
 
@@ -69,7 +69,7 @@ cargo test --locked -p ars
 cargo clippy --locked -p ars --all-targets -- -D warnings
 ```
 
-Optionally install `ffmpeg` via `apt` if you prefer using your distribution's FFmpeg instead of Ars's on-demand checksum-verified download.
+The portable archive and the `.deb` include FFmpeg, checked by checksum. Set `ARS_FFMPEG_DIR` to a folder with `ffmpeg`, `ffprobe`, and `LICENSE.txt` to use your own. A build run straight from `target` uses `ffmpeg` from `PATH`, or downloads it.
 
 Run `target/release/ars`, or open selected videos with `--files`, `--remux`, `--diagnose`, `--recover`, or `--tracks` followed by file paths. Later launches pass their files to the existing window. Settings, downloaded tools, and undo history are stored under `${XDG_DATA_HOME:-$HOME/.local/share}/ars`.
 
@@ -91,11 +91,14 @@ Install [NSIS](https://nsis.sourceforge.io/Download), put `makensis.exe` on PATH
 
 The installer appears in `dist/`. Its version comes from `Cargo.toml`; registered video types come from `src/containers.rs`. Building does not install the app.
 
+The installer includes FFmpeg. `installer/ffmpeg.ps1` downloads the version pinned in `src/media/install.rs` once into `target\ffmpeg` and checks its checksum.
+
 | Option | Use |
 | :--- | :--- |
 | `-TargetDir` | Choose the Cargo output directory |
 | `-OutputDir` | Choose where the installer is written |
 | `-SkipBuild` | Package binaries already built |
+| `-FfmpegDir` | Use `ffmpeg.exe` and `ffprobe.exe` from this folder instead of downloading them |
 | `-ModernPackage` | Include the signed Windows 11 menu identity |
 | `-ReleaseCertificateThumbprint` | Sign using a verified publisher certificate |
 | `-SignTool` | Supply the Windows SDK signing tool path |

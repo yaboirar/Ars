@@ -4,7 +4,9 @@ set -eu
 prefix=${1:-"$HOME/.local"}
 case "$prefix" in /*) ;; *) echo 'Choose an absolute install path.' >&2; exit 2 ;; esac
 rm -f -- "$prefix/bin/ars" "$prefix/share/applications/ars.desktop" \
-    "$prefix/share/icons/hicolor/256x256/apps/ars.png"
+    "$prefix/share/icons/hicolor/256x256/apps/ars.png" \
+    "$prefix/lib/ars/ffmpeg/ffmpeg" "$prefix/lib/ars/ffmpeg/ffprobe" "$prefix/lib/ars/ffmpeg/LICENSE.txt"
+rmdir "$prefix/lib/ars/ffmpeg" "$prefix/lib/ars" 2>/dev/null || true
 if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database "$prefix/share/applications" || true
 fi

@@ -100,19 +100,40 @@ fn devanagari_display(text: &str) -> String {
     }
     out
 }
-static ARABIC_LOGICAL: LazyLock<HashMap<String, String>> = LazyLock::new(|| {
+/// Reads the translations. In them `{@Clear}` stands for what the Clear button is called in that
+/// language, so a text that mentions a button always says what is on the screen.
+fn translations() -> HashMap<String, Vec<String>> {
     let table: HashMap<String, Vec<String>> =
         serde_json::from_str(include_str!("../assets/locales.json"))
             .expect("Embedded translations");
-    table
+    let with_names = |text: &str, language: usize| {
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some((before, tail)) = rest.split_once("{@") {
+            let (name, after) = tail.split_once('}').unwrap_or((tail, ""));
+            out.push_str(before);
+            out.push_str(table.get(name).map_or(name, |names| &names[language]));
+            rest = after;
+        }
+        out.push_str(rest);
+        out
+    };
+    let translate = |texts: &Vec<String>| {
+        let texts = texts.iter().enumerate();
+        texts.map(|(i, text)| with_names(text, i)).collect()
+    };
+    let all = table.iter();
+    all.map(|(key, texts)| (key.clone(), translate(texts)))
+        .collect()
+}
+static ARABIC_LOGICAL: LazyLock<HashMap<String, String>> = LazyLock::new(|| {
+    translations()
         .into_iter()
         .map(|(k, v)| (k, arabic_reshape(&v[8])))
         .collect()
 });
 static TEXT: LazyLock<HashMap<String, Vec<String>>> = LazyLock::new(|| {
-    let mut table: HashMap<String, Vec<String>> =
-        serde_json::from_str(include_str!("../assets/locales.json"))
-            .expect("Embedded translations");
+    let mut table = translations();
     for values in table.values_mut() {
         values[8] = arabic_display(&values[8]);
         values[9] = devanagari_display(&values[9]);
@@ -191,6 +212,67 @@ pub fn tr<'a>(ctx: &Context, key: &'a str) -> &'a str {
         .map(String::as_str)
         .unwrap_or(key)
 }
+/// Messages the video tools fill in before the app shows them.
+const FILLED_IN: [&str; 20] = [
+    "Subtitles will be adjusted for {format}.",
+    "This file ends in .{ext}, but the video inside is a different type. Fix saves it properly.",
+    "{format} can't hold this video. Try {other}.",
+    "{format} can't hold this audio. Try {other}.",
+    "{format} files cannot hold added subtitles. Change the format to MKV or MP4 first.",
+    "Not enough free space in output folder (need {need}, have {have}).",
+    "This video could not be processed. ({reason})",
+    "The new video did not pass the check, so the original was kept. ({reason})",
+    "The original could not go to the Recycle Bin. It was kept as {name}.",
+    "{count} subtitle files saved.",
+    "Track {count}",
+    "The settings could not be saved. ({reason})",
+    "Your change could not be saved. ({reason})",
+    "Nothing was renamed. ({reason})",
+    "Some files could not be renamed back. Click Undo last batch. ({reason})",
+    "There is already a file called {name}.",
+    "{count} new names are already taken.",
+    "There is no tag called [{name}].",
+    "{name} was changed or moved since, so nothing was undone.",
+    "{name} is gone. Click refresh to update the list.",
+];
+
+/// Translates a message that may already have a name or a number in it.
+pub fn tr_message(ctx: &Context, message: &str) -> String {
+    for template in FILLED_IN {
+        if let Some(values) = values_in(template, message) {
+            let mut text = tr(ctx, template).to_owned();
+            for (name, value) in values {
+                text = text.replace(name, value);
+            }
+            return text;
+        }
+    }
+    tr(ctx, message).to_owned()
+}
+
+/// The names in a template with what stands in their place in `message`, or `None` when the
+/// message was not made from it.
+fn values_in<'a>(template: &'a str, message: &'a str) -> Option<Vec<(&'a str, &'a str)>> {
+    let mut values = Vec::new();
+    let (mut pattern, mut rest) = (template, message);
+    while let Some(open) = pattern.find('{') {
+        rest = rest.strip_prefix(&pattern[..open])?;
+        let close = open + pattern[open..].find('}')? + 1;
+        let name = &pattern[open..close];
+        pattern = &pattern[close..];
+        let fixed = &pattern[..pattern.find('{').unwrap_or(pattern.len())];
+        // The last one ends where the message does, whatever is written in it.
+        let end = if fixed.len() == pattern.len() {
+            rest.strip_suffix(fixed)?.len()
+        } else {
+            rest.find(fixed)?
+        };
+        values.push((name, &rest[..end]));
+        rest = &rest[end..];
+    }
+    (rest == pattern).then_some(values)
+}
+
 pub const FAMILY_BRAND: &str = "brand";
 pub const FAMILY_HEADING: &str = "heading";
 pub const FAMILY_SEMIBOLD: &str = "semibold";
@@ -463,6 +545,52 @@ mod tests {
         }
     }
     #[test]
+    fn texts_name_buttons_as_they_are_on_the_screen() {
+        let raw: HashMap<String, Vec<String>> =
+            serde_json::from_str(include_str!("../assets/locales.json")).unwrap();
+        let mut named = 0;
+        for (key, texts) in &raw {
+            for text in texts {
+                for part in text.split("{@").skip(1) {
+                    let name = part.split_once('}').unwrap().0;
+                    assert!(raw.contains_key(name), "{name:?} is not translated: {text}");
+                    assert!(key.contains(name), "{key:?} does not mention {name:?}");
+                    named += 1;
+                }
+            }
+        }
+        assert!(named > 100);
+        // Where the English text names one of these, every other language has to as well.
+        for name in [
+            "Change Format",
+            "Deep Scan",
+            "Diagnose & Fix",
+            "Find & Replace",
+            "Match folder subtitles",
+            "Naming rules",
+            "Recover Video",
+            "Replace original",
+            "Undo last batch",
+        ] {
+            let tag = format!("{{@{name}}}");
+            for (key, texts) in raw.iter().filter(|(k, _)| *k != name && k.contains(name)) {
+                assert!(
+                    texts.iter().all(|t| t.contains(&tag)),
+                    "{key:?} on {name:?}"
+                );
+            }
+        }
+        assert!(!TEXT.values().flatten().any(|text| text.contains("{@")));
+        let ctx = Context::default();
+        configure(&ctx, "de");
+        let answer = tr(
+            &ctx,
+            "Use Diagnose & Fix if the video still plays. Use Recover Video if it won't open at all.",
+        );
+        assert!(answer.contains(tr(&ctx, "Diagnose & Fix")), "{answer}");
+        assert!(answer.contains(tr(&ctx, "Recover Video")), "{answer}");
+    }
+    #[test]
     fn arabic_is_joined_and_hindi_uses_devanagari() {
         let ctx = Context::default();
         configure(&ctx, "en-GB");
@@ -531,10 +659,41 @@ mod tests {
         assert_eq!(language_name("unknown"), "English (US)");
     }
     #[test]
+    fn messages_with_numbers_and_names_are_translated() {
+        let ctx = Context::default();
+        let english = "WebM can't hold this video. Try MKV.";
+        assert_eq!(tr_message(&ctx, english), english);
+        configure(&ctx, "de");
+        let german = tr_message(&ctx, english);
+        assert_eq!(german, "WebM kann dieses Video nicht speichern. Nimm MKV.");
+        let space = "Not enough free space in output folder (need 3.1 GB, have 200 MB).";
+        assert!(tr_message(&ctx, space).ends_with("(nötig 3.1 GB, frei 200 MB)."));
+        let odd = "This video could not be processed. (Error (code 1). Stopped.)";
+        assert!(tr_message(&ctx, odd).ends_with(" (Error (code 1). Stopped.)"));
+        assert!(tr_message(&ctx, "3 subtitle files saved.").starts_with("3 "));
+        let gone = tr_message(
+            &ctx,
+            "Episode 01.mkv is gone. Click refresh to update the list.",
+        );
+        assert!(gone.starts_with("Episode 01.mkv ist weg."), "{gone}");
+        assert_eq!(tr_message(&ctx, "Something new."), "Something new.");
+        for template in FILLED_IN {
+            let names: Vec<&str> = values_in(template, template)
+                .unwrap()
+                .into_iter()
+                .map(|v| v.0)
+                .collect();
+            for text in &TEXT[template] {
+                assert!(names.iter().all(|n| text.contains(n)), "{text}");
+            }
+        }
+    }
+    #[test]
     fn all_ui_keys_are_translated() {
         let mut missing = Vec::new();
         let mut check = |source: &str, key: &str| {
-            if !key.is_empty() && !TEXT.contains_key(key) {
+            let is_name = matches!(key, "Ars" | "Windows");
+            if !key.is_empty() && !is_name && !TEXT.contains_key(key) {
                 missing.push(format!("{source}: {key:?}"));
             }
         };
@@ -593,6 +752,8 @@ mod tests {
             ("src/ui.rs", include_str!("ui.rs")),
             ("src/ui/views.rs", include_str!("ui/views.rs")),
             ("src/ui/media_views.rs", include_str!("ui/media_views.rs")),
+            ("src/ui/media_pages.rs", include_str!("ui/media_pages.rs")),
+            ("src/ui/media_parts.rs", include_str!("ui/media_parts.rs")),
         ] {
             for cap in call_re.captures_iter(src) {
                 let key = if let Some(m) = cap.name("raw1") {
@@ -605,6 +766,68 @@ mod tests {
                     continue;
                 };
                 check(file, &key);
+            }
+        }
+
+        // The tool pages pass most of their text through helpers, so there every string that
+        // reads like text has to be in the list, whatever it is passed to.
+        let text_re = regex::Regex::new(r#""((?:\\.|[^"\\])*)""#).unwrap();
+        let reads_like_text =
+            regex::Regex::new(r"^(?:\+ )?(?:[A-Z][a-z]|\{count\} [a-z])").unwrap();
+        for (file, src) in [
+            ("src/ui/media_pages.rs", include_str!("ui/media_pages.rs")),
+            ("src/ui/media_parts.rs", include_str!("ui/media_parts.rs")),
+        ] {
+            let code = src.lines().filter(|l| !l.trim_start().starts_with("//"));
+            for line in code {
+                for cap in text_re.captures_iter(line) {
+                    let key = unescape(&cap[1]);
+                    if reads_like_text.is_match(&key) {
+                        check(file, &key);
+                    }
+                }
+            }
+        }
+        check("recover.rs", crate::media::recover::NEEDS_GOOD_VIDEO);
+
+        // Errors and row texts are kept in English and translated when they are shown. In the
+        // engine only the row texts count: its errors are reasons shown after a plain sentence.
+        let row_text = r#"\.(?:output|status|message) = "|\b(?:output|status): ""#;
+        let message = r#"\bErr\("|\bok_or\("|\bconst [A-Z_]+: &str = ""#;
+        let all_of_them = format!("{row_text}|{message}");
+        for (file, src, starts) in [
+            ("src/engine.rs", include_str!("engine.rs"), row_text),
+            ("src/main.rs", include_str!("main.rs"), row_text),
+            ("src/naming.rs", include_str!("naming.rs"), message),
+            (
+                "src/selection.rs",
+                include_str!("selection.rs"),
+                &all_of_them,
+            ),
+            (
+                "src/integration.rs",
+                include_str!("integration.rs"),
+                &all_of_them,
+            ),
+            (
+                "src/elevation.rs",
+                include_str!("elevation.rs"),
+                &all_of_them,
+            ),
+            (
+                "src/uninstall.rs",
+                include_str!("uninstall.rs"),
+                &all_of_them,
+            ),
+        ] {
+            let code = src.split("mod tests {").next().unwrap();
+            let text = regex::Regex::new(&format!(r#"(?:{starts})((?:\\.|[^"\\])*)""#)).unwrap();
+            for cap in text.captures_iter(code) {
+                let key = unescape(&cap[1]);
+                let is_style = key.starts_with('[');
+                if !is_style {
+                    check(file, &key);
+                }
             }
         }
 

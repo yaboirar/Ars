@@ -7,6 +7,11 @@ case "$prefix" in *'"'*|*'`'*|*'$'*|*'\'*|*'%'*|*'
 '*) echo 'Unsupported characters in the install path.' >&2; exit 2 ;; esac
 source_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 install -Dm755 "$source_dir/ars" "$prefix/bin/ars"
+if [ -d "$source_dir/ffmpeg" ]; then
+    install -Dm755 "$source_dir/ffmpeg/ffmpeg" "$prefix/lib/ars/ffmpeg/ffmpeg"
+    install -Dm755 "$source_dir/ffmpeg/ffprobe" "$prefix/lib/ars/ffmpeg/ffprobe"
+    install -Dm644 "$source_dir/ffmpeg/LICENSE.txt" "$prefix/lib/ars/ffmpeg/LICENSE.txt"
+fi
 install -Dm644 "$source_dir/icon.png" "$prefix/share/icons/hicolor/256x256/apps/ars.png"
 mkdir -p "$prefix/share/applications"
 cat > "$prefix/share/applications/ars.desktop" <<EOF

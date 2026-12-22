@@ -10,7 +10,7 @@
 
 ---
 
-## 0.0.1: Windows verification (21 December 2026)
+## 0.0.1: Windows verification (22 December 2026)
 
 Measured on Windows with the release build (`target\release\ars.exe`, CPU pixel-buffer default renderer, no GPU device created), using isolated disposable fixture folders and settings.
 
@@ -18,24 +18,24 @@ Measured on Windows with the release build (`target\release\ars.exe`, CPU pixel-
 
 | Workload | Result |
 | :--- | ---: |
-| Scan 2,000 disposable video filenames | 4.83 ms |
-| Preview 10,000 filenames | 59.01 ms |
-| Preview 50,000 filenames | 321.88 ms |
-| Rename and undo 500 disposable files | 946.51 ms |
-| Private bytes after warm-up (10,000-file preview) | 19.48 MiB (20,422,656 B) |
-| Private bytes after 30 repeated previews | 22.26 MiB (23,343,104 B) |
-| Last 30 private-byte sample range | 19.06–23.09 MiB (bounded) |
+| Scan 2,000 disposable video filenames | 4.95 ms |
+| Preview 10,000 filenames | 75.93 ms |
+| Preview 50,000 filenames | 339.28 ms |
+| Rename and undo 500 disposable files | 1,241.13 ms |
+| Private bytes after warm-up (10,000-file preview) | 17.20 MiB (18,038,784 B) |
+| Private bytes after 30 repeated previews | 17.59 MiB (18,444,288 B) |
+| Last 30 private-byte sample range | 16.68–17.59 MiB (bounded) |
 
 ### Smoke test (`--smoke-test`)
 
 | Metric | Result |
 | :--- | :--- |
 | Renderer / backend | `Native pixel buffer` / `CPU rasterizer` (`type: Cpu`) |
-| Total frames / measured drawn frames | 165 / 164 |
-| Mean full frame time | 2.48 ms |
-| 95th-percentile full frame time | 4.60 ms |
-| Cold worst frame time | 171.31 ms |
-| Mean UI work per frame | 1.75 ms |
+| Total frames / measured drawn frames | 174 / 173 |
+| Mean full frame time | 2.34 ms |
+| 95th-percentile full frame time | 4.44 ms |
+| Cold worst frame time | 180.50 ms |
+| Mean UI work per frame | 1.63 ms |
 | Fixture files / max visible rows built at once | 502 / 16 |
 | Idle repaints in 1.8 s check | 1 |
 | Native maximize & restore check | Verified (`true`) |
@@ -46,13 +46,13 @@ Measured on Windows with the release build (`target\release\ars.exe`, CPU pixel-
 
 - `cargo fmt --all --check`: passed
 - `cargo clippy --workspace --all-targets --locked -- -D warnings`: passed (0 warnings)
-- `cargo test --workspace --locked -- --test-threads=4`: **135 passed, 0 failed, 1 ignored** (`ars`: 124 passed / 1 ignored helper; `ars-maintenance`: 10 passed; `ars-shell`: 1 passed)
+- `cargo test --workspace --locked` (22 December 2026), once with FFmpeg 9.1, the version Ars ships, and once with FFmpeg 8.0: **180 passed, 0 failed, 1 ignored** each (`ars`: 169 passed / 1 ignored helper; `ars-maintenance`: 10 passed; `ars-shell`: 1 passed). Tests that need FFmpeg are skipped when it is not installed.
 
 ---
 
 ## 0.0.1: Linux Box verification (21 December 2026)
 
-Tested in the Box cloud computer: Ubuntu 24.04.5 LTS, Xfce on X11 (`1280x800`), 4 logical processors, 7.7 GiB RAM, Rust `1.100.1`, default CPU pixel-buffer renderer (`0` `/dev/dri/*` GPU file descriptors). All benchmark, smoke, and live GUI workloads were pinned to **two CPU threads** (`taskset -c 0,1`).
+Tested in the Box cloud computer: Ubuntu 24.04.5 LTS, Xfce on X11 (`1280x800`), 4 logical processors, 7.7 GiB RAM, Rust `1.100.1`, default CPU pixel-buffer renderer (`0` `/dev/dri/*` GPU file descriptors). All benchmark, smoke, and live GUI workloads were pinned to **two CPU threads** (`taskset -c 0,1`). These results are older than the current code: since then the downloads include FFmpeg, so they are larger.
 
 ### Active X11 workloads (300 disposable `.mkv` files)
 
@@ -124,8 +124,8 @@ Wayland is compiled in but has not been tested in a Wayland desktop session. Res
 ## Security review
 
 - **Safe renaming & undo:** Format indexes are parsed from fixed, separate episode and movie allowlists. Directory scans do not follow symlinks. Rename batches validate destinations and collisions before editing files and persist a recovery journal for undo.
-- **Safe media output & Trash/Recycle Bin:** All four media tools leave original files untouched by default. Optional **Replace original** writes to a temp file next to the source, verifies streams and duration, and refuses silent permanent deletion if the Recycle Bin / Trash cannot accept the file. Linux Trash handling enforces `0o700` private directories (rejecting symlinks), atomic `create_new(true)` (`0o600`) `.trashinfo` creation, raw-byte percent-encoding, and explicit cross-device (`EXDEV`) errors.
-- **FFmpeg download hardening:** `curl` uses `--tlsv1.2`, `--max-filesize` (`1 MiB` checksums, `256 MiB` archive), and `--` before URLs. Target directories reject symlinks/junctions. Archives are pre-validated with `tar -tf` against absolute/traversal paths and extracted with `--no-same-owner --no-same-permissions` on Linux; replacement uses `0o755` atomic renames on Linux and `.bak` rollback on Windows.
+- **Safe media output & Trash/Recycle Bin:** All four media tools leave original files untouched by default. Optional **Replace original** writes to a temp file next to the source, verifies that every track is readable and the duration matches, and refuses silent permanent deletion if the Recycle Bin / Trash cannot accept the file. Linux Trash handling enforces `0o700` private directories (rejecting symlinks), atomic `create_new(true)` (`0o600`) `.trashinfo` creation, raw-byte percent-encoding, and explicit cross-device (`EXDEV`) errors.
+- **FFmpeg lookup & download hardening:** Empty and relative `PATH` entries are ignored, so an `ffmpeg.exe` in the current folder is never run. On Windows, `curl`, `tar`, and Explorer are started by their full system path. Trial rebuilds in Recover Video go into a new private folder. `curl` uses `--tlsv1.2`, `--max-filesize` (`1 MiB` checksums, `256 MiB` archive), and `--` before URLs. Target directories reject symlinks/junctions. Archives are pre-validated with `tar -tf` against absolute/traversal paths and extracted with `--no-same-owner --no-same-permissions` on Linux; replacement uses `0o755` atomic renames on Linux and `.bak` rollback on Windows.
 - **Subprocess & language-tag sanitization:** `ffmpeg`/`ffprobe` invocations pass explicit argument lists, restrict protocols/formats, and sanitize track language tags (`sanitize_language_tag`: ASCII alphanumeric/`-`/`_`, max 16 chars, rejects empty/`und`/traversal/control chars) before writing metadata or output filenames. `open_containing_folder` opens only real directories with null stdio and never launches files.
 - **Binary parser bounds:** AAC ADTS/ADTS-element parsing caps `MAX_ELEMENTS = 32`. MP4/MOV recovery uses checked `usize::try_from`, bounds-checks `esds`/`stsz`, avoids panicking `.unwrap()` calls, caps `scan_mdat` at `5,000,000` samples, clamps `mvhd_dur` to `u64::MAX`, and falls back to `"mkv"` for unsupported/read-only container extensions.
 - **Single-instance IPC & elevation:** CLI startup validation rejects empty `--files`/`--remux`/`--diagnose`/`--recover`/`--tracks` arguments and validates IPC bounds (`1..=10,000` files, non-empty paths, per-user directory, symlink rejection, single-use consumption). Linux IPC sockets use `0o600` permissions inside `0o700` runtime directories. Windows elevation (`src/elevation.rs`) restricts actions to a 2-command allowlist and verifies the sibling regular file `ars-maintenance.exe` (rejecting symlinks/reparse points). Menu hosts inherit no parent handles and never run inside Explorer.

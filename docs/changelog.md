@@ -12,11 +12,17 @@ Plain-English notes for every release.
 
 ## 0.0.1 - 2026-12-21
 
-Initial release of **Ars**, a local desktop video file manager for Windows and Linux.
+The first release of **Ars**, an app for Windows and Linux that takes care of your video files. It has five tools in one window:
 
-- **Five tools in one window.** **Rename Videos** (with `Files` and `Naming rules` tabs), **Change Format** (remux without re-encoding), **Diagnose & Fix** (Quick and cancelable Deep scan), **Recover Video** (with optional reference file), and **Audio & Subtitles** (reorder, set defaults, drop tracks, shift subtitle timing, strip styling/metadata, add/extract subtitles).
-- **Welcome screen & sidebar navigation.** Fresh launches open on a Welcome screen; pick any tool in the left sidebar, switch between dark mode and warm parchment light mode, adjust zoom up to 200%, toggle compact mode, and choose from 11 languages.
-- **Custom naming & Find & Replace.** Separate episode and movie formats with presets (`Standard`, `With title`, `Plex / Jellyfin`, `Anime`), editable episode titles, manual episode/movie marking, video-type filters across 26 containers, and ordered Find & Replace rules.
-- **Safe file handling.** Renames check for duplicates and support one-click **Undo last batch** (including case-only and swapped names). Media tools leave originals untouched by default; optional **Replace original** writes to a temporary file first, verifies streams and duration, and moves the original to the Recycle Bin / Trash instead of deleting it permanently.
-- **On-demand verified FFmpeg.** Uses an installed `ffmpeg`/`ffprobe` if available, or downloads a build on first use with TLS 1.2+, size limits, SHA-256 checksum verification, archive path validation, and protocol/format isolation at runtime.
-- **Hardened internals & responsive UI.** CPU pixel-buffer rendering with virtualized rows, bounded subprocess/parser/IPC limits, symlink/junction checks, `0o700`/`0o600` Linux runtime/trash permissions, non-truncating narrow-window file counts, and patched lockfile dependencies (`rustix 1.1.6`, `serde_json 1.0.157`, `url 2.5.9`, `form_urlencoded 1.2.3`).
+- **Rename Videos.** Clean up messy episode and movie names, a whole folder at a time. Pick a ready-made style or make your own, see every new name first, and undo with one click.
+- **Change Format.** Turn an MKV into an MP4, MOV, and more in seconds, with no loss of quality. If a video can't go into the format you picked, Ars tells you before it starts.
+- **Diagnose & Fix.** Check why a video won't play properly and repair it when possible.
+- **Recover Video.** Rescue MP4 and MKV recordings that were cut off or won't open. If one needs a good video from the same camera, Ars looks for it in the same folder.
+- **Audio & Subtitles.** Remove or reorder audio and subtitles, choose which language plays first, fix subtitle timing, and add or save subtitle files.
+
+Good to know:
+
+- **Your originals are kept.** The video tools save a new file next to the old one. If you turn on **Replace original**, Ars checks the new file first, then moves the old one to the Recycle Bin or Trash.
+- **Private.** No account and no uploads. Everything works offline, with nothing else to install.
+- **Make it yours.** Dark and light mode, a compact view, zoom up to 200%, and 11 languages.
+- **On Windows,** you can also right-click your videos and open them in Ars.

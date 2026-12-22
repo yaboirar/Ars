@@ -378,6 +378,42 @@ pub(crate) fn is_reparse_or_symlink(path: &Path, meta: &fs::Metadata) -> bool {
         meta.file_type().is_symlink()
     }
 }
+/// The folder itself when `path` is a link to it, as with a Videos folder that was moved to another
+/// drive. Everything after this can then refuse links that somebody else could have put there.
+pub fn real_folder(path: &Path) -> PathBuf {
+    let is_link = fs::symlink_metadata(path).is_ok_and(|meta| is_reparse_or_symlink(path, &meta));
+    let real = is_link.then(|| fs::canonicalize(path).ok()).flatten();
+    let Some(real) = real.filter(|p| p.is_dir()) else {
+        return path.to_path_buf();
+    };
+    #[cfg(windows)]
+    {
+        let text = real.to_string_lossy();
+        if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{share}"));
+        }
+        if let Some(plain) = text.strip_prefix(r"\\?\") {
+            return PathBuf::from(plain);
+        }
+    }
+    real
+}
+/// The same files, with every folder that is a link replaced by the real one.
+pub fn in_real_folders(files: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut real: HashMap<PathBuf, PathBuf> = HashMap::new();
+    files
+        .into_iter()
+        .map(|file| {
+            let (Some(parent), Some(name)) = (file.parent(), file.file_name()) else {
+                return file;
+            };
+            if !real.contains_key(parent) {
+                real.insert(parent.to_path_buf(), real_folder(parent));
+            }
+            real[parent].join(name)
+        })
+        .collect()
+}
 // Bounded reads also enforce the limit if a file grows while being read.
 fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
     let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
@@ -662,10 +698,14 @@ pub struct Change {
 fn re(s: &str) -> Regex {
     Regex::new(s).expect("Built-in episode pattern")
 }
+// Long shows are past episode 1000. Without a word like "episode" in front, four digits only count
+// from 1000 to 1899, because later ones are nearly always years.
 static EXPLICIT: LazyLock<Regex> =
-    LazyLock::new(|| re(r"(?i)(?:^|[^a-z0-9])S(?P<s>\d{1,3})[ ._-]*E(?P<e>\d{1,3})(?:\D|$)"));
+    LazyLock::new(|| re(r"(?i)(?:^|[^a-z0-9])S(?P<s>\d{1,3})[ ._-]*E(?P<e>\d{1,4})(?:\D|$)"));
 static SEPARATED: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?i)(?:^|[^a-z0-9])S(?:eason)?[ ._-]*(?P<s>\d{1,3})[ ._]*-[ ._]*(?P<e>\d{1,3})(?:\D|$)")
+    re(
+        r"(?i)(?:^|[^a-z0-9])S(?:eason)?[ ._-]*(?P<s>\d{1,3})[ ._]*-[ ._]*(?P<e>\d{1,3}|1[0-8]\d\d)(?:\D|$)",
+    )
 });
 static CROSS: LazyLock<Regex> =
     LazyLock::new(|| re(r"(?i)(?:^|\D)(?P<s>\d{1,2})x(?P<e>\d{1,3})(?:\D|$)"));
@@ -673,14 +713,35 @@ static FOLDER: LazyLock<Regex> =
     LazyLock::new(|| re(r"(?i)(?:^|[ ._\-\[])S(?:eason)?[ ._-]*(?P<s>\d{1,3})(?:$|[ ._\-\]])"));
 static ORDINAL: LazyLock<Regex> =
     LazyLock::new(|| re(r"(?i)^(?P<s>\d{1,2})(?:st|nd|rd|th)\s+season$"));
+/// How episodes are numbered without a season, from the clearest way to the least clear one. A
+/// second release adds "v2" to the number.
 static EPISODE: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     vec![
-        re(r"(?i)(?:^|[^a-z0-9])(?:EP(?:ISODE)?|E)[ ._-]*(?P<e>\d{1,3})(?:\D|$)"),
-        re(r"^\s*(?P<e>\d{1,3})(?:[ ._-]+|$)"),
-        re(r"\s-\s*(?P<e>\d{1,3})(?:\s|\[|\(|$)"),
-        re(r"\s(?P<e>\d{1,3})(?:\s*(?:\[[^\]]*\]|\([^)]*\)))*\s*$"),
+        re(r"(?i)(?:^|[^a-z0-9])(?:EP(?:ISODE)?|E)[ ._-]*(?P<e>\d{1,4})(?:\D|$)"),
+        re(r"第\s*(?P<e>\d{1,4})\s*[話话集回夜]"),
+        re(r"(?:^|\D)(?P<e>\d{1,4})\s*[話话화회]"),
+        re(r"^\s*(?P<e>\d{1,3})(?:v\d)?(?:[ ._-]+|$)"),
+        re(r"\s-\s*(?P<e>\d{1,3}|1[0-8]\d\d)(?:v\d)?(?:\s|\[|\(|$)"),
+        re(r"#\s*(?P<e>\d{1,4})(?:\D|$)"),
+        re(r"(?i)\[(?P<e>\d{1,3}|1[0-8]\d\d)(?:v\d)?(?:\s*end)?\]"),
+        re(r"\s(?P<e>\d{1,3})(?:v\d)?(?:\s*(?:\[[^\]]*\]|\([^)]*\)))*\s*$"),
+        re(r"[^\W\d]-(?P<e>\d{1,3})(?:v\d)?(?:\s*[\[(]|\s*$)"),
     ]
 });
+/// Extra episodes, which Plex, Jellyfin and Kodi all keep in season 0.
+static SPECIAL: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"(?i)(?:^|[^a-z0-9])(?:OVA|OAD|ONA|SP|Specials?)[ ._-]*(?P<e>\d{1,3})(?:v\d)?(?:\D|$)")
+});
+/// The number of an episode whose name does not say its season, and season 0 for an extra one.
+fn numbered_without_season(name: &str) -> Option<(Option<u32>, u32)> {
+    // Old releases write "Show_-_05_(720p)".
+    let name = name.replace('_', " ");
+    let number = |pattern: &Regex| pattern.captures(&name).and_then(|c| c["e"].parse().ok());
+    if let Some(episode) = number(&SPECIAL) {
+        return Some((Some(0), episode));
+    }
+    Some((None, EPISODE.iter().find_map(number)?))
+}
 #[derive(Clone, Debug, Default)]
 pub struct DirEntries {
     exact: HashSet<std::ffi::OsString>,
@@ -763,8 +824,10 @@ pub fn episode_name(path: &Path, format: &crate::naming::Format) -> String {
     static TECH: LazyLock<Regex> =
         LazyLock::new(|| re(r"(?i)\b(?:[0-9]{3,4}p|x26[45]|h[ .]?26[45]|hevc|aac|flac)\b"));
     static VERSION: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)^v\d+(?:\s|[-._]|$)"));
+    // The other episodes of a file that holds several.
+    static MORE: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)^(?:[ ._-]*E\d{1,4}\b)+"));
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-    let clean = TAGS.replace_all(&stem, " ");
+    let clean = TAGS.replace_all(&stem, " ").replace('_', " ");
     let tail = if let Some(title) = format
         .episode_name(&stem)
         .filter(|_| format.uses_episode_number())
@@ -788,6 +851,7 @@ pub fn episode_name(path: &Path, format: &crate::naming::Format) -> String {
         return String::new();
     };
     let tail = VERSION.replace(tail, " ");
+    let tail = MORE.replace(&tail, " ");
     let tail = TAGS.replace_all(&tail, " ");
     let tail = TECH.replace_all(&tail, " ");
     let title = tail
@@ -810,11 +874,8 @@ pub fn recognized_episode(
     let known = format
         .detect(&name)
         .or_else(|| explicit(&name).map(|(s, e)| (Some(s), e)));
-    let episode = known.map(|(_, e)| e).or_else(|| {
-        EPISODE
-            .iter()
-            .find_map(|pattern| pattern.captures(&name).and_then(|c| c["e"].parse().ok()))
-    })?;
+    let known = known.or_else(|| numbered_without_season(&name));
+    let episode = known.map(|(_, e)| e)?;
     let season = known
         .and_then(|(s, _)| s)
         .or_else(|| path.parent().and_then(folder_season))
@@ -843,9 +904,9 @@ pub(crate) fn key(p: &Path) -> String {
     }
 }
 pub fn scan(root: &Path, settings: &Settings) -> Result<Vec<PathBuf>, String> {
-    let root_meta = fs::symlink_metadata(root).map_err(|_| "Choose an existing folder first.")?;
+    let root_meta = fs::symlink_metadata(root).map_err(|_| "This folder does not exist.")?;
     if !root_meta.file_type().is_dir() || is_reparse_or_symlink(root, &root_meta) {
-        return Err("Choose an existing folder first.".into());
+        return Err("This folder does not exist.".into());
     }
     let depth = if settings.subfolders { usize::MAX } else { 1 };
     let mut files = Vec::new();
@@ -944,9 +1005,9 @@ pub fn plan_with_snapshot(
 ) -> Result<Vec<Row>, String> {
     let name = name.trim();
     let name_error = if name.is_empty() {
-        Some("Enter the series name to preview filenames.")
+        Some("Enter a show name first.")
     } else if crate::naming::has_invalid_filename_char(name) || name.ends_with('.') {
-        Some("The series name contains a character Windows cannot use in a filename.")
+        Some("The show name has a character that file names can't have.")
     } else {
         None
     };
@@ -982,20 +1043,20 @@ pub fn plan_with_snapshot(
             let known = number_format
                 .detect(&n)
                 .or_else(|| explicit(&n).map(|(s, e)| (Some(s), e)));
-            let season = known.and_then(|(s, _)| s);
-            let episode = known.map(|(_, e)| e).or_else(|| {
-                if !settings.auto_detect && !manual.is_some_and(|m| m.kind == MediaKind::Episode) {
-                    return None;
-                }
-                EPISODE
-                    .iter()
-                    .find_map(|r| r.captures(&n).and_then(|c| c["e"].parse().ok()))
+            let explicit_number = known.is_some();
+            let known = known.or_else(|| {
+                let asked = manual.is_some_and(|m| m.kind == MediaKind::Episode);
+                (settings.auto_detect || asked)
+                    .then(|| numbered_without_season(&n))
+                    .flatten()
             });
-            (season, episode, known.is_some())
+            let season = known.and_then(|(s, _)| s);
+            (season, known.map(|(_, e)| e), explicit_number)
         })
         .collect();
     for (p, (season, _, _)) in files.iter().zip(&detected) {
-        if let Some(s) = *season
+        // Extra episodes say nothing about the season of the others beside them.
+        if let Some(s) = season.filter(|s| *s > 0)
             && let Some(parent) = p.parent()
         {
             siblings.entry(parent.into()).or_default().insert(s);
@@ -1046,15 +1107,11 @@ pub fn plan_with_snapshot(
             }
             let (known_season, found_episode, explicit_number) = detected[index];
             let (season, episode) = if let Some(ep) = found_episode {
-                if (ep == 480 || ep == 720) && !explicit_number {
+                if matches!(ep, 480 | 720 | 1080) && !explicit_number {
                     rows.push(row);
                     continue;
                 }
-                let Some(parent) = p.parent() else {
-                    row.output = "Invalid file path".into();
-                    rows.push(row);
-                    continue;
-                };
+                let parent = p.parent().unwrap_or(root);
                 let mut s = known_season.or_else(|| {
                     *seasons
                         .entry(parent)
@@ -1084,10 +1141,10 @@ pub fn plan_with_snapshot(
                 let episode = settings
                     .first_episode
                     .checked_add(episode_index)
-                    .ok_or("Episode number exceeds the supported range")?;
+                    .ok_or("This episode number is too high.")?;
                 episode_index = episode_index
                     .checked_add(1)
-                    .ok_or("Too many episode files")?;
+                    .ok_or("This episode number is too high.")?;
                 (settings.default_season, episode)
             } else {
                 rows.push(row);
@@ -1125,15 +1182,13 @@ pub fn plan_with_snapshot(
             || output_stem.ends_with(['.', ' '])
             || crate::naming::has_invalid_filename_char(output_stem)
         {
-            row.output = "The format produced an empty or invalid filename".into();
+            row.output = "This name can't be used".into();
             row.status = "Needs input".into();
             rows.push(row);
             continue;
         }
         if row.output.encode_utf16().count() > 255 {
-            return Err(
-                "The resulting filename is too long. Shorten the series name or format.".into(),
-            );
+            return Err("The new name is too long. Use a shorter show name or style.".into());
         }
         let target = p.with_file_name(&row.output);
         row.ready = p.file_name() != target.file_name();
@@ -1145,7 +1200,7 @@ pub fn plan_with_snapshot(
         } else if title_only {
             "Title changed".into()
         } else if row.assumed {
-            format!("S{:02} assumed", settings.default_season).into()
+            "Season guessed".into()
         } else {
             "Ready".into()
         };
@@ -1182,15 +1237,10 @@ pub fn plan_with_snapshot(
             let Some(target) = r.target.as_ref() else {
                 continue;
             };
-            let target_key = key(target);
             let Some(parent) = target.parent() else {
-                r.ready = false;
-                r.included = false;
-                r.status = "Invalid path".into();
-                moving_sources.remove(&key(&r.source));
-                changed = true;
                 continue;
             };
+            let target_key = key(target);
             let target_name = target.file_name().unwrap_or_default();
             let name_key = key(Path::new(target_name));
             let entries = snapshot
@@ -1248,6 +1298,21 @@ pub(crate) fn move_no_replace(source: &Path, target: &Path) -> std::io::Result<(
         Ok(())
     } else {
         Err(std::io::Error::last_os_error())
+    }
+}
+const UNDO_IN_USE: &str = "The undo history is in use. Try again in a moment.";
+fn short_name(path: &Path) -> std::borrow::Cow<'_, str> {
+    path.file_name().unwrap_or_default().to_string_lossy()
+}
+fn already_taken(target: &Path) -> String {
+    format!("There is already a file called {}.", short_name(target))
+}
+/// What to say after a rename that failed. `left` are the files that could not be put back.
+fn not_renamed(reason: &std::io::Error, left: &[String]) -> String {
+    if left.is_empty() {
+        format!("Nothing was renamed. ({reason})")
+    } else {
+        format!("Some files could not be renamed back. Click Undo last batch. ({reason})")
     }
 }
 fn plan_staging(changes: &[Change]) -> Vec<Option<PathBuf>> {
@@ -1327,16 +1392,16 @@ fn apply_checked(
             return Err("Invalid rename record.".into());
         }
         if !sources.insert(key(&c.source)) || !targets.insert(key(&c.target)) {
-            return Err(format!(
-                "Destination already exists: {}",
-                c.target.display()
-            ));
+            return Err(already_taken(&c.target));
         }
         if !identities_verified
             && !fs::symlink_metadata(&c.source)
                 .is_ok_and(|m| m.file_type().is_file() && !is_reparse_or_symlink(&c.source, &m))
         {
-            return Err(format!("File no longer exists: {}", c.source.display()));
+            return Err(format!(
+                "{} is gone. Click refresh to update the list.",
+                short_name(&c.source)
+            ));
         }
         let parent = c.target.parent().ok_or("Invalid rename record.")?;
         directories
@@ -1358,10 +1423,7 @@ fn apply_checked(
             },
         );
         if occupied {
-            return Err(format!(
-                "Destination already exists: {}",
-                c.target.display()
-            ));
+            return Err(already_taken(&c.target));
         }
     }
     let mut staged_done: Vec<(&Change, &Path)> = Vec::new();
@@ -1374,14 +1436,7 @@ fn apply_checked(
                         failures.push(re.to_string());
                     }
                 }
-                return Err(if failures.is_empty() {
-                    format!("{e}. Completed changes were rolled back.")
-                } else {
-                    format!(
-                        "{e}. Some files could not be restored: {}",
-                        failures.join("; ")
-                    )
-                });
+                return Err(not_renamed(&e, &failures));
             }
             staged_done.push((c, temp));
         }
@@ -1403,14 +1458,7 @@ fn apply_checked(
                     failures.push(re.to_string());
                 }
             }
-            return Err(if failures.is_empty() {
-                format!("{e}. Completed changes were rolled back.")
-            } else {
-                format!(
-                    "{e}. Some files could not be restored: {}",
-                    failures.join("; ")
-                )
-            });
+            return Err(not_renamed(&e, &failures));
         }
         done.push((c, temp));
     }
@@ -1450,14 +1498,12 @@ fn journal_lock(history: &Path) -> Result<fs::File, String> {
         use std::os::windows::fs::OpenOptionsExt;
         options.share_mode(0);
     }
-    let file = options
-        .open(lock_path)
-        .map_err(|e| format!("Undo history is busy or unavailable: {e}"))?;
+    let file = options.open(lock_path).map_err(|_| UNDO_IN_USE)?;
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err("Undo history is busy or unavailable.".into());
+            return Err(UNDO_IN_USE.into());
         }
     }
     Ok(file)
@@ -1583,9 +1629,7 @@ pub fn rename_batch(changes: &[Change], history: &Path) -> Result<usize, String>
     let _lock = journal_lock(history)?;
     let pending = history.with_extension("staged");
     if pending.exists() {
-        return Err(
-            "An interrupted batch needs recovery. Use Undo before renaming another batch.".into(),
-        );
+        return Err("The last rename was interrupted. Click Undo last batch first.".into());
     }
     let journal = Journal {
         changes: changes.to_vec(),
@@ -1597,7 +1641,7 @@ pub fn rename_batch(changes: &[Change], history: &Path) -> Result<usize, String>
     };
     let bytes = serde_json::to_vec(&journal).map_err(|e| e.to_string())?;
     if bytes.len() > 64 * 1024 * 1024 {
-        return Err("The undo record is too large. Rename a smaller batch.".into());
+        return Err("That is too many files at once. Rename fewer.".into());
     }
     atomic_write(&pending, &bytes)?;
     if let Err(e) = apply_checked(changes, true, &journal.staging) {
@@ -1616,9 +1660,10 @@ pub fn rename_batch(changes: &[Change], history: &Path) -> Result<usize, String>
         if rollback.is_ok() {
             let _ = fs::remove_file(&pending);
         }
-        return Err(format!(
-            "Could not save undo history: {e}. Rollback: {rollback:?}"
-        ));
+        return Err(match rollback {
+            Ok(()) => format!("Nothing was renamed. ({e})"),
+            Err(left) => not_renamed(&e, &[left]),
+        });
     }
     Ok(changes.len())
 }
@@ -1705,8 +1750,8 @@ pub fn undo_with_changes(history: &Path) -> Result<Vec<Change>, String> {
                     && (same_folded || !has_folded(&dirs, &c.target)))
                 {
                     return Err(format!(
-                        "File changed or destination occupied; recovery stopped: {}",
-                        c.target.display()
+                        "{} was changed or moved since, so nothing was undone.",
+                        short_name(&c.target)
                     ));
                 }
             }
@@ -1752,6 +1797,133 @@ mod tests {
         ));
         fs::create_dir_all(&path).unwrap();
         path
+    }
+    #[test]
+    fn everyday_names_give_the_right_episode() {
+        let root = PathBuf::from(if cfg!(windows) {
+            r"C:\Videos\Show"
+        } else {
+            "/v/Show"
+        });
+        let named = |file: &str| {
+            let files = [root.join(file)];
+            let rows = plan(&root, "X", &files, &Settings::default()).unwrap();
+            let row = &rows[0];
+            row.target.is_some().then(|| {
+                let stem = row.output.rsplit_once('.').unwrap().0;
+                stem.strip_prefix("X ").unwrap_or(stem).to_owned()
+            })
+        };
+        for (file, expected) in [
+            ("[SubsPlease] Show - 05 (1080p) [ABCD1234].mkv", "S01E05"),
+            // A second release of the same episode.
+            ("[Group] Show - 05v2 [1080p].mkv", "S01E05"),
+            ("Show 05v2.mkv", "S01E05"),
+            ("Show S01E05v2.mkv", "S01E05"),
+            // Shows past episode 1000, but not years.
+            (
+                "[SubsPlease] Show - 1071 (1080p) [ABCD1234].mkv",
+                "S01E1071",
+            ),
+            ("Show.S01E1071.1080p.WEB.mkv", "S01E1071"),
+            ("Show Episode 1071.mkv", "S01E1071"),
+            ("Show EP1071 [720p].mkv", "S01E1071"),
+            ("[Group][Show][1071][1080P].mp4", "S01E1071"),
+            // Other ways to write the number.
+            ("[Group][Show][05][BIG5][1080P].mp4", "S01E05"),
+            ("Show [05][1080p].mkv", "S01E05"),
+            ("Show [12 END].mkv", "S01E12"),
+            ("Show_-_05_(720p).mkv", "S01E05"),
+            ("Show_05.mkv", "S01E05"),
+            ("Show-05.mkv", "S01E05"),
+            ("Show #05.mkv", "S01E05"),
+            ("第05話.mkv", "S01E05"),
+            ("Show 第5集.mp4", "S01E05"),
+            ("Show 5화.mp4", "S01E05"),
+            ("01 - The Title.mkv", "S01E01"),
+            ("Show S2 - 05 [1080p].mkv", "S02E05"),
+            // Extra episodes are not the first episode of the season.
+            ("Show - OVA 1.mkv", "S00E01"),
+            ("[Group] Show - SP2 [1080p].mkv", "S00E02"),
+            ("Show Special 3.mkv", "S00E03"),
+            // Several episodes in one file.
+            ("Show.S01E01E02.1080p.mkv", "S01E01-E02"),
+            ("Show S01E01-E02.mkv", "S01E01-E02"),
+            ("Show S01E01-E02-E03.mkv", "S01E01-E03"),
+        ] {
+            assert_eq!(named(file).as_deref(), Some(expected), "{file}");
+        }
+        for file in [
+            "Show - 2024.mkv",
+            "2012.mkv",
+            "Show 1080p.mkv",
+            "Show 1920x1080.mkv",
+            "Show - 5.5.mkv",
+            "IMG_1234.MOV",
+            "VID_20240115_143022.mp4",
+            "2024-01-15 14-30-22.mkv",
+            "Show H-264 WEB.mkv",
+            "[720] Show.mkv",
+        ] {
+            assert_eq!(named(file), None, "{file}");
+        }
+    }
+    #[test]
+    fn renamed_extras_and_double_episodes_stay_as_they_are() {
+        let root = PathBuf::from(if cfg!(windows) {
+            r"C:\Videos\Show"
+        } else {
+            "/v/Show"
+        });
+        let settings = Settings {
+            number_format: "[Show] [S01E01] - [Title]".into(),
+            ..Settings::default()
+        };
+        // An extra says nothing about the season of the files beside it.
+        let files = [
+            "Show S02E01-E02 - Two.mkv",
+            "Show S00E01.mkv",
+            "Show - 03.mkv",
+        ];
+        let files = files.map(|n| root.join(n));
+        let rows = plan(&root, "Show", &files, &settings).unwrap();
+        assert_eq!(rows[0].status, "No change", "{}", rows[0].output);
+        assert_eq!(rows[1].status, "No change", "{}", rows[1].output);
+        assert_eq!(rows[2].output, "Show S02E03.mkv");
+    }
+    #[test]
+    fn a_folder_that_is_a_link_is_opened_where_it_really_is() {
+        let root = fixture();
+        let real = root.join("Disk").join("Videos");
+        fs::create_dir_all(&real).unwrap();
+        fs::write(real.join("Show - 01.mkv"), b"video").unwrap();
+        let link = root.join("Videos");
+        #[cfg(windows)]
+        {
+            let made = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .args([&link, &real])
+                .output()
+                .unwrap();
+            assert!(made.status.success());
+        }
+        #[cfg(not(windows))]
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(scan(&link, &Settings::default()).is_err());
+        let found = real_folder(&link);
+        assert_eq!(
+            key(&found),
+            key(&fs::canonicalize(&real).map_or(real.clone(), |p| {
+                PathBuf::from(p.to_string_lossy().trim_start_matches(r"\\?\"))
+            }))
+        );
+        assert_eq!(scan(&found, &Settings::default()).unwrap().len(), 1);
+        let files = in_real_folders(vec![link.join("Show - 01.mkv"), root.join("other.mkv")]);
+        assert_eq!(files[0], found.join("Show - 01.mkv"));
+        assert_eq!(files[1], root.join("other.mkv"));
+        #[cfg(windows)]
+        fs::remove_dir(&link).unwrap();
+        let _ = fs::remove_dir_all(&root);
     }
     #[test]
     fn interrupted_batch_and_undo_recover_without_touching_contents() {

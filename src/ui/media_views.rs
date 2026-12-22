@@ -1,8 +1,11 @@
+use super::media_pages::scan_result_label;
 use super::*;
 use crate::media::{
-    self, AdvisorySeverity, IssueSeverity, MediaBackend, MediaError, MediaProbe, RemuxPlan,
-    ScanMode, ScanReport, TargetContainer, compat, ffmpeg::FfmpegBackend, format_bytes,
-    format_duration, install,
+    self, MediaBackend, MediaError, MediaProbe, RemuxPlan, ScanMode, ScanReport, TargetContainer,
+    compat,
+    ffmpeg::FfmpegBackend,
+    install,
+    recover::{BrokenAssessment, RecoverOutcome, RecoveryMode},
 };
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::AtomicBool;
@@ -49,11 +52,12 @@ pub(crate) enum HomeTool {
 
 pub(crate) struct RemuxItem {
     pub path: PathBuf,
+    pub ticked: bool,
     pub probe: Option<MediaProbe>,
     pub probe_error: Option<String>,
     pub plan: Option<RemuxPlan>,
     pub progress: Option<f32>,
-    pub speed: Option<String>,
+    pub secs_left: Option<f64>,
     pub status: String,
     pub done: bool,
     pub failed: bool,
@@ -63,20 +67,125 @@ pub(crate) struct RemuxItem {
 
 pub(crate) struct DiagnoseItem {
     pub path: PathBuf,
+    pub ticked: bool,
     pub report: Option<ScanReport>,
     pub error: Option<String>,
     pub scanning: bool,
     pub deep_scanning: bool,
     pub fixing: bool,
     pub progress: Option<f32>,
-    pub speed: Option<String>,
+    pub secs_left: Option<f64>,
     pub status: String,
     pub fixed_output: Option<PathBuf>,
     pub original_trashed: bool,
 }
 
+impl RemuxItem {
+    fn new(path: PathBuf, status: String) -> Self {
+        Self {
+            path,
+            ticked: true,
+            probe: None,
+            probe_error: None,
+            plan: None,
+            progress: None,
+            secs_left: None,
+            status,
+            done: false,
+            failed: false,
+            output_path: None,
+            original_trashed: false,
+        }
+    }
+}
+
+impl DiagnoseItem {
+    fn new(path: PathBuf, status: String) -> Self {
+        Self {
+            path,
+            ticked: true,
+            report: None,
+            error: None,
+            scanning: false,
+            deep_scanning: false,
+            fixing: false,
+            progress: None,
+            secs_left: None,
+            status,
+            fixed_output: None,
+            original_trashed: false,
+        }
+    }
+
+    /// A file that will not open has nothing to play through.
+    pub(super) fn can_scan(&self) -> bool {
+        self.report.is_some() || self.error.is_none()
+    }
+
+    pub(super) fn can_fix(&self) -> bool {
+        self.fixed_output.is_none() && self.report.as_ref().is_some_and(|r| r.can_be_fixed())
+    }
+
+    /// Something is wrong that Fix can put right.
+    pub(super) fn needs_fix(&self) -> bool {
+        self.fixed_output.is_none() && self.report.as_ref().is_some_and(|r| r.has_fixable_issues())
+    }
+}
+
+pub(crate) struct RecoverItem {
+    pub path: PathBuf,
+    pub ticked: bool,
+    pub assessment: Option<BrokenAssessment>,
+    /// The good video whose index this one borrows.
+    pub reference: Option<PathBuf>,
+    /// The good video that was picked by hand comes from another camera.
+    pub mismatch: bool,
+    pub progress: Option<f32>,
+    pub running: bool,
+    pub canceled: bool,
+    pub error: Option<String>,
+    pub outcome: Option<RecoverOutcome>,
+}
+
+impl RecoverItem {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            ticked: true,
+            assessment: None,
+            reference: None,
+            mismatch: false,
+            progress: None,
+            running: false,
+            canceled: false,
+            error: None,
+            outcome: None,
+        }
+    }
+
+    /// It cannot be rebuilt by itself, and its folder has nothing to borrow from.
+    pub(super) fn needs_video(&self) -> bool {
+        self.outcome.is_none()
+            && self.reference.is_none()
+            && self
+                .assessment
+                .as_ref()
+                .is_some_and(|a| a.mode != RecoveryMode::DirectSalvage)
+    }
+
+    pub(super) fn ready(&self) -> bool {
+        self.outcome.is_none() && self.assessment.is_some() && !self.needs_video()
+    }
+}
+
 pub(crate) struct TracksItem {
     pub path: PathBuf,
+    /// Its box in "All files".
+    pub ticked: bool,
+    /// Its box in "This file", once it was clicked. Before that the open file and the files that
+    /// were changed are ticked by themselves.
+    pub ticked_here: Option<bool>,
+    pub edited: bool,
     pub probe: Option<MediaProbe>,
     pub probe_error: Option<String>,
     pub audio: Vec<media::tracks::TrackEntry>,
@@ -84,16 +193,150 @@ pub(crate) struct TracksItem {
     pub external_subs: Vec<media::tracks::ExternalSub>,
     pub strip_subtitle_styling: bool,
     pub subtitle_shift_ms: i64,
-    pub metadata_strip: media::tracks::MetadataStrip,
+    pub remove_tags: bool,
+    pub remove_chapters: bool,
     pub progress: Option<f32>,
-    pub speed: Option<String>,
+    pub secs_left: Option<f64>,
     pub status: String,
     pub nearby_subs: Vec<media::tracks::ExternalSub>,
     pub extract_status: Option<String>,
+    pub extract_failed: bool,
     pub done: bool,
     pub failed: bool,
     pub output_path: Option<PathBuf>,
     pub original_trashed: bool,
+    /// What was chosen before the rules of "All files" changed it.
+    before_rules: Option<Box<TrackChoices>>,
+}
+
+/// Everything that can be chosen for one file.
+#[derive(Clone)]
+struct TrackChoices {
+    audio: Vec<media::tracks::TrackEntry>,
+    subtitles: Vec<media::tracks::TrackEntry>,
+    external_subs: Vec<media::tracks::ExternalSub>,
+    strip_subtitle_styling: bool,
+    subtitle_shift_ms: i64,
+    remove_tags: bool,
+    remove_chapters: bool,
+}
+
+impl TracksItem {
+    /// Applies the rules of "All files" on top of what the file has or had chosen. Taking a rule
+    /// back, or passing `None`, brings that back.
+    fn apply_rules(&mut self, rules: Option<&media::tracks::BatchTrackRules>) {
+        if self.probe.is_none() {
+            return;
+        }
+        if let Some(before) = self.before_rules.take() {
+            self.audio = before.audio;
+            self.subtitles = before.subtitles;
+            self.external_subs = before.external_subs;
+            self.strip_subtitle_styling = before.strip_subtitle_styling;
+            self.subtitle_shift_ms = before.subtitle_shift_ms;
+            self.remove_tags = before.remove_tags;
+            self.remove_chapters = before.remove_chapters;
+        }
+        let Some(rules) = rules.filter(|r| **r != media::tracks::BatchTrackRules::default()) else {
+            return;
+        };
+        self.before_rules = Some(Box::new(TrackChoices {
+            audio: self.audio.clone(),
+            subtitles: self.subtitles.clone(),
+            external_subs: self.external_subs.clone(),
+            strip_subtitle_styling: self.strip_subtitle_styling,
+            subtitle_shift_ms: self.subtitle_shift_ms,
+            remove_tags: self.remove_tags,
+            remove_chapters: self.remove_chapters,
+        }));
+        media::tracks::apply_batch_rules_with_nearby(
+            &mut self.audio,
+            &mut self.subtitles,
+            &mut self.external_subs,
+            rules,
+            &self.nearby_subs,
+        );
+        self.strip_subtitle_styling |= rules.strip_subtitle_styling;
+        self.remove_tags |= rules.remove_tags;
+        self.remove_chapters |= rules.remove_chapters;
+        if rules.subtitle_shift_ms != 0 {
+            self.subtitle_shift_ms = rules.subtitle_shift_ms;
+        }
+    }
+
+    /// The file was changed by hand, so that is what a rule that is taken back returns to.
+    pub(super) fn edited_by_hand(&mut self) {
+        self.edited = true;
+        self.before_rules = None;
+    }
+
+    fn new(path: PathBuf, nearby_subs: Vec<media::tracks::ExternalSub>, status: String) -> Self {
+        Self {
+            path,
+            ticked: true,
+            ticked_here: None,
+            edited: false,
+            probe: None,
+            probe_error: None,
+            audio: Vec::new(),
+            subtitles: Vec::new(),
+            external_subs: Vec::new(),
+            strip_subtitle_styling: false,
+            subtitle_shift_ms: 0,
+            remove_tags: false,
+            remove_chapters: false,
+            progress: None,
+            secs_left: None,
+            status,
+            nearby_subs,
+            extract_status: None,
+            extract_failed: false,
+            done: false,
+            failed: false,
+            output_path: None,
+            original_trashed: false,
+            before_rules: None,
+        }
+    }
+}
+
+/// A file in one of the lists that Change Format, Diagnose and Audio & Subtitles share.
+pub(super) trait Listed {
+    fn path(&self) -> &Path;
+    /// Where the file is now: once its original is in the Recycle Bin, it lives on as the new one.
+    fn now(&self) -> &Path;
+}
+
+macro_rules! listed {
+    ($item:ty, $output:ident) => {
+        impl Listed for $item {
+            fn path(&self) -> &Path {
+                &self.path
+            }
+
+            fn now(&self) -> &Path {
+                let output = self.$output.as_deref().filter(|_| self.original_trashed);
+                output.unwrap_or(&self.path)
+            }
+        }
+    };
+}
+listed!(RemuxItem, output_path);
+listed!(DiagnoseItem, fixed_output);
+listed!(TracksItem, output_path);
+
+fn places<T: Listed>(items: &[T]) -> Vec<(&Path, &Path)> {
+    items.iter().map(|i| (i.path(), i.now())).collect()
+}
+
+/// The place of a tool in the lists that Change Format, Diagnose and Audio & Subtitles share.
+fn shared_slot(tool: HomeTool) -> Option<usize> {
+    match tool {
+        HomeTool::Remux => Some(0),
+        HomeTool::Diagnose => Some(1),
+        HomeTool::Tracks => Some(2),
+        HomeTool::Rename | HomeTool::Recover => None,
+    }
 }
 
 pub(crate) enum MediaEvent {
@@ -102,25 +345,116 @@ pub(crate) enum MediaEvent {
         paths: Vec<PathBuf>,
         dir_names: HashMap<PathBuf, std::collections::HashSet<String>>,
         dir_subs: HashMap<PathBuf, Vec<PathBuf>>,
+        from_folder: bool,
     },
     FfmpegDownloaded(Result<install::FfmpegPaths, String>),
     FfmpegDownloadStatus(String),
     RemuxProbed(usize, Result<MediaProbe, String>),
-    RemuxProgress(usize, Option<f32>, Option<String>, String),
+    RemuxProgress(usize, Option<f32>, Option<f64>, String),
     RemuxDone(usize, Result<media::RemuxOutcome, MediaError>),
     RemuxBatchFinished,
-    DiagnoseProgress(usize, Option<f32>, Option<String>, String),
+    DiagnoseProgress(usize, Option<f32>, Option<f64>, String),
     DiagnoseScanned(usize, ScanMode, Result<ScanReport, MediaError>),
     DiagnoseFixed(usize, Result<media::FixOutcome, MediaError>),
     DiagnoseBatchFinished,
-    RecoverProgress(Option<f32>, String),
-    RecoverInspected(PathBuf, media::recover::BrokenAssessment),
-    RecoverDone(Result<media::recover::RecoverOutcome, MediaError>),
+    RecoverChecked {
+        idx: usize,
+        assessment: BrokenAssessment,
+        reference: Option<PathBuf>,
+        mismatch: bool,
+    },
+    RecoverProgress(usize, Option<f32>),
+    RecoverDone(usize, Result<RecoverOutcome, MediaError>),
+    RecoverBatchFinished,
     TracksProbed(usize, Result<MediaProbe, String>),
-    TracksProgress(usize, Option<f32>, Option<String>, String),
+    TracksProgress(usize, Option<f32>, Option<f64>, String),
     TracksDone(usize, Result<media::tracks::TrackOutcome, MediaError>),
     TracksExtracted(usize, Result<Vec<PathBuf>, MediaError>),
     TracksBatchFinished,
+}
+
+/// One line above a tool's main button that says why the files just sent to it did not load.
+pub(crate) struct ToolNotice {
+    tool: HomeTool,
+    text: String,
+    /// Only true while another job is running, so it goes away with that job.
+    until_idle: bool,
+}
+
+/// Follows a job over all of its files.
+pub(crate) struct JobMeter {
+    started: Instant,
+    /// The files in the order they are worked on, with their sizes.
+    files: Vec<(usize, u64)>,
+    done: usize,
+}
+
+impl JobMeter {
+    fn new(files: Vec<(usize, u64)>) -> Self {
+        Self {
+            started: Instant::now(),
+            files,
+            done: 0,
+        }
+    }
+
+    pub(super) fn total(&self) -> usize {
+        self.files.len()
+    }
+
+    /// The file being worked on, counted from one.
+    pub(super) fn current(&self) -> usize {
+        (self.done + 1).min(self.files.len())
+    }
+
+    /// How many files still go before this one. `None` when it is not waiting.
+    pub(super) fn ahead_of(&self, idx: usize) -> Option<usize> {
+        let at = self.files.iter().position(|(i, _)| *i == idx)?;
+        at.checked_sub(self.done + 1)
+    }
+
+    fn bytes(&self) -> (f64, f64, f64) {
+        let size = |part: &[(usize, u64)]| part.iter().map(|(_, b)| (*b).max(1) as f64).sum();
+        let done = self.done.min(self.files.len());
+        let next = (done + 1).min(self.files.len());
+        (
+            size(&self.files[..done]),
+            size(&self.files[done..next]),
+            size(&self.files[next..]),
+        )
+    }
+
+    /// Progress over all files, when the current one is at `frac`.
+    pub(super) fn overall(&self, frac: f32) -> f32 {
+        let (before, now, after) = self.bytes();
+        let total = before + now + after;
+        if total <= 0. {
+            return 0.;
+        }
+        ((before + now * f64::from(frac.clamp(0., 1.))) / total) as f32
+    }
+
+    /// Time left for all files. `current` is FFmpeg's own guess for the file it is working on.
+    pub(super) fn secs_left(&self, frac: f32, current: Option<f64>) -> Option<f64> {
+        let (before, now, after) = self.bytes();
+        let read = before + now * f64::from(frac.clamp(0., 1.));
+        let spent = self.started.elapsed().as_secs_f64();
+        let per_byte = (spent >= 2. && read > 0.).then(|| spent / read);
+        match current {
+            Some(secs) if after <= 0. => Some(secs),
+            Some(secs) => Some(secs + after * per_byte?),
+            None => Some((before + now + after - read) * per_byte?),
+        }
+    }
+}
+
+/// How a job ended. Its tool shows this until something in the list changes.
+pub(crate) struct Finished {
+    pub(super) tool: HomeTool,
+    pub(super) worked: usize,
+    pub(super) failed: usize,
+    pub(super) replaced: bool,
+    pub(super) folder: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -132,30 +466,21 @@ pub(crate) struct MediaState {
     pub ffmpeg_error: Option<String>,
     pub remux_items: Vec<RemuxItem>,
     pub remux_selected: Option<usize>,
-    pub remux_batch_tab: bool,
     pub remux_target: Option<TargetContainer>,
     pub remux_replace: bool,
     pub remux_running: bool,
     pub remux_probing: bool,
     pub remux_active_idx: Option<usize>,
-    pub remux_batch_total: usize,
-    pub remux_batch_done: usize,
-    pub remux_status: String,
     pub diagnose_items: Vec<DiagnoseItem>,
     pub diagnose_selected: Option<usize>,
     pub diagnose_batch_tab: bool,
     pub diagnose_replace: bool,
     pub diagnose_running: bool,
     pub diagnose_active_idx: Option<usize>,
-    pub diagnose_status: String,
-    pub recover_broken: Option<PathBuf>,
-    pub recover_assessment: Option<media::recover::BrokenAssessment>,
-    pub recover_reference: Option<PathBuf>,
+    pub recover_items: Vec<RecoverItem>,
+    pub recover_selected: Option<usize>,
     pub recover_running: bool,
-    pub recover_progress: Option<f32>,
-    pub recover_status: String,
-    pub recover_outcome: Option<media::recover::RecoverOutcome>,
-    pub recover_error: Option<String>,
+    pub recover_checking: bool,
     pub tracks_items: Vec<TracksItem>,
     pub tracks_selected: Option<usize>,
     pub tracks_batch_tab: bool,
@@ -164,9 +489,15 @@ pub(crate) struct MediaState {
     pub tracks_running: bool,
     pub tracks_probing: bool,
     pub tracks_active_idx: Option<usize>,
-    pub tracks_batch_total: usize,
-    pub tracks_batch_done: usize,
-    pub tracks_status: String,
+    pub meter: Option<JobMeter>,
+    pub finished: Option<Finished>,
+    /// Counts up when files are added to Change Format, Diagnose or Audio & Subtitles. They show
+    /// the same files, and each tool picks up the new ones when it is opened.
+    files_added: u64,
+    files_seen: [u64; 3],
+    pub(super) notice: Option<ToolNotice>,
+    /// Tools whose files still need their first check now that FFmpeg is installed.
+    waiting_tools: Vec<HomeTool>,
     pub inspector_width: f32,
     pub thumbs: HashMap<PathBuf, ThumbState>,
     thumb_order: VecDeque<PathBuf>,
@@ -200,18 +531,108 @@ impl MediaState {
             || self.tracks_running
     }
 
+    pub fn is_checking(&self) -> bool {
+        self.loading_paths || self.remux_probing || self.recover_checking || self.tracks_probing
+    }
+
     pub fn is_busy(&self) -> bool {
-        self.loading_paths
-            || self.ffmpeg_downloading
-            || self.remux_running
-            || self.remux_probing
-            || self.diagnose_running
-            || self.recover_running
-            || self.tracks_running
-            || self.tracks_probing
+        self.has_running_mutating_job() || self.is_checking()
+    }
+
+    /// Files in the chosen format already have nothing to convert.
+    pub(super) fn remux_already(&self, item: &RemuxItem) -> bool {
+        !item.done
+            && item
+                .probe
+                .as_ref()
+                .is_some_and(|probe| probe.is_already(self.target()))
+    }
+
+    pub(super) fn remux_runnable(&self, item: &RemuxItem) -> bool {
+        !item.done
+            && item.plan.as_ref().is_some_and(|plan| !plan.blocked)
+            && !self.remux_already(item)
+    }
+
+    /// Whether this file is part of what "Apply" does, in the open tab.
+    pub(super) fn tracks_ticked(&self, idx: usize) -> bool {
+        let Some(item) = self.tracks_items.get(idx) else {
+            return false;
+        };
+        if self.tracks_batch_tab {
+            item.ticked
+        } else {
+            let open = self.tracks_selected == Some(idx);
+            item.ticked_here.unwrap_or(item.edited || open)
+        }
+    }
+
+    /// A file replaced under its own name no longer matches what was read from it.
+    pub(super) fn tracks_editable(&self, item: &TracksItem) -> bool {
+        item.probe.is_some()
+            && !(item.done
+                && item
+                    .output_path
+                    .as_ref()
+                    .is_some_and(|o| engine::key(o) == engine::key(&item.path)))
+    }
+
+    /// What finished is only worth showing until the list changes.
+    pub(super) fn forget_finished(&mut self, tool: HomeTool) {
+        self.finished.take_if(|f| f.tool == tool);
+    }
+
+    pub(super) fn notice_for(&self, tool: HomeTool) -> Option<&str> {
+        self.notice
+            .as_ref()
+            .filter(|n| n.tool == tool)
+            .map(|n| n.text.as_str())
+    }
+
+    /// Files left mid-task would otherwise look busy forever. They only say "Canceled" when
+    /// someone canceled: before FFmpeg is installed they are simply not checked yet.
+    fn release_unfinished_items(&mut self, canceled: &str) {
+        let canceled = if self.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            canceled
+        } else {
+            ""
+        };
+        for item in &mut self.diagnose_items {
+            if item.scanning || item.deep_scanning || item.fixing {
+                item.scanning = false;
+                item.deep_scanning = false;
+                item.fixing = false;
+                item.progress = None;
+                item.secs_left = None;
+                item.status = canceled.to_owned();
+            }
+        }
+        for item in &mut self.remux_items {
+            if item.probe.is_none() && item.probe_error.is_none() {
+                item.status = canceled.to_owned();
+            }
+        }
+        for item in &mut self.tracks_items {
+            if item.probe.is_none() && item.probe_error.is_none() {
+                item.status = canceled.to_owned();
+            }
+        }
+        for item in &mut self.recover_items {
+            let unfinished = item.running || (item.assessment.is_none() && item.outcome.is_none());
+            item.canceled |= unfinished && !canceled.is_empty();
+            item.running = false;
+            item.progress = None;
+        }
+    }
+
+    fn file_done(&mut self) {
+        if let Some(meter) = &mut self.meter {
+            meter.done += 1;
+        }
     }
 
     fn spawn_job_channel(&mut self) -> (u64, mpsc::Sender<(u64, MediaEvent)>, Arc<AtomicBool>) {
+        self.notice.take_if(|n| !n.until_idle);
         self.next_job_id = self.next_job_id.wrapping_add(1).max(1);
         let id = self.next_job_id;
         self.active_job_id = id;
@@ -221,7 +642,7 @@ impl MediaState {
         (id, tx, self.cancel.clone())
     }
 
-    fn insert_thumb(&mut self, path: PathBuf, state: ThumbState) {
+    pub(super) fn insert_thumb(&mut self, path: PathBuf, state: ThumbState) {
         if !self.thumbs.contains_key(&path) {
             // Evict the oldest finished thumbnail. Pending ones are still queued or being
             // extracted; dropping them would waste that FFmpeg work and re-request the row.
@@ -242,7 +663,7 @@ impl MediaState {
         self.thumbs.insert(path, state);
     }
 
-    fn clear_thumb_queue(&mut self) {
+    pub(super) fn clear_thumb_queue(&mut self) {
         if let Some(q_arc) = &self.thumb_queue
             && let Ok(mut q) = q_arc.0.lock()
         {
@@ -430,7 +851,7 @@ impl MediaState {
         self.preview_order.push_back(key);
     }
 
-    fn prune_dir_entries_cache(&mut self) {
+    pub(super) fn prune_dir_entries_cache(&mut self) {
         let mut keep = std::collections::HashSet::new();
         for p in self
             .remux_items
@@ -476,7 +897,8 @@ fn collect_video_paths_and_dirs(
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut parents = std::collections::HashSet::new();
-    for p in inputs {
+    let inputs = engine::in_real_folders(inputs);
+    for p in inputs.iter().map(|p| engine::real_folder(p)) {
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return (Vec::new(), HashMap::new(), HashMap::new());
         }
@@ -555,6 +977,17 @@ fn collect_video_paths_and_dirs(
     (out, dir_names, dir_subs)
 }
 
+/// Keeps the same file open when another one is removed from the list, and moves to the
+/// next one when the open file itself is removed.
+pub(super) fn selected_after_removal(
+    selected: Option<usize>,
+    removed: usize,
+    left: usize,
+) -> Option<usize> {
+    let last = left.checked_sub(1)?;
+    selected.map(|s| if s > removed { s - 1 } else { s }.min(last))
+}
+
 fn run_parallel_pool<T: Send, F: Fn(T) + Sync>(items: Vec<T>, cancel: &AtomicBool, f: F) {
     if items.is_empty() {
         return;
@@ -609,7 +1042,7 @@ impl App {
         let repaint = ctx.clone();
         self.receiver = Some(rx);
         self.busy = true;
-        self.status = "Loading selected videos...".into();
+        self.clear_error();
         std::thread::spawn(move || {
             let files: Vec<PathBuf> = paths.iter().filter(|p| p.is_file()).cloned().collect();
             let first_dir = if files.is_empty() {
@@ -622,28 +1055,62 @@ impl App {
         });
     }
 
+    fn refuse_while_busy(&mut self, tool: HomeTool, ctx: &Context) {
+        self.home_tool = tool;
+        self.media.notice = Some(ToolNotice {
+            tool,
+            text: tr(ctx, "Wait for the current task to finish first.").to_owned(),
+            until_idle: true,
+        });
+    }
+
+    /// Videos opened from Explorer during a job are not lost, they only have to wait.
+    pub(crate) fn say_files_wait(&mut self, ctx: &Context) {
+        let tool = self.home_tool;
+        if self.media.notice_for(tool).is_none() {
+            self.media.notice = Some(ToolNotice {
+                tool,
+                text: tr(ctx, "The new videos open when this is done.").to_owned(),
+                until_idle: true,
+            });
+        }
+    }
+
+    /// Opens a tool with the reason its files could not be loaded.
+    pub(crate) fn show_tool_error(&mut self, tool: HomeTool, error: String) {
+        self.home_tool = tool;
+        self.media.notice = Some(ToolNotice {
+            tool,
+            text: error,
+            until_idle: false,
+        });
+    }
+
     fn enqueue_path_load(&mut self, tool: HomeTool, paths: Vec<PathBuf>, ctx: &Context) {
         if paths.is_empty() {
             return;
         }
         self.media.ensure_ffmpeg_checked(&self.data);
-        if self.media.has_running_mutating_job() {
-            let msg = tr(ctx, "Wait for the current task to finish first.").to_owned();
-            match tool {
-                HomeTool::Remux => self.media.remux_status = msg,
-                HomeTool::Diagnose => self.media.diagnose_status = msg,
-                HomeTool::Recover => self.media.recover_status = msg,
-                HomeTool::Tracks => self.media.tracks_status = msg,
-                HomeTool::Rename => {}
+        if self.media.ffmpeg_downloading {
+            // They are loaded as soon as FFmpeg is there.
+            self.home_tool = tool;
+            match &mut self.media.pending_paths {
+                Some((waiting, list)) if *waiting == tool => list.extend(paths),
+                waiting => *waiting = Some((tool, paths)),
             }
             return;
         }
-        if self.media.loading_paths || self.media.remux_probing || self.media.tracks_probing {
+        if self.media.has_running_mutating_job() {
+            self.refuse_while_busy(tool, ctx);
+            return;
+        }
+        if self.media.is_checking() {
             let same_tool = match &self.media.pending_paths {
                 Some((t, _)) => *t == tool,
                 None => {
                     (self.media.remux_probing && tool == HomeTool::Remux)
                         || (self.media.tracks_probing && tool == HomeTool::Tracks)
+                        || (self.media.recover_checking && tool == HomeTool::Recover)
                         || (self.media.loading_paths && self.home_tool == tool)
                 }
             };
@@ -654,14 +1121,7 @@ impl App {
                     self.media.pending_paths = Some((tool, paths));
                 }
             } else {
-                let msg = tr(ctx, "Wait for the current task to finish first.").to_owned();
-                match tool {
-                    HomeTool::Remux => self.media.remux_status = msg,
-                    HomeTool::Diagnose => self.media.diagnose_status = msg,
-                    HomeTool::Recover => self.media.recover_status = msg,
-                    HomeTool::Tracks => self.media.tracks_status = msg,
-                    HomeTool::Rename => {}
-                }
+                self.refuse_while_busy(tool, ctx);
             }
             return;
         }
@@ -671,6 +1131,7 @@ impl App {
         let repaint = ctx.clone();
         let scan_subs = tool == HomeTool::Tracks;
         std::thread::spawn(move || {
+            let from_folder = paths.iter().any(|p| p.is_dir());
             let (collected, dir_names, dir_subs) =
                 collect_video_paths_and_dirs(paths, scan_subs, &cancel);
             let _ = tx.send((
@@ -680,6 +1141,7 @@ impl App {
                     paths: collected,
                     dir_names,
                     dir_subs,
+                    from_folder,
                 },
             ));
             repaint.request_repaint();
@@ -698,60 +1160,216 @@ impl App {
         self.enqueue_path_load(HomeTool::Tracks, paths, ctx);
     }
 
-    fn finish_collect_remux(&mut self, collected: Vec<PathBuf>, ctx: &Context) {
-        if collected.is_empty() {
+    pub(crate) fn load_files_for_recover(&mut self, paths: Vec<PathBuf>, ctx: &Context) {
+        self.enqueue_path_load(HomeTool::Recover, paths, ctx);
+    }
+
+    /// Notes that a tool has new files, which the two other tools will pick up when opened.
+    fn mark_files_added(&mut self, tool: HomeTool) {
+        let Some(slot) = shared_slot(tool) else {
+            return;
+        };
+        let up_to_date = self.media.files_seen[slot] == self.media.files_added;
+        self.media.files_added += 1;
+        if up_to_date {
+            self.media.files_seen[slot] = self.media.files_added;
+        }
+        self.media.forget_finished(tool);
+    }
+
+    /// Change Format, Diagnose and Audio & Subtitles show the same files, so nobody has to add
+    /// them again. Called while nothing else is running.
+    fn pick_up_shared_files(&mut self, ctx: &Context) {
+        let tool = self.home_tool;
+        let Some(slot) = shared_slot(tool).filter(|_| self.page == Page::Home) else {
+            return;
+        };
+        if self.media.files_seen[slot] == self.media.files_added {
             return;
         }
-        let mut added_indices = Vec::new();
+        self.media.files_seen[slot] = self.media.files_added;
+        let media = &self.media;
+        let lists = [
+            (HomeTool::Remux, places(&media.remux_items)),
+            (HomeTool::Diagnose, places(&media.diagnose_items)),
+            (HomeTool::Tracks, places(&media.tracks_items)),
+        ];
+        let own = lists.iter().filter(|(of, _)| *of == tool);
+        let own: std::collections::HashSet<String> = own
+            .flat_map(|(_, list)| list)
+            .flat_map(|(path, now)| [engine::key(path), engine::key(now)])
+            .collect();
+        let missing: Vec<PathBuf> = lists
+            .iter()
+            .flat_map(|(_, list)| list)
+            .map(|(_, now)| now)
+            .filter(|now| !own.contains(&engine::key(now)))
+            .map(|now| now.to_path_buf())
+            .collect();
+        if !missing.is_empty() {
+            self.enqueue_path_load(tool, missing, ctx);
+        }
+    }
+
+    /// A job replaced a file. The other tools must not keep what they read from the old one.
+    fn file_replaced(&mut self, tool: HomeTool, old: &Path, new: &Path) {
+        let old = engine::key(old);
+        let queued = || "Queued".to_owned();
+        let media = &mut self.media;
+        if tool != HomeTool::Remux {
+            for item in media
+                .remux_items
+                .iter_mut()
+                .filter(|i| engine::key(&i.path) == old)
+            {
+                *item = RemuxItem::new(new.to_path_buf(), queued());
+            }
+        }
+        if tool != HomeTool::Diagnose {
+            for item in media
+                .diagnose_items
+                .iter_mut()
+                .filter(|i| engine::key(&i.path) == old)
+            {
+                *item = DiagnoseItem::new(new.to_path_buf(), queued());
+            }
+        }
+        if tool != HomeTool::Tracks {
+            for item in media
+                .tracks_items
+                .iter_mut()
+                .filter(|i| engine::key(&i.path) == old)
+            {
+                // The subtitle files beside it still belong to it.
+                let nearby = std::mem::take(&mut item.nearby_subs);
+                *item = TracksItem::new(new.to_path_buf(), nearby, queued());
+            }
+        }
+        media.previews.remove(new);
+        media.thumbs.remove(new);
+        for other in [HomeTool::Remux, HomeTool::Diagnose, HomeTool::Tracks] {
+            if other != tool && !media.waiting_tools.contains(&other) {
+                media.waiting_tools.push(other);
+            }
+        }
+    }
+
+    /// Takes a file out of every list it is shown in.
+    pub(super) fn remove_file(&mut self, tool: HomeTool, idx: usize) {
+        fn drop_file<T: Listed>(
+            items: &mut Vec<T>,
+            selected: &mut Option<usize>,
+            gone: &[String; 2],
+        ) {
+            while let Some(i) = items.iter().position(|i| {
+                [i.path(), i.now()]
+                    .iter()
+                    .any(|p| gone.contains(&engine::key(p)))
+            }) {
+                items.remove(i);
+                *selected = selected_after_removal(*selected, i, items.len());
+            }
+        }
+        fn names<T: Listed>(items: &[T], idx: usize) -> Option<[String; 2]> {
+            let item = items.get(idx)?;
+            Some([engine::key(item.path()), engine::key(item.now())])
+        }
+        let media = &mut self.media;
+        media.forget_finished(tool);
+        let gone = match tool {
+            HomeTool::Remux => names(&media.remux_items, idx),
+            HomeTool::Diagnose => names(&media.diagnose_items, idx),
+            HomeTool::Tracks => names(&media.tracks_items, idx),
+            HomeTool::Recover => {
+                if idx < media.recover_items.len() {
+                    media.recover_items.remove(idx);
+                    let left = media.recover_items.len();
+                    media.recover_selected =
+                        selected_after_removal(media.recover_selected, idx, left);
+                }
+                None
+            }
+            HomeTool::Rename => None,
+        };
+        let Some(gone) = gone else { return };
+        drop_file(&mut media.remux_items, &mut media.remux_selected, &gone);
+        let selected = &mut media.diagnose_selected;
+        drop_file(&mut media.diagnose_items, selected, &gone);
+        drop_file(&mut media.tracks_items, &mut media.tracks_selected, &gone);
+    }
+
+    pub(super) fn clear_files(&mut self, tool: HomeTool) {
+        let media = &mut self.media;
+        media.finished = None;
+        if tool == HomeTool::Recover {
+            media.recover_items.clear();
+            media.recover_selected = None;
+        } else {
+            media.remux_items.clear();
+            media.remux_selected = None;
+            media.diagnose_items.clear();
+            media.diagnose_selected = None;
+            media.diagnose_batch_tab = false;
+            media.tracks_items.clear();
+            media.tracks_selected = None;
+            media.tracks_batch_tab = false;
+            media.files_seen = [media.files_added; 3];
+            media.prune_dir_entries_cache();
+        }
+        media.clear_thumb_queue();
+    }
+
+    fn finish_collect_remux(&mut self, collected: Vec<PathBuf>, ctx: &Context) {
         let mut existing: std::collections::HashSet<String> = self
             .media
             .remux_items
             .iter()
             .map(|i| engine::key(&i.path))
             .collect();
-        let mut new_paths = Vec::new();
         for p in collected {
-            let k = engine::key(&p);
-            if existing.insert(k) {
-                let idx = self.media.remux_items.len();
-                self.media.remux_items.push(RemuxItem {
-                    path: p.clone(),
-                    probe: None,
-                    probe_error: None,
-                    plan: None,
-                    progress: None,
-                    speed: None,
-                    status: tr(ctx, "Queued").into(),
-                    done: false,
-                    failed: false,
-                    output_path: None,
-                    original_trashed: false,
-                });
-                added_indices.push(idx);
-                new_paths.push(p);
+            if existing.insert(engine::key(&p)) {
+                let item = RemuxItem::new(p, "Queued".into());
+                self.media.remux_items.push(item);
             }
         }
-        if added_indices.is_empty() {
+        if self.media.remux_selected.is_none() && !self.media.remux_items.is_empty() {
+            self.media.remux_selected = Some(0);
+        }
+        self.mark_files_added(HomeTool::Remux);
+        self.check_waiting_remux(ctx);
+    }
+
+    /// Reads every file in the list that has not been read yet, including files added before
+    /// FFmpeg was installed and files whose first check was canceled.
+    fn check_waiting_remux(&mut self, ctx: &Context) {
+        let work: Vec<(usize, PathBuf)> = self
+            .media
+            .remux_items
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| i.probe.is_none() && i.probe_error.is_none())
+            .map(|(idx, i)| (idx, i.path.clone()))
+            .collect();
+        if work.is_empty() {
             return;
         }
-        if self.media.remux_selected.is_none() {
-            self.media.remux_selected = added_indices.first().copied();
-        }
         let Some(ff_paths) = self.media.ffmpeg_paths.clone() else {
-            self.media.remux_status = tr(ctx, "Download FFmpeg to check and convert files.").into();
             return;
         };
         let (job_id, tx, cancel) = self.media.spawn_job_channel();
         self.media.remux_probing = true;
+        for (idx, _) in &work {
+            self.media.remux_items[*idx].status = "Queued".into();
+        }
         let repaint = ctx.clone();
         std::thread::spawn(move || {
             let backend = FfmpegBackend::new(ff_paths);
             let tx_mu = std::sync::Mutex::new(tx);
-            let work: Vec<_> = added_indices.into_iter().zip(new_paths).collect();
             run_parallel_pool(work, &cancel, |(idx, p)| {
-                let res = backend
-                    .probe_with_cancel(&p, &cancel)
-                    .map_err(|e| e.message().to_owned());
+                let res = match backend.probe_with_cancel(&p, &cancel) {
+                    Err(MediaError::Canceled) => return,
+                    other => other.map_err(|e| e.message().to_owned()),
+                };
                 if let Ok(t) = tx_mu.lock() {
                     let _ = t.send((job_id, MediaEvent::RemuxProbed(idx, res)));
                 }
@@ -765,10 +1383,6 @@ impl App {
     }
 
     fn finish_collect_diagnose(&mut self, collected: Vec<PathBuf>, ctx: &Context) {
-        if collected.is_empty() {
-            return;
-        }
-        let mut added = Vec::new();
         let mut existing: std::collections::HashSet<String> = self
             .media
             .diagnose_items
@@ -776,42 +1390,41 @@ impl App {
             .map(|i| engine::key(&i.path))
             .collect();
         for p in collected {
-            let k = engine::key(&p);
-            if existing.insert(k) {
-                let idx = self.media.diagnose_items.len();
-                self.media.diagnose_items.push(DiagnoseItem {
-                    path: p.clone(),
-                    report: None,
-                    error: None,
-                    scanning: true,
-                    deep_scanning: false,
-                    fixing: false,
-                    progress: None,
-                    speed: None,
-                    status: tr(ctx, "Queued").into(),
-                    fixed_output: None,
-                    original_trashed: false,
-                });
-                added.push((idx, p));
+            if existing.insert(engine::key(&p)) {
+                let item = DiagnoseItem::new(p, "Queued".into());
+                self.media.diagnose_items.push(item);
             }
         }
+        if self.media.diagnose_selected.is_none() && !self.media.diagnose_items.is_empty() {
+            self.media.diagnose_selected = Some(0);
+        }
+        self.mark_files_added(HomeTool::Diagnose);
+        self.check_waiting_diagnose(ctx);
+    }
+
+    /// Same as [`Self::check_waiting_remux`], for the quick check.
+    fn check_waiting_diagnose(&mut self, ctx: &Context) {
+        let added: Vec<(usize, PathBuf)> = self
+            .media
+            .diagnose_items
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| i.report.is_none() && i.error.is_none())
+            .map(|(idx, i)| (idx, i.path.clone()))
+            .collect();
         if added.is_empty() {
             return;
         }
-        if self.media.diagnose_selected.is_none() {
-            self.media.diagnose_selected = added.first().map(|(i, _)| *i);
-        }
         let Some(ff_paths) = self.media.ffmpeg_paths.clone() else {
-            for (idx, _) in &added {
-                self.media.diagnose_items[*idx].scanning = false;
-            }
-            self.media.diagnose_status =
-                tr(ctx, "Download FFmpeg to check and convert files.").into();
             return;
         };
         let (job_id, tx, cancel) = self.media.spawn_job_channel();
         self.media.diagnose_running = true;
         self.media.diagnose_active_idx = added.first().map(|(i, _)| *i);
+        for (idx, _) in &added {
+            self.media.diagnose_items[*idx].scanning = true;
+            self.media.diagnose_items[*idx].status = "Queued".into();
+        }
         let repaint = ctx.clone();
         std::thread::spawn(move || {
             let backend = FfmpegBackend::new(ff_paths);
@@ -821,7 +1434,7 @@ impl App {
                     if let Ok(t) = tx_mu.lock() {
                         let _ = t.send((
                             job_id,
-                            MediaEvent::DiagnoseProgress(idx, pr.fraction, pr.speed, pr.status),
+                            MediaEvent::DiagnoseProgress(idx, pr.fraction, pr.secs_left, pr.status),
                         ));
                     }
                     repaint.request_repaint();
@@ -848,72 +1461,60 @@ impl App {
         dir_subs: &HashMap<PathBuf, Vec<PathBuf>>,
         ctx: &Context,
     ) {
-        if collected.is_empty() {
-            return;
-        }
-        let mut added_indices = Vec::new();
         let mut existing: std::collections::HashSet<String> = self
             .media
             .tracks_items
             .iter()
             .map(|i| engine::key(&i.path))
             .collect();
-        let mut new_paths = Vec::new();
         for p in collected {
-            let k = engine::key(&p);
-            if existing.insert(k) {
-                let idx = self.media.tracks_items.len();
+            if existing.insert(engine::key(&p)) {
                 let nearby_subs = p
                     .parent()
                     .and_then(|par| dir_subs.get(par))
                     .map(|list| media::tracks::find_matching_external_subs_in_list(&p, list))
                     .unwrap_or_default();
-                self.media.tracks_items.push(TracksItem {
-                    path: p.clone(),
-                    probe: None,
-                    probe_error: None,
-                    audio: Vec::new(),
-                    subtitles: Vec::new(),
-                    external_subs: Vec::new(),
-                    nearby_subs,
-                    strip_subtitle_styling: self.media.tracks_batch.strip_subtitle_styling,
-                    subtitle_shift_ms: self.media.tracks_batch.subtitle_shift_ms,
-                    metadata_strip: self.media.tracks_batch.metadata_strip,
-                    progress: None,
-                    speed: None,
-                    status: tr(ctx, "Queued").into(),
-                    extract_status: None,
-                    done: false,
-                    failed: false,
-                    output_path: None,
-                    original_trashed: false,
-                });
-                added_indices.push(idx);
-                new_paths.push(p);
+                let item = TracksItem::new(p, nearby_subs, "Queued".into());
+                self.media.tracks_items.push(item);
             }
         }
-        if added_indices.is_empty() {
+        if self.media.tracks_selected.is_none() && !self.media.tracks_items.is_empty() {
+            self.media.tracks_selected = Some(0);
+        }
+        self.mark_files_added(HomeTool::Tracks);
+        self.check_waiting_tracks(ctx);
+    }
+
+    /// Same as [`Self::check_waiting_remux`], for the audio and subtitle lists.
+    fn check_waiting_tracks(&mut self, ctx: &Context) {
+        let work: Vec<(usize, PathBuf)> = self
+            .media
+            .tracks_items
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| i.probe.is_none() && i.probe_error.is_none())
+            .map(|(idx, i)| (idx, i.path.clone()))
+            .collect();
+        if work.is_empty() {
             return;
         }
-        if self.media.tracks_selected.is_none() {
-            self.media.tracks_selected = added_indices.first().copied();
-        }
         let Some(ff_paths) = self.media.ffmpeg_paths.clone() else {
-            self.media.tracks_status =
-                tr(ctx, "Download FFmpeg to manage audio and subtitles.").into();
             return;
         };
         let (job_id, tx, cancel) = self.media.spawn_job_channel();
         self.media.tracks_probing = true;
+        for (idx, _) in &work {
+            self.media.tracks_items[*idx].status = "Queued".into();
+        }
         let repaint = ctx.clone();
         std::thread::spawn(move || {
             let backend = FfmpegBackend::new(ff_paths);
             let tx_mu = std::sync::Mutex::new(tx);
-            let work: Vec<_> = added_indices.into_iter().zip(new_paths).collect();
             run_parallel_pool(work, &cancel, |(idx, p)| {
-                let res = backend
-                    .probe_with_cancel(&p, &cancel)
-                    .map_err(|e| e.message().to_owned());
+                let res = match backend.probe_with_cancel(&p, &cancel) {
+                    Err(MediaError::Canceled) => return,
+                    other => other.map_err(|e| e.message().to_owned()),
+                };
                 if let Ok(t) = tx_mu.lock() {
                     let _ = t.send((job_id, MediaEvent::TracksProbed(idx, res)));
                 }
@@ -926,14 +1527,28 @@ impl App {
         });
     }
 
-    fn start_ffmpeg_download(&mut self, ctx: &Context) {
+    /// FFmpeg comes with Ars. If it is missing anyway, Ars gets it by itself instead of asking.
+    fn fetch_missing_ffmpeg(&mut self, ctx: &Context) {
+        let wanted = self.page == Page::Home && self.home_tool != HomeTool::Rename;
+        let media = &self.media;
+        if wanted
+            && self.smoke.is_none()
+            && media.ffmpeg_checked
+            && media.ffmpeg_paths.is_none()
+            && media.ffmpeg_error.is_none()
+        {
+            self.start_ffmpeg_download(ctx);
+        }
+    }
+
+    pub(super) fn start_ffmpeg_download(&mut self, ctx: &Context) {
         if self.media.is_busy() {
             return;
         }
         let (job_id, tx, cancel) = self.media.spawn_job_channel();
         self.media.ffmpeg_downloading = true;
         self.media.ffmpeg_error = None;
-        self.media.ffmpeg_status = tr(ctx, "Starting download…").into();
+        self.media.ffmpeg_status = "Starting download…".into();
         let data = self.data.clone();
         let repaint = ctx.clone();
         std::thread::spawn(move || {
@@ -947,7 +1562,7 @@ impl App {
         });
     }
 
-    fn start_remux_jobs(&mut self, only_idx: Option<usize>, ctx: &Context) {
+    pub(super) fn start_remux_jobs(&mut self, wanted: &[usize], ctx: &Context) {
         if self.media.is_busy() {
             return;
         }
@@ -961,13 +1576,10 @@ impl App {
             .iter()
             .enumerate()
             .filter_map(|(idx, item)| {
-                if only_idx.is_some_and(|target| target != idx) || item.done {
+                if !wanted.contains(&idx) || !self.media.remux_runnable(item) {
                     return None;
                 }
                 let plan = item.plan.clone()?;
-                if plan.blocked {
-                    return None;
-                }
                 Some((
                     idx,
                     media::RemuxRequest {
@@ -984,10 +1596,15 @@ impl App {
         }
         let (job_id, tx, cancel) = self.media.spawn_job_channel();
         self.media.remux_running = true;
-        self.media.remux_batch_total = jobs.len();
-        self.media.remux_batch_done = 0;
         self.media.remux_active_idx = jobs.first().map(|(i, _)| *i);
-        self.media.remux_status.clear();
+        self.begin_meter(HomeTool::Remux, jobs.iter().map(|(i, _)| *i).collect());
+        for (idx, _) in &jobs {
+            let item = &mut self.media.remux_items[*idx];
+            if item.failed {
+                item.failed = false;
+                item.status = "Ready".into();
+            }
+        }
         let repaint = ctx.clone();
         std::thread::spawn(move || {
             let backend = FfmpegBackend::new(ff_paths);
@@ -998,7 +1615,7 @@ impl App {
                 let mut cb = |pr: media::JobProgress| {
                     let _ = tx.send((
                         job_id,
-                        MediaEvent::RemuxProgress(idx, pr.fraction, pr.speed, pr.status),
+                        MediaEvent::RemuxProgress(idx, pr.fraction, pr.secs_left, pr.status),
                     ));
                     repaint.request_repaint();
                 };
@@ -1011,7 +1628,82 @@ impl App {
         });
     }
 
-    fn start_deep_scan(&mut self, idx: usize, ctx: &Context) {
+    /// Starts following a job over these files of a tool.
+    fn begin_meter(&mut self, tool: HomeTool, files: Vec<usize>) {
+        let size = |idx: usize| {
+            let media = &self.media;
+            let (path, probe) = match tool {
+                HomeTool::Remux => {
+                    let item = &media.remux_items[idx];
+                    (&item.path, item.probe.as_ref())
+                }
+                HomeTool::Diagnose => {
+                    let item = &media.diagnose_items[idx];
+                    (&item.path, item.report.as_ref().map(|r| &r.probe))
+                }
+                HomeTool::Tracks => {
+                    let item = &media.tracks_items[idx];
+                    (&item.path, item.probe.as_ref())
+                }
+                _ => {
+                    let item = &media.recover_items[idx];
+                    let size = item.assessment.as_ref().map_or(0, |a| a.size_bytes);
+                    return (idx, size);
+                }
+            };
+            let read = || std::fs::metadata(engine::extended_path(path)).map_or(0, |m| m.len());
+            (idx, probe.map_or_else(read, |p| p.size_bytes))
+        };
+        let files = files.into_iter().map(size).collect();
+        self.media.finished = None;
+        self.media.meter = Some(JobMeter::new(files));
+    }
+
+    /// Keeps what a job did for the bar, unless it was canceled.
+    fn end_meter(&mut self, tool: HomeTool) {
+        let Some(meter) = self.media.meter.take() else {
+            return;
+        };
+        if self.media.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let media = &self.media;
+        // For each file: whether it worked, where the new file is, and whether the original went
+        // to the Recycle Bin.
+        let result = |idx: usize| match tool {
+            HomeTool::Remux => {
+                let item = media.remux_items.get(idx)?;
+                let trashed = item.original_trashed;
+                Some((item.done, item.output_path.clone(), trashed))
+            }
+            HomeTool::Diagnose => {
+                let item = media.diagnose_items.get(idx)?;
+                let output = item.fixed_output.clone();
+                Some((output.is_some(), output, item.original_trashed))
+            }
+            HomeTool::Tracks => {
+                let item = media.tracks_items.get(idx)?;
+                let trashed = item.original_trashed;
+                Some((item.done, item.output_path.clone(), trashed))
+            }
+            _ => {
+                let outcome = media.recover_items.get(idx)?.outcome.as_ref();
+                let output = outcome.map(|o| o.output_path.clone());
+                Some((output.is_some(), output, false))
+            }
+        };
+        let results: Vec<_> = meter.files.iter().filter_map(|(i, _)| result(*i)).collect();
+        let worked = results.iter().filter(|(ok, ..)| *ok).count();
+        self.media.finished = Some(Finished {
+            tool,
+            worked,
+            failed: results.len() - worked,
+            replaced: results.iter().all(|(ok, _, trashed)| !ok || *trashed),
+            folder: results.into_iter().find_map(|(_, output, _)| output),
+        });
+    }
+
+    pub(super) fn start_deep_scan(&mut self, idx: usize, ctx: &Context) {
         if self.media.is_busy() || idx >= self.media.diagnose_items.len() {
             return;
         }
@@ -1022,17 +1714,18 @@ impl App {
         self.media.diagnose_items[idx].deep_scanning = true;
         self.media.diagnose_items[idx].progress = Some(0.0);
         self.media.diagnose_items[idx].error = None;
-        self.media.diagnose_items[idx].status = tr(ctx, "Deep scanning…").into();
+        self.media.diagnose_items[idx].status = "Deep scanning…".into();
         let (job_id, tx, cancel) = self.media.spawn_job_channel();
         self.media.diagnose_running = true;
         self.media.diagnose_active_idx = Some(idx);
+        self.begin_meter(HomeTool::Diagnose, vec![idx]);
         let repaint = ctx.clone();
         std::thread::spawn(move || {
             let backend = FfmpegBackend::new(ff_paths);
             let mut cb = |pr: media::JobProgress| {
                 let _ = tx.send((
                     job_id,
-                    MediaEvent::DiagnoseProgress(idx, pr.fraction, pr.speed, pr.status),
+                    MediaEvent::DiagnoseProgress(idx, pr.fraction, pr.secs_left, pr.status),
                 ));
                 repaint.request_repaint();
             };
@@ -1046,7 +1739,7 @@ impl App {
         });
     }
 
-    fn start_fix_items(&mut self, indices: Vec<usize>, ctx: &Context) {
+    pub(super) fn start_fix_items(&mut self, indices: Vec<usize>, ctx: &Context) {
         if self.media.is_busy() || indices.is_empty() {
             return;
         }
@@ -1074,13 +1767,15 @@ impl App {
             return;
         }
         for (idx, _) in &jobs {
-            self.media.diagnose_items[*idx].fixing = true;
-            self.media.diagnose_items[*idx].progress = Some(0.0);
-            self.media.diagnose_items[*idx].status = tr(ctx, "Fixing…").into();
+            let item = &mut self.media.diagnose_items[*idx];
+            item.fixing = true;
+            item.error = None;
+            item.status = "Queued".into();
         }
         let (job_id, tx, cancel) = self.media.spawn_job_channel();
         self.media.diagnose_running = true;
         self.media.diagnose_active_idx = Some(jobs[0].0);
+        self.begin_meter(HomeTool::Diagnose, jobs.iter().map(|(i, _)| *i).collect());
         let repaint = ctx.clone();
         std::thread::spawn(move || {
             let backend = FfmpegBackend::new(ff_paths);
@@ -1091,7 +1786,7 @@ impl App {
                 let mut cb = |pr: media::JobProgress| {
                     let _ = tx.send((
                         job_id,
-                        MediaEvent::DiagnoseProgress(idx, pr.fraction, pr.speed, pr.status),
+                        MediaEvent::DiagnoseProgress(idx, pr.fraction, pr.secs_left, pr.status),
                     ));
                     repaint.request_repaint();
                 };
@@ -1104,85 +1799,183 @@ impl App {
         });
     }
 
-    pub(crate) fn set_recover_broken(&mut self, path: PathBuf, ctx: &Context) {
-        self.media.ensure_ffmpeg_checked(&self.data);
-        if self.media.has_running_mutating_job()
-            || self.media.remux_probing
-            || self.media.tracks_probing
-        {
-            self.media.recover_status =
-                tr(ctx, "Wait for the current task to finish first.").into();
+    fn finish_collect_recover(
+        &mut self,
+        collected: Vec<PathBuf>,
+        from_folder: bool,
+        ctx: &Context,
+    ) {
+        let items = &mut self.media.recover_items;
+        let mut existing: std::collections::HashSet<String> =
+            items.iter().map(|i| engine::key(&i.path)).collect();
+        let first_new = items.len();
+        for p in collected {
+            // A folder can hold what an earlier recovery saved.
+            let own_work = p
+                .file_stem()
+                .is_some_and(|s| s.to_string_lossy().contains(" (recovered)"));
+            if !(from_folder && own_work) && existing.insert(engine::key(&p)) {
+                items.push(RecoverItem {
+                    ticked: !from_folder,
+                    ..RecoverItem::new(p)
+                });
+            }
+        }
+        if items.len() > first_new {
+            self.media.recover_selected = Some(first_new);
+            self.media.forget_finished(HomeTool::Recover);
+        }
+        self.check_waiting_recover(ctx);
+    }
+
+    /// Finds out what each new file needs, and looks in its folder for a good video to use.
+    fn check_waiting_recover(&mut self, ctx: &Context) {
+        let work: Vec<(usize, PathBuf)> = self
+            .media
+            .recover_items
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| i.assessment.is_none() && i.outcome.is_none())
+            .map(|(idx, i)| (idx, i.path.clone()))
+            .collect();
+        self.check_recover_files(work, None, ctx);
+    }
+
+    /// Uses a video that was picked by hand for every file that still needs one.
+    pub(super) fn offer_reference(&mut self, picked: PathBuf, ctx: &Context) {
+        let work = self
+            .media
+            .recover_items
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| i.needs_video())
+            .map(|(idx, i)| (idx, i.path.clone()))
+            .collect();
+        self.check_recover_files(work, Some(picked), ctx);
+    }
+
+    fn check_recover_files(
+        &mut self,
+        work: Vec<(usize, PathBuf)>,
+        picked: Option<PathBuf>,
+        ctx: &Context,
+    ) {
+        let Some(ff_paths) = self.media.ffmpeg_paths.clone() else {
+            return;
+        };
+        if work.is_empty() || self.media.is_busy() {
             return;
         }
-        self.home_tool = HomeTool::Recover;
-        self.media.recover_assessment = None;
-        self.media.recover_broken = Some(path.clone());
-        self.media.recover_outcome = None;
-        self.media.recover_error = None;
-        self.media.recover_status = tr(ctx, "Checking file…").into();
-        self.media.loading_paths = true;
-        let (job_id, tx, _cancel) = self.media.spawn_job_channel();
+        let mut known: Vec<PathBuf> = Vec::new();
+        for item in &self.media.recover_items {
+            if let Some(good) = item.reference.as_ref().filter(|g| !known.contains(g)) {
+                known.push(good.clone());
+            }
+        }
+        for (idx, _) in &work {
+            self.media.recover_items[*idx].assessment = None;
+            self.media.recover_items[*idx].canceled = false;
+        }
+        let (job_id, tx, cancel) = self.media.spawn_job_channel();
+        self.media.recover_checking = true;
         let repaint = ctx.clone();
         std::thread::spawn(move || {
-            let assessment = media::recover::inspect_broken(&path);
-            let _ = tx.send((job_id, MediaEvent::RecoverInspected(path, assessment)));
+            for (idx, path) in work {
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let assessment = media::recover::inspect_broken(&path);
+                let mut reference = None;
+                if assessment.mode != RecoveryMode::DirectSalvage {
+                    reference = match &picked {
+                        Some(good) => {
+                            media::recover::reference_fit(good, &path, &ff_paths, &cancel)
+                                .map(|_| good.clone())
+                        }
+                        None => media::recover::find_reference(&path, &known, &ff_paths, &cancel),
+                    };
+                    if let Some(good) = reference.as_ref().filter(|g| !known.contains(g)) {
+                        known.insert(0, good.clone());
+                    }
+                }
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let _ = tx.send((
+                    job_id,
+                    MediaEvent::RecoverChecked {
+                        idx,
+                        mismatch: picked.is_some() && reference.is_none(),
+                        assessment,
+                        reference,
+                    },
+                ));
+                repaint.request_repaint();
+            }
+            let _ = tx.send((job_id, MediaEvent::RecoverBatchFinished));
             repaint.request_repaint();
         });
     }
 
-    fn start_recover_video(&mut self, ctx: &Context) {
+    pub(super) fn start_recover_jobs(&mut self, wanted: &[usize], ctx: &Context) {
         if self.media.is_busy() {
             return;
         }
-        let Some(broken) = self.media.recover_broken.clone() else {
-            return;
-        };
-        let reference = self.media.recover_reference.clone();
         let ff_paths = self.media.ffmpeg_paths.clone();
+        let jobs: Vec<(usize, PathBuf, Option<PathBuf>)> = self
+            .media
+            .recover_items
+            .iter()
+            .enumerate()
+            .filter(|(idx, item)| wanted.contains(idx) && item.ready())
+            .map(|(idx, item)| (idx, item.path.clone(), item.reference.clone()))
+            .collect();
+        if jobs.is_empty() {
+            return;
+        }
+        for (idx, ..) in &jobs {
+            let item = &mut self.media.recover_items[*idx];
+            item.running = true;
+            item.canceled = false;
+            item.error = None;
+        }
         let (job_id, tx, cancel) = self.media.spawn_job_channel();
         self.media.recover_running = true;
-        self.media.recover_progress = Some(0.0);
-        self.media.recover_error = None;
-        self.media.recover_outcome = None;
-        self.media.recover_status = tr(ctx, "Recovering video…").into();
+        self.begin_meter(HomeTool::Recover, jobs.iter().map(|(i, ..)| *i).collect());
         let repaint = ctx.clone();
         std::thread::spawn(move || {
-            let mut progress_cb = |pr: media::recover::RecoverProgress| {
-                let _ = tx.send((job_id, MediaEvent::RecoverProgress(pr.fraction, pr.status)));
+            for (idx, broken, reference) in jobs {
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let mut progress = |fraction: Option<f32>| {
+                    let _ = tx.send((job_id, MediaEvent::RecoverProgress(idx, fraction)));
+                    repaint.request_repaint();
+                };
+                let res = media::recover::recover_video(
+                    reference.as_deref(),
+                    &broken,
+                    ff_paths.as_ref(),
+                    &cancel,
+                    &mut progress,
+                );
+                let _ = tx.send((job_id, MediaEvent::RecoverDone(idx, res)));
                 repaint.request_repaint();
-            };
-            let res = media::recover::recover_video(
-                reference.as_deref(),
-                &broken,
-                ff_paths.as_ref(),
-                &cancel,
-                &mut progress_cb,
-            );
-            let _ = tx.send((job_id, MediaEvent::RecoverDone(res)));
+            }
+            let _ = tx.send((job_id, MediaEvent::RecoverBatchFinished));
             repaint.request_repaint();
         });
     }
 
-    fn apply_tracks_batch_rules(&mut self) {
-        let rules = self.media.tracks_batch.clone();
-        for item in &mut self.media.tracks_items {
-            if item.probe.is_none() {
-                continue;
-            }
-            media::tracks::apply_batch_rules_with_nearby(
-                &mut item.audio,
-                &mut item.subtitles,
-                &mut item.external_subs,
-                &rules,
-                &item.nearby_subs,
-            );
-            item.strip_subtitle_styling = rules.strip_subtitle_styling;
-            item.subtitle_shift_ms = rules.subtitle_shift_ms;
-            item.metadata_strip = rules.metadata_strip;
+    pub(super) fn apply_tracks_batch_rules(&mut self) {
+        let media = &mut self.media;
+        for item in &mut media.tracks_items {
+            let rules = item.ticked.then_some(&media.tracks_batch);
+            item.apply_rules(rules);
         }
     }
 
-    fn start_tracks_jobs(&mut self, only_idx: Option<usize>, ctx: &Context) {
+    pub(super) fn start_tracks_jobs(&mut self, wanted: &[usize], ctx: &Context) {
         if self.media.is_busy() {
             return;
         }
@@ -1195,18 +1988,8 @@ impl App {
             .tracks_items
             .iter()
             .enumerate()
-            .filter(|(idx, _)| only_idx.is_none_or(|target| *idx == target))
+            .filter(|(idx, item)| wanted.contains(idx) && self.media.tracks_editable(item))
             .filter_map(|(idx, item)| {
-                // A file already replaced in place no longer matches its old probe: its
-                // stream numbers changed, so editing it again would map the wrong tracks.
-                if item.done
-                    && item
-                        .output_path
-                        .as_ref()
-                        .is_some_and(|o| engine::key(o) == engine::key(&item.path))
-                {
-                    return None;
-                }
                 let probe = item.probe.as_ref()?;
                 Some((
                     idx,
@@ -1217,7 +2000,8 @@ impl App {
                         external_subs: item.external_subs.clone(),
                         strip_subtitle_styling: item.strip_subtitle_styling,
                         subtitle_shift_ms: item.subtitle_shift_ms,
-                        metadata_strip: item.metadata_strip,
+                        remove_tags: item.remove_tags,
+                        remove_chapters: item.remove_chapters,
                         replace_original: replace,
                         expected_duration_secs: probe.duration_secs,
                     },
@@ -1232,16 +2016,14 @@ impl App {
                 it.done = false;
                 it.failed = false;
                 it.progress = None;
-                it.speed = None;
-                it.status = tr(ctx, "Queued").into();
+                it.secs_left = None;
+                it.status = "Queued".into();
             }
         }
         let (job_id, tx, cancel) = self.media.spawn_job_channel();
         self.media.tracks_running = true;
-        self.media.tracks_batch_total = jobs.len();
-        self.media.tracks_batch_done = 0;
         self.media.tracks_active_idx = None;
-        self.media.tracks_status.clear();
+        self.begin_meter(HomeTool::Tracks, jobs.iter().map(|(i, _)| *i).collect());
         let repaint = ctx.clone();
         std::thread::spawn(move || {
             let backend = FfmpegBackend::new(ff_paths);
@@ -1259,7 +2041,7 @@ impl App {
                 let mut cb = |pr: media::JobProgress| {
                     let _ = tx_p.send((
                         job_id,
-                        MediaEvent::TracksProgress(idx, pr.fraction, pr.speed, pr.status),
+                        MediaEvent::TracksProgress(idx, pr.fraction, pr.secs_left, pr.status),
                     ));
                     rp.request_repaint();
                 };
@@ -1272,7 +2054,7 @@ impl App {
         });
     }
 
-    fn start_extract_subs(&mut self, idx: usize, ctx: &Context) {
+    pub(super) fn start_extract_subs(&mut self, idx: usize, ctx: &Context) {
         if self.media.is_busy() {
             return;
         }
@@ -1286,13 +2068,13 @@ impl App {
         let subs = item.subtitles.clone();
         let strip_styling = item.strip_subtitle_styling;
         let shift_ms = item.subtitle_shift_ms;
-        item.extract_status = Some(tr(ctx, "Extracting…").into());
+        item.extract_status = Some("Extracting…".into());
+        item.extract_failed = false;
 
         let (job_id, tx, cancel) = self.media.spawn_job_channel();
         self.media.tracks_running = true;
         self.media.tracks_active_idx = Some(idx);
-        self.media.tracks_batch_total = 1;
-        self.media.tracks_batch_done = 0;
+        self.media.finished = None;
         let repaint = ctx.clone();
         std::thread::spawn(move || {
             let backend = FfmpegBackend::new(ff_paths);
@@ -1301,7 +2083,7 @@ impl App {
             let mut cb = |pr: media::JobProgress| {
                 let _ = tx_p.send((
                     job_id,
-                    MediaEvent::TracksProgress(idx, pr.fraction, pr.speed, pr.status),
+                    MediaEvent::TracksProgress(idx, pr.fraction, pr.secs_left, pr.status),
                 ));
                 rp.request_repaint();
             };
@@ -1446,6 +2228,7 @@ impl App {
                     paths,
                     dir_names,
                     dir_subs,
+                    from_folder,
                 } => {
                     self.media.loading_paths = false;
                     self.media.rx = None;
@@ -1454,7 +2237,8 @@ impl App {
                         HomeTool::Remux => self.finish_collect_remux(paths, ctx),
                         HomeTool::Diagnose => self.finish_collect_diagnose(paths, ctx),
                         HomeTool::Tracks => self.finish_collect_tracks(paths, &dir_subs, ctx),
-                        _ => {}
+                        HomeTool::Recover => self.finish_collect_recover(paths, from_folder, ctx),
+                        HomeTool::Rename => {}
                     }
                     self.media.prune_dir_entries_cache();
                 }
@@ -1468,29 +2252,16 @@ impl App {
                         Ok(paths) => {
                             self.media.ffmpeg_paths = Some(paths);
                             self.media.ffmpeg_error = None;
-                            self.media.ffmpeg_status = tr(ctx, "FFmpeg ready.").into();
-                            let remux_unprobed: Vec<PathBuf> = self
-                                .media
-                                .remux_items
-                                .iter()
-                                .filter(|i| i.probe.is_none())
-                                .map(|i| i.path.clone())
-                                .collect();
-                            if !remux_unprobed.is_empty() && self.home_tool == HomeTool::Remux {
-                                self.media.remux_items.retain(|i| i.probe.is_some());
-                                self.load_files_for_remux(remux_unprobed, ctx);
-                            }
-                            let tracks_unprobed: Vec<PathBuf> = self
-                                .media
-                                .tracks_items
-                                .iter()
-                                .filter(|i| i.probe.is_none())
-                                .map(|i| i.path.clone())
-                                .collect();
-                            if !tracks_unprobed.is_empty() && self.home_tool == HomeTool::Tracks {
-                                self.media.tracks_items.retain(|i| i.probe.is_some());
-                                self.load_files_for_tracks(tracks_unprobed, ctx);
-                            }
+                            self.media.ffmpeg_status = "FFmpeg ready.".into();
+                            // The open tool goes last because the list is read from the end.
+                            let open = self.home_tool;
+                            self.media.waiting_tools = vec![
+                                HomeTool::Remux,
+                                HomeTool::Diagnose,
+                                HomeTool::Tracks,
+                                HomeTool::Recover,
+                            ];
+                            self.media.waiting_tools.sort_by_key(|tool| *tool == open);
                         }
                         Err(e) => {
                             self.media.ffmpeg_error = Some(e);
@@ -1509,58 +2280,64 @@ impl App {
                                     .parent()
                                     .map(Path::to_path_buf)
                                     .unwrap_or_default();
-                                let mut reserved = self
-                                    .media
-                                    .dir_entries_cache
-                                    .get(&parent)
-                                    .cloned()
-                                    .unwrap_or_default();
-                                item.plan = Some(compat::plan_remux_with_reserved(
-                                    &probe,
-                                    target,
-                                    &item.path,
-                                    replace,
-                                    &mut reserved,
-                                ));
+                                let taken = self.media.dir_entries_cache.entry(parent).or_default();
+                                let before = taken.len();
+                                let plan = compat::plan_remux_with_reserved(
+                                    &probe, target, &item.path, replace, taken,
+                                );
+                                // Names are only given out for good once every file is read.
+                                if taken.len() > before {
+                                    taken.remove(&engine::key(&plan.output_path));
+                                }
+                                item.plan = Some(plan);
                                 item.probe = Some(probe);
                                 item.probe_error = None;
-                                item.status = tr(ctx, "Ready").into();
+                                item.status = "Ready".into();
                             }
                             Err(e) => {
                                 item.probe_error = Some(e);
-                                item.status = tr(ctx, "Error").into();
+                                item.status = "Error".into();
                                 item.failed = true;
                             }
                         }
                     }
                 }
-                MediaEvent::RemuxProgress(idx, frac, speed, status) => {
+                MediaEvent::RemuxProgress(idx, frac, secs_left, status) => {
                     self.media.remux_active_idx = Some(idx);
                     if let Some(item) = self.media.remux_items.get_mut(idx) {
                         item.progress = frac;
-                        item.speed = speed;
+                        item.secs_left = secs_left;
                         item.status = status;
                     }
                 }
                 MediaEvent::RemuxDone(idx, res) => {
-                    if self.media.remux_running {
-                        self.media.remux_batch_done = self.media.remux_batch_done.saturating_add(1);
-                    }
+                    self.media.file_done();
+                    let mut replaced = None;
                     if let Some(item) = self.media.remux_items.get_mut(idx) {
                         item.progress = None;
-                        item.speed = None;
+                        item.secs_left = None;
                         match res {
                             Ok(outcome) => {
+                                if outcome.original_trashed {
+                                    replaced =
+                                        Some((item.path.clone(), outcome.output_path.clone()));
+                                }
                                 item.done = true;
                                 item.failed = false;
+                                let taken = outcome
+                                    .output_path
+                                    .parent()
+                                    .and_then(|dir| self.media.dir_entries_cache.get_mut(dir));
+                                if let Some(taken) = taken {
+                                    taken.insert(engine::key(&outcome.output_path));
+                                }
                                 item.output_path = Some(outcome.output_path);
                                 item.original_trashed = outcome.original_trashed;
-                                item.status = outcome
-                                    .trash_warning
-                                    .unwrap_or_else(|| tr(ctx, "Done").into());
+                                item.status =
+                                    outcome.trash_warning.unwrap_or_else(|| "Done".into());
                             }
                             Err(MediaError::Canceled) => {
-                                item.status = tr(ctx, "Canceled").into();
+                                item.status = "Canceled".into();
                             }
                             Err(MediaError::Failed(e)) => {
                                 item.failed = true;
@@ -1568,24 +2345,26 @@ impl App {
                             }
                         }
                     }
+                    if let Some((old, new)) = replaced {
+                        self.file_replaced(HomeTool::Remux, &old, &new);
+                    }
                 }
                 MediaEvent::RemuxBatchFinished => {
+                    self.end_meter(HomeTool::Remux);
                     self.media.remux_running = false;
                     self.media.remux_probing = false;
                     self.media.remux_active_idx = None;
                     self.media.rx = None;
                     self.media.recompute_remux_plans();
                     if self.media.cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                        self.media.remux_status = tr(ctx, "Canceled").into();
-                    } else {
-                        self.media.remux_status.clear();
+                        self.media.release_unfinished_items("Canceled");
                     }
                 }
-                MediaEvent::DiagnoseProgress(idx, frac, speed, status) => {
+                MediaEvent::DiagnoseProgress(idx, frac, secs_left, status) => {
                     self.media.diagnose_active_idx = Some(idx);
                     if let Some(item) = self.media.diagnose_items.get_mut(idx) {
                         item.progress = frac;
-                        item.speed = speed;
+                        item.secs_left = secs_left;
                         item.status = status;
                     }
                 }
@@ -1594,157 +2373,160 @@ impl App {
                         item.scanning = false;
                         item.deep_scanning = false;
                         item.progress = None;
-                        item.speed = None;
+                        item.secs_left = None;
                         match res {
                             Ok(report) => {
-                                let label = if report.has_errors() {
-                                    tr(ctx, "Damaged")
-                                } else if report.has_fixable_issues() {
-                                    tr(ctx, "Fixable")
-                                } else if report.has_warnings() {
-                                    tr(ctx, "Warning")
-                                } else if mode == ScanMode::Deep {
-                                    tr(ctx, "Healthy (deep)")
-                                } else {
-                                    tr(ctx, "Healthy")
-                                };
-                                item.status = label.into();
+                                item.status = scan_result_label(&report, mode).into();
                                 item.error = None;
+                                let first = item.report.is_none();
+                                let knew = item.needs_fix();
                                 item.report = Some(report);
+                                // Ticked by itself only when a scan finds something wrong.
+                                if first || !knew {
+                                    item.ticked = item.needs_fix() || (item.ticked && !first);
+                                }
                             }
                             Err(MediaError::Canceled) => {
-                                item.status = tr(ctx, "Canceled").into();
+                                item.status = "Canceled".into();
                             }
                             Err(MediaError::Failed(e)) => {
                                 item.error = Some(e);
-                                item.status = tr(ctx, "Error").into();
+                                item.status = "Error".into();
                             }
                         }
                     }
                 }
                 MediaEvent::DiagnoseFixed(idx, res) => {
+                    self.media.file_done();
+                    let mut replaced = None;
                     if let Some(item) = self.media.diagnose_items.get_mut(idx) {
                         item.fixing = false;
                         item.progress = None;
-                        item.speed = None;
+                        item.secs_left = None;
                         match res {
                             Ok(out) => {
+                                if out.original_trashed {
+                                    replaced = Some((item.path.clone(), out.output_path.clone()));
+                                }
                                 item.fixed_output = Some(out.output_path);
                                 item.original_trashed = out.original_trashed;
-                                item.status =
-                                    out.trash_warning.unwrap_or_else(|| tr(ctx, "Fixed").into());
+                                item.status = out.trash_warning.unwrap_or_else(|| "Fixed".into());
                             }
                             Err(MediaError::Canceled) => {
-                                item.status = tr(ctx, "Canceled").into();
+                                item.status = "Canceled".into();
                             }
                             Err(MediaError::Failed(e)) => {
                                 item.error = Some(e);
-                                item.status = tr(ctx, "Fix failed").into();
+                                item.status = "Fix failed".into();
                             }
                         }
                     }
+                    if let Some((old, new)) = replaced {
+                        self.file_replaced(HomeTool::Diagnose, &old, &new);
+                    }
                 }
                 MediaEvent::DiagnoseBatchFinished => {
+                    let deep_scan = self.media.meter.as_ref().is_some_and(|m| m.done == 0);
+                    if deep_scan {
+                        self.media.meter = None;
+                    }
+                    self.end_meter(HomeTool::Diagnose);
                     self.media.diagnose_running = false;
                     self.media.diagnose_active_idx = None;
                     self.media.rx = None;
+                    self.media.release_unfinished_items("Canceled");
                 }
-                MediaEvent::RecoverProgress(frac, s) => {
-                    self.media.recover_progress = frac;
-                    self.media.recover_status = s;
-                }
-                MediaEvent::RecoverInspected(path, assessment) => {
-                    self.media.loading_paths = false;
-                    self.media.rx = None;
-                    if self.media.recover_broken.as_deref() == Some(path.as_path()) {
-                        self.media.recover_assessment = Some(assessment);
-                        self.media.recover_status.clear();
+                MediaEvent::RecoverChecked {
+                    idx,
+                    assessment,
+                    reference,
+                    mismatch,
+                } => {
+                    if let Some(item) = self.media.recover_items.get_mut(idx) {
+                        // From a folder, only the files that are broken for sure.
+                        item.ticked |= assessment.cut_off;
+                        item.assessment = Some(assessment);
+                        item.reference = reference;
+                        item.mismatch = mismatch;
                     }
                 }
-                MediaEvent::RecoverDone(res) => {
+                MediaEvent::RecoverProgress(idx, frac) => {
+                    if let Some(item) = self.media.recover_items.get_mut(idx) {
+                        item.progress = frac.or(item.progress).or(Some(0.));
+                    }
+                }
+                MediaEvent::RecoverDone(idx, res) => {
+                    self.media.file_done();
+                    if let Some(item) = self.media.recover_items.get_mut(idx) {
+                        item.running = false;
+                        item.progress = None;
+                        match res {
+                            Ok(outcome) => item.outcome = Some(outcome),
+                            Err(MediaError::Canceled) => item.canceled = true,
+                            Err(MediaError::Failed(e)) => item.error = Some(e),
+                        }
+                    }
+                }
+                MediaEvent::RecoverBatchFinished => {
+                    self.end_meter(HomeTool::Recover);
                     self.media.recover_running = false;
-                    self.media.recover_progress = None;
+                    self.media.recover_checking = false;
                     self.media.rx = None;
-                    match res {
-                        Ok(outcome) => {
-                            self.media.recover_outcome = Some(outcome);
-                            self.media.recover_error = None;
-                            self.media.recover_status.clear();
-                        }
-                        Err(MediaError::Canceled) => {
-                            self.media.recover_status = tr(ctx, "Canceled").into();
-                        }
-                        Err(MediaError::Failed(e)) => {
-                            self.media.recover_error = Some(e);
-                            self.media.recover_status.clear();
-                        }
-                    }
+                    self.media.release_unfinished_items("Canceled");
                 }
                 MediaEvent::TracksProbed(idx, res) => {
                     let rules = self.media.tracks_batch.clone();
                     if let Some(item) = self.media.tracks_items.get_mut(idx) {
                         match res {
                             Ok(probe) => {
-                                let (mut audio, mut subs) =
+                                (item.audio, item.subtitles) =
                                     media::tracks::tracks_from_probe(&probe);
-                                let mut ext = Vec::new();
-                                if rules.auto_pair_subs
-                                    || rules.preferred_audio_lang.is_some()
-                                    || rules.preferred_sub_lang.is_some()
-                                    || rules.audio_filter != media::tracks::TrackFilter::KeepAll
-                                    || rules.sub_filter != media::tracks::TrackFilter::KeepAll
-                                {
-                                    media::tracks::apply_batch_rules_with_nearby(
-                                        &mut audio,
-                                        &mut subs,
-                                        &mut ext,
-                                        &rules,
-                                        &item.nearby_subs,
-                                    );
-                                }
-                                item.audio = audio;
-                                item.subtitles = subs;
-                                item.external_subs = ext;
+                                item.external_subs.clear();
+                                item.before_rules = None;
                                 item.probe = Some(probe);
                                 item.probe_error = None;
-                                item.status = tr(ctx, "Ready").into();
+                                item.status = "Ready".into();
+                                item.apply_rules(item.ticked.then_some(&rules));
                             }
                             Err(e) => {
                                 item.probe_error = Some(e);
-                                item.status = tr(ctx, "Error").into();
+                                item.status = "Error".into();
                                 item.failed = true;
                             }
                         }
                     }
                 }
-                MediaEvent::TracksProgress(idx, frac, speed, status) => {
+                MediaEvent::TracksProgress(idx, frac, secs_left, status) => {
                     self.media.tracks_active_idx = Some(idx);
                     if let Some(item) = self.media.tracks_items.get_mut(idx) {
                         item.progress = frac;
-                        item.speed = speed;
+                        item.secs_left = secs_left;
                         item.status = status;
                     }
                 }
                 MediaEvent::TracksDone(idx, res) => {
-                    if self.media.tracks_running {
-                        self.media.tracks_batch_done =
-                            self.media.tracks_batch_done.saturating_add(1);
-                    }
+                    self.media.file_done();
+                    let mut replaced = None;
                     if let Some(item) = self.media.tracks_items.get_mut(idx) {
                         item.progress = None;
-                        item.speed = None;
+                        item.secs_left = None;
                         match res {
                             Ok(outcome) => {
+                                if outcome.original_trashed {
+                                    replaced =
+                                        Some((item.path.clone(), outcome.output_path.clone()));
+                                }
                                 item.done = true;
                                 item.failed = false;
+                                item.edited = false;
+                                item.ticked_here = None;
                                 item.output_path = Some(outcome.output_path);
                                 item.original_trashed = outcome.original_trashed;
-                                item.status = outcome
-                                    .trash_warning
-                                    .unwrap_or_else(|| tr(ctx, "Done").into());
+                                item.status =
+                                    outcome.trash_warning.unwrap_or_else(|| "Done".into());
                             }
                             Err(MediaError::Canceled) => {
-                                item.status = tr(ctx, "Canceled").into();
+                                item.status = "Canceled".into();
                             }
                             Err(MediaError::Failed(e)) => {
                                 item.failed = true;
@@ -1752,5366 +2534,783 @@ impl App {
                             }
                         }
                     }
+                    if let Some((old, new)) = replaced {
+                        self.file_replaced(HomeTool::Tracks, &old, &new);
+                    }
                 }
                 MediaEvent::TracksExtracted(idx, res) => {
                     if let Some(item) = self.media.tracks_items.get_mut(idx) {
                         item.progress = None;
-                        item.speed = None;
+                        item.secs_left = None;
                         match res {
                             Ok(paths) => {
-                                item.extract_status = Some(format!(
-                                    "{} {}",
-                                    paths.len(),
-                                    tr(ctx, "subtitle file(s) saved.")
-                                ));
-                                item.status = tr(ctx, "Ready").into();
+                                item.extract_status = Some(match paths.len() {
+                                    1 => "1 subtitle file saved.".into(),
+                                    n => format!("{n} subtitle files saved."),
+                                });
+                                item.status = "Ready".into();
                             }
                             Err(MediaError::Canceled) => {
-                                item.extract_status = Some(tr(ctx, "Canceled").into());
-                                item.status = tr(ctx, "Canceled").into();
+                                item.extract_status = Some("Canceled".into());
+                                item.status = "Canceled".into();
                             }
                             Err(MediaError::Failed(e)) => {
                                 item.extract_status = Some(e);
-                                item.status = tr(ctx, "Error").into();
+                                item.extract_failed = true;
+                                item.status = "Error".into();
                             }
                         }
                     }
                 }
                 MediaEvent::TracksBatchFinished => {
+                    self.end_meter(HomeTool::Tracks);
                     self.media.tracks_running = false;
                     self.media.tracks_probing = false;
                     self.media.tracks_active_idx = None;
                     self.media.rx = None;
                     if self.media.cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                        self.media.tracks_status = tr(ctx, "Canceled").into();
-                    } else {
-                        self.media.tracks_status.clear();
+                        self.media.release_unfinished_items("Canceled");
                     }
                 }
             }
         }
         if disconnected && self.media.active_job_id == active_id {
             self.media.loading_paths = false;
-            self.media.ffmpeg_downloading = false;
+            if self.media.ffmpeg_downloading {
+                self.media.ffmpeg_downloading = false;
+                self.media.ffmpeg_error = Some("The download stopped.".into());
+            }
             self.media.remux_running = false;
             self.media.remux_probing = false;
             self.media.remux_active_idx = None;
             self.media.diagnose_running = false;
             self.media.diagnose_active_idx = None;
             self.media.recover_running = false;
+            self.media.recover_checking = false;
+            self.media.meter = None;
             self.media.tracks_running = false;
             self.media.tracks_probing = false;
             self.media.tracks_active_idx = None;
             self.media.rx = None;
+            self.media.release_unfinished_items("Canceled");
         }
         if !self.media.is_busy()
             && let Some((tool, pending)) = self.media.pending_paths.take()
         {
             self.enqueue_path_load(tool, pending, ctx);
         }
-    }
-
-    fn ffmpeg_inline(&mut self, ui: &mut Ui, p: Palette) -> bool {
-        if self.media.ffmpeg_paths.is_some() {
-            return false;
-        }
-        let mut cancel = false;
-        if self.media.ffmpeg_downloading {
-            ui.label(
-                RichText::new(&self.media.ffmpeg_status)
-                    .size(12.0)
-                    .color(p.text),
-            );
-            ui.add_space(6.);
-            if danger_button(
-                ui,
-                tr(ui.ctx(), "Cancel"),
-                Vec2::new(ui.available_width(), 30.),
-                true,
-            )
-            .clicked()
-            {
-                cancel = true;
-            }
-        } else {
-            ui.add(
-                egui::Label::new(
-                    RichText::new(tr(
-                        ui.ctx(),
-                        "FFmpeg is needed to change video formats and scan files. Download a verified copy once.",
-                    ))
-                    .size(12.0)
-                    .color(p.muted),
-                )
-                .wrap(),
-            );
-            ui.add_space(8.);
-            if primary_button(
-                ui,
-                tr(ui.ctx(), "Download FFmpeg"),
-                Vec2::new(ui.available_width(), 32.),
-                p,
-                true,
-            )
-            .clicked()
-            {
-                self.start_ffmpeg_download(ui.ctx());
-            }
-        }
-        if let Some(err) = &self.media.ffmpeg_error {
-            ui.add_space(6.);
-            ui.add(
-                egui::Label::new(
-                    RichText::new(err)
-                        .size(11.5)
-                        .color(Color32::from_rgb(242, 158, 152)),
-                )
-                .wrap(),
-            );
-        }
-        ui.add_space(12.);
-        panel_divider(ui, p);
-        ui.add_space(12.);
-        cancel
-    }
-
-    pub(super) fn remux_ui(&mut self, ui: &mut Ui) {
-        let p = self.palette();
-        let compact = is_compact_ui(ui.ctx());
-        let avail = ui.available_size();
-        let origin = ui.cursor().min;
-        let busy = self.media.is_busy();
-        let has_ff = self.media.ffmpeg_paths.is_some();
-
-        let (queue_rect, insp_rect) = split_media_panes(
-            ui,
-            "remux_split",
-            avail,
-            origin,
-            compact,
-            &mut self.media.inspector_width,
-            p,
-        );
-
-        // --- Left pane: Queue ---
-        let allow_thumb = self.smoke.is_none();
-        let mut thumb_reqs: Vec<(PathBuf, Option<f64>)> = Vec::new();
-        let mut pick_files = false;
-        let mut pick_folder = false;
-        let mut clear_all = false;
-        let mut remove_idx = None;
-        let mut select_idx = None;
-
-        ui.scope_builder(egui::UiBuilder::new().max_rect(queue_rect), |ui| {
-            let hdr_h = if compact { 28. } else { 32. };
-            let (hdr, _) =
-                ui.allocate_exact_size(Vec2::new(queue_rect.width(), hdr_h), Sense::hover());
-            let title_g = ui.painter().layout_no_wrap(
-                tr(ui.ctx(), "Queue").into(),
-                FontId::new(
-                    if compact { 16. } else { 17. },
-                    egui::FontFamily::Name(crate::i18n::FAMILY_HEADING.into()),
-                ),
-                p.text,
-            );
-            let title_w = title_g.size().x;
-            ui.painter().galley(
-                Pos2::new(hdr.left(), hdr.center().y - title_g.size().y * 0.5),
-                title_g,
-                p.text,
-            );
-            let n = self.media.remux_items.len();
-            let count_txt = if n == 1 {
-                format!("1 {}", tr(ui.ctx(), "file"))
-            } else {
-                format!("{n} {}", tr(ui.ctx(), "files"))
-            };
-            ui.painter().text(
-                Pos2::new(hdr.left() + title_w + 10., hdr.center().y + 1.),
-                Align2::LEFT_CENTER,
-                count_txt,
-                FontId::proportional(12.),
-                p.muted,
-            );
-            let mut actions = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(hdr)
-                    .layout(Layout::right_to_left(egui::Align::Center)),
-            );
-            actions.spacing_mut().item_spacing.x = 4.;
-            if !self.media.remux_items.is_empty()
-                && ghost_action(&mut actions, "remux_clear", tr(ui.ctx(), "Clear"), !busy, p)
-                    .clicked()
-            {
-                clear_all = true;
-            }
-            if ghost_action(
-                &mut actions,
-                "remux_add_folder",
-                tr(ui.ctx(), "+ Folder"),
-                !busy,
-                p,
-            )
-            .clicked()
-            {
-                pick_folder = true;
-            }
-            if ghost_action(
-                &mut actions,
-                "remux_add_files",
-                tr(ui.ctx(), "+ Files"),
-                !busy,
-                p,
-            )
-            .clicked()
-            {
-                pick_files = true;
-            }
-
-            ui.add_space(if compact { 6. } else { 8. });
-            panel_divider(ui, p);
-            ui.add_space(4.);
-            let list_rect = Rect::from_min_max(ui.cursor().min, queue_rect.max);
-
-            if self.media.remux_items.is_empty() {
-                squircle::paint_squircle(
-                    ui.painter(),
-                    list_rect,
-                    12.0,
-                    Color32::TRANSPARENT,
-                    Stroke::new(1.0_f32, p.line.gamma_multiply(0.35)),
-                );
-                let resp = ui.interact(
-                    list_rect,
-                    Id::new("remux_empty_drop"),
-                    if busy { Sense::hover() } else { Sense::click() },
-                );
-                let hov = !busy && resp.hovered();
-                if hov {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    squircle::paint_squircle_filled(
-                        ui.painter(),
-                        list_rect.shrink(1.0),
-                        11.0,
-                        blend(p.text, p.bg, 0.03),
-                    );
-                }
-                let c = list_rect.center();
-                icons::remux_tool(
-                    ui.painter(),
-                    Pos2::new(c.x, c.y - 20.),
-                    if hov { p.accent_ink } else { p.muted },
-                );
-                ui.painter().text(
-                    Pos2::new(c.x, c.y + 6.),
-                    Align2::CENTER_CENTER,
-                    tr(ui.ctx(), "Drop video files here"),
-                    FontId::new(
-                        13.5,
-                        egui::FontFamily::Name(crate::i18n::FAMILY_SEMIBOLD.into()),
-                    ),
-                    p.text,
-                );
-                ui.painter().text(
-                    Pos2::new(c.x, c.y + 24.),
-                    Align2::CENTER_CENTER,
-                    tr(ui.ctx(), "or click to browse"),
-                    FontId::proportional(12.),
-                    p.muted,
-                );
-                if !busy && resp.clicked() {
-                    pick_files = true;
-                }
-            } else {
-                let selected = self.media.remux_selected;
-                let inner = list_rect.shrink2(Vec2::new(4., 4.));
-                let row_h = if compact { 48. } else { 54. };
-                let thumb_w = if compact { 48. } else { 56. };
-                let thumb_h = if compact { 27. } else { 32. };
-                let row_count = self.media.remux_items.len();
-                ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
-                    ui.spacing_mut().item_spacing.y = 2.;
-                    egui::ScrollArea::vertical()
-                        .id_salt("remux_queue_scroll")
-                        .auto_shrink([false, false])
-                        .scroll_bar_visibility(
-                            egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
-                        )
-                        .show_rows(ui, row_h, row_count, |ui, range| {
-                            let rw = (ui.available_width() - 10.).max(120.);
-                            for i in range {
-                                let item = &self.media.remux_items[i];
-                                let is_sel = selected == Some(i);
-                                let (row_rect, resp) =
-                                    ui.allocate_exact_size(Vec2::new(rw, row_h), Sense::click());
-                                let hov = resp.hovered();
-                                if hov {
-                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                }
-                                if is_sel {
-                                    squircle::paint_squircle_filled(
-                                        ui.painter(),
-                                        row_rect,
-                                        8.0,
-                                        p.button,
-                                    );
-                                    let pill = Rect::from_center_size(
-                                        Pos2::new(row_rect.left() + 4.5, row_rect.center().y),
-                                        Vec2::new(3.0, 20.0),
-                                    );
-                                    ui.painter().rect_filled(pill, 1.5, p.accent_control);
-                                } else if hov {
-                                    squircle::paint_squircle_filled(
-                                        ui.painter(),
-                                        row_rect,
-                                        8.0,
-                                        blend(p.text, p.input, 0.04),
-                                    );
-                                }
-                                if resp.clicked() {
-                                    select_idx = Some(i);
-                                }
-                                let thumb_rect = Rect::from_center_size(
-                                    Pos2::new(
-                                        row_rect.left() + 12. + thumb_w * 0.5,
-                                        row_rect.center().y,
-                                    ),
-                                    Vec2::new(thumb_w, thumb_h),
-                                );
-                                let tex = match self.media.thumbs.get(&item.path) {
-                                    Some(ThumbState::Ready(h)) => Some(h),
-                                    _ => None,
-                                };
-                                paint_thumb(ui, thumb_rect, tex, p, 5.0, true);
-                                if allow_thumb
-                                    && ui.clip_rect().intersects(row_rect)
-                                    && !self.media.thumbs.contains_key(&item.path)
-                                {
-                                    thumb_reqs.push((
-                                        item.path.clone(),
-                                        item.probe.as_ref().and_then(|pr| pr.duration_secs),
-                                    ));
-                                }
-                                let text_x = thumb_rect.right() + 10.;
-                                let show_rm = !busy && (hov || is_sel);
-                                let status_right = row_rect.right() - 36.;
-                                let st_color = if item.failed {
-                                    Color32::from_rgb(242, 158, 152)
-                                } else if item.done {
-                                    p.accent_ink
-                                } else {
-                                    p.muted
-                                };
-                                let status_font = FontId::proportional(11.5);
-                                let pct_txt = item.progress.map(|frac| {
-                                    if frac >= 0.995
-                                        || item.status.to_ascii_lowercase().contains("verify")
-                                    {
-                                        tr(ui.ctx(), "Verifying…").to_owned()
-                                    } else {
-                                        format!("{}%", (frac.clamp(0.0, 1.0) * 100.).round() as u32)
-                                    }
-                                });
-                                let bw = 64.;
-                                let st_w = if let Some(pt) = &pct_txt {
-                                    let pw = ui
-                                        .painter()
-                                        .layout_no_wrap(
-                                            pt.clone(),
-                                            status_font.clone(),
-                                            p.accent_ink,
-                                        )
-                                        .size()
-                                        .x;
-                                    bw + 8. + pw
-                                } else {
-                                    ui.painter()
-                                        .layout_no_wrap(
-                                            item.status.clone(),
-                                            status_font.clone(),
-                                            st_color,
-                                        )
-                                        .size()
-                                        .x
-                                        .min((row_rect.width() * 0.42).max(100.))
-                                };
-                                let right_reserve = st_w + 54.;
-                                let max_text_w =
-                                    (row_rect.right() - right_reserve - text_x).max(40.);
-                                let name =
-                                    item.path.file_name().unwrap_or_default().to_string_lossy();
-                                paint_truncated_text(
-                                    ui.painter(),
-                                    Pos2::new(text_x, row_rect.center().y - 8.),
-                                    max_text_w,
-                                    &name,
-                                    FontId::new(
-                                        13.,
-                                        egui::FontFamily::Name(crate::i18n::FAMILY_SEMIBOLD.into()),
-                                    ),
-                                    p.text,
-                                );
-                                let sub = item
-                                    .probe
-                                    .as_ref()
-                                    .map_or_else(String::new, |probe| probe.row_meta());
-                                if !sub.is_empty() {
-                                    paint_truncated_text(
-                                        ui.painter(),
-                                        Pos2::new(text_x, row_rect.center().y + 9.),
-                                        max_text_w,
-                                        &sub,
-                                        FontId::proportional(11.5),
-                                        p.muted,
-                                    );
-                                }
-                                if let (Some(frac), Some(pt)) = (item.progress, &pct_txt) {
-                                    let bar_r = Rect::from_center_size(
-                                        Pos2::new(status_right - bw * 0.5, row_rect.center().y),
-                                        Vec2::new(bw, 5.),
-                                    );
-                                    ui.painter().rect_filled(bar_r, 2.5, p.button);
-                                    let fw = bar_r.width() * frac.clamp(0.0, 1.0);
-                                    if fw > 0.5 {
-                                        ui.painter().rect_filled(
-                                            Rect::from_min_size(
-                                                bar_r.min,
-                                                Vec2::new(fw, bar_r.height()),
-                                            ),
-                                            2.5,
-                                            p.accent_control,
-                                        );
-                                    }
-                                    ui.painter().text(
-                                        Pos2::new(bar_r.left() - 8., row_rect.center().y),
-                                        Align2::RIGHT_CENTER,
-                                        pt,
-                                        FontId::new(
-                                            11.5,
-                                            egui::FontFamily::Name(
-                                                crate::i18n::FAMILY_SEMIBOLD.into(),
-                                            ),
-                                        ),
-                                        p.accent_ink,
-                                    );
-                                } else {
-                                    let st_clip = Rect::from_min_max(
-                                        Pos2::new(status_right - st_w - 2., row_rect.top()),
-                                        Pos2::new(status_right + 1., row_rect.bottom()),
-                                    );
-                                    ui.painter().with_clip_rect(st_clip).text(
-                                        Pos2::new(status_right, row_rect.center().y),
-                                        Align2::RIGHT_CENTER,
-                                        &item.status,
-                                        status_font,
-                                        st_color,
-                                    );
-                                }
-                                if show_rm {
-                                    let rm_r = Rect::from_center_size(
-                                        Pos2::new(row_rect.right() - 18., row_rect.center().y),
-                                        Vec2::splat(22.),
-                                    );
-                                    let rm =
-                                        ui.interact(rm_r, Id::new(("remux_rm", i)), Sense::click());
-                                    if rm.hovered() {
-                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                        squircle::paint_squircle_filled(
-                                            ui.painter(),
-                                            rm_r,
-                                            6.0,
-                                            blend(p.text, p.input, 0.08),
-                                        );
-                                    }
-                                    icons::close(
-                                        ui.painter(),
-                                        rm_r.center(),
-                                        4.0,
-                                        1.4,
-                                        if rm.hovered() { p.text } else { p.muted },
-                                    );
-                                    if rm.clicked() {
-                                        remove_idx = Some(i);
-                                    }
-                                }
-                            }
-                        });
-                });
-            }
-        });
-
-        // --- Right pane: Output Inspector ---
-        let mut cancel_clicked = false;
-        let mut start_remux_idx: Option<usize> = None;
-        let mut start_remux_all = false;
-        let runnable_count = self
-            .media
-            .remux_items
-            .iter()
-            .filter(|i| !i.done && i.plan.as_ref().is_some_and(|pl| !pl.blocked))
-            .count();
-        let show_remux_tabs = self.media.remux_items.len() > 1;
-        let mut remux_batch_tab = show_remux_tabs && self.media.remux_batch_tab;
-
-        let show_idle_status = !self.media.remux_status.is_empty()
-            && self.media.remux_status != "Ready"
-            && self.media.remux_status != tr(ui.ctx(), "Ready")
-            && !self.media.remux_running
-            && !self.media.remux_probing;
-        let sel = self
-            .media
-            .remux_selected
-            .filter(|&i| i < self.media.remux_items.len());
-        let bottom_h = if self.media.remux_running {
-            if compact { 82. } else { 90. }
-        } else {
-            (if compact { 100. } else { 114. }) + if show_idle_status { 20. } else { 0. }
-        };
-        let insp_top = Rect::from_min_max(
-            insp_rect.min,
-            Pos2::new(
-                insp_rect.right(),
-                (insp_rect.bottom() - bottom_h - 4.).max(insp_rect.top()),
-            ),
-        );
-        let insp_bot = Rect::from_min_max(
-            Pos2::new(insp_rect.left(), insp_rect.bottom() - bottom_h),
-            insp_rect.max,
-        );
-
-        let insp_bot_inner = Rect::from_min_max(
-            insp_bot.min,
-            Pos2::new(
-                (insp_bot.right() - 10.).max(insp_bot.left() + 120.),
-                insp_bot.bottom(),
-            ),
-        );
-        ui.scope_builder(egui::UiBuilder::new().max_rect(insp_top), |ui| {
-            ui.set_clip_rect(ui.clip_rect().intersect(insp_top));
-            egui::ScrollArea::vertical()
-                .id_salt("remux_inspector_scroll")
-                .auto_shrink([false, false])
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
-                .show(ui, |ui| {
-                    let content_w = (ui.available_width() - 10.).max(120.);
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(content_w, 0.),
-                        Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            ui.spacing_mut().item_spacing.y = 0.;
-                            if self.ffmpeg_inline(ui, p) {
-                                cancel_clicked = true;
-                            }
-                            if show_remux_tabs {
-                                paint_scope_tabs(
-                                    ui,
-                                    "remux_tab",
-                                    &mut self.media.remux_batch_tab,
-                                    compact,
-                                    p,
-                                );
-                                remux_batch_tab = self.media.remux_batch_tab;
-                            }
-                            if !remux_batch_tab && let Some(idx) = sel {
-                                let remux_path = self.media.remux_items[idx].path.clone();
-                                let remux_dur = self.media.remux_items[idx]
-                                    .probe
-                                    .as_ref()
-                                    .and_then(|pr| pr.duration_secs);
-                                paint_preview_player(
-                                    ui,
-                                    "remux_prev",
-                                    &remux_path,
-                                    remux_dur,
-                                    &mut self.media,
-                                    allow_thumb,
-                                    p,
-                                );
-                                ui.add_space(12.);
-                            }
-                            ui.label(
-                                RichText::new(tr(ui.ctx(), "Output format"))
-                                    .font(FontId::new(
-                                        12.,
-                                        egui::FontFamily::Name(crate::i18n::FAMILY_SEMIBOLD.into()),
-                                    ))
-                                    .color(p.muted),
-                            );
-                            ui.add_space(6.);
-                            let current = self.media.target();
-                            let ctrl_h = if compact { 28. } else { 34. };
-                            let trigger_w = ui.available_width().max(120.);
-                            let (trigger_rect, trigger) = ui.allocate_exact_size(
-                                Vec2::new(trigger_w, ctrl_h),
-                                if busy { Sense::hover() } else { Sense::click() },
-                            );
-                            let popup_id = egui::Popup::default_response_id(&trigger);
-                            let popup_open = !busy && egui::Popup::is_id_open(ui.ctx(), popup_id);
-                            let hov = !busy && trigger.hovered();
-                            if hov {
-                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                            }
-                            let dd_fill = if popup_open {
-                                blend(p.accent_fill, p.button, 0.55)
-                            } else if hov {
-                                blend(p.text, p.button, 0.08)
-                            } else {
-                                p.button
-                            };
-                            let dd_border = if popup_open {
-                                p.accent_ink
-                            } else if hov || (!busy && trigger.has_focus()) {
-                                blend(p.accent_ink, p.line, 0.35)
-                            } else {
-                                p.line
-                            };
-                            squircle::paint_squircle(
-                                ui.painter(),
-                                trigger_rect,
-                                10.0,
-                                dd_fill,
-                                Stroke::new(1.0_f32, dd_border),
-                            );
-                            ui.painter().text(
-                                Pos2::new(trigger_rect.left() + 12., trigger_rect.center().y),
-                                Align2::LEFT_CENTER,
-                                current.label(),
-                                FontId::proportional(13.),
-                                if busy { p.muted } else { p.text },
-                            );
-                            icons::chevron_down(
-                                ui.painter(),
-                                Pos2::new(trigger_rect.right() - 14., trigger_rect.center().y),
-                                if popup_open || hov {
-                                    p.accent_ink
-                                } else {
-                                    p.muted
-                                },
-                            );
-                            trigger.widget_info(|| {
-                                egui::WidgetInfo::labeled(
-                                    egui::WidgetType::ComboBox,
-                                    !busy,
-                                    current.label(),
-                                )
-                            });
-                            let mut target_changed = false;
-                            if !busy {
-                                egui::Popup::menu(&trigger)
-                                    .id(popup_id)
-                                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                                    .frame(
-                                        egui::Frame::new()
-                                            .fill(p.surface)
-                                            .stroke(Stroke::new(1.0_f32, p.line))
-                                            .corner_radius(10)
-                                            .inner_margin(6.),
-                                    )
-                                    .show(|ui| {
-                                        const TOP_FORMATS: [TargetContainer; 5] = [
-                                            TargetContainer::Mp4,
-                                            TargetContainer::Mkv,
-                                            TargetContainer::Mov,
-                                            TargetContainer::WebM,
-                                            TargetContainer::Avi,
-                                        ];
-                                        const MORE_FORMATS: [TargetContainer; 9] = [
-                                            TargetContainer::M4v,
-                                            TargetContainer::Flv,
-                                            TargetContainer::Wmv,
-                                            TargetContainer::Ts,
-                                            TargetContainer::M2ts,
-                                            TargetContainer::Mpg,
-                                            TargetContainer::Ogv,
-                                            TargetContainer::ThreeGp,
-                                            TargetContainer::Mxf,
-                                        ];
-                                        let more_id = Id::new("remux_formats_show_more");
-                                        let mut expanded = ui
-                                            .ctx()
-                                            .data(|d| d.get_temp::<bool>(more_id))
-                                            .unwrap_or_else(|| MORE_FORMATS.contains(&current));
-                                        let popup_w = (trigger_w - 12.).max(140.);
-                                        ui.set_width(popup_w);
-                                        ui.spacing_mut().item_spacing.y = 2.;
-                                        let row_h = if compact { 26. } else { 30. };
-                                        let mut picked = false;
-                                        let draw_item =
-                                            |ui: &mut Ui, tgt: TargetContainer| -> bool {
-                                                let selected = tgt == current;
-                                                let (row, resp) = ui.allocate_exact_size(
-                                                    Vec2::new(ui.available_width(), row_h),
-                                                    Sense::click(),
-                                                );
-                                                let row_hov = resp.hovered();
-                                                if row_hov {
-                                                    ui.ctx().set_cursor_icon(
-                                                        egui::CursorIcon::PointingHand,
-                                                    );
-                                                }
-                                                if selected || row_hov {
-                                                    squircle::paint_squircle_filled(
-                                                        ui.painter(),
-                                                        row,
-                                                        7.0,
-                                                        if selected {
-                                                            p.selected
-                                                        } else {
-                                                            blend(p.text, p.surface, 0.06)
-                                                        },
-                                                    );
-                                                }
-                                                ui.painter().text(
-                                                    Pos2::new(row.left() + 10., row.center().y),
-                                                    Align2::LEFT_CENTER,
-                                                    tgt.label(),
-                                                    FontId::proportional(13.),
-                                                    if selected { p.accent_ink } else { p.text },
-                                                );
-                                                resp.clicked()
-                                            };
-
-                                        for tgt in TOP_FORMATS {
-                                            if draw_item(ui, tgt) {
-                                                if tgt != current {
-                                                    self.media.remux_target = Some(tgt);
-                                                    target_changed = true;
-                                                }
-                                                ui.ctx().data_mut(|d| {
-                                                    d.insert_temp(
-                                                        more_id,
-                                                        MORE_FORMATS.contains(&tgt),
-                                                    )
-                                                });
-                                                picked = true;
-                                            }
-                                        }
-
-                                        let (div_r, _) = ui.allocate_exact_size(
-                                            Vec2::new(ui.available_width(), 7.),
-                                            Sense::hover(),
-                                        );
-                                        let dy = div_r.center().y.round() + 0.5;
-                                        ui.painter().line_segment(
-                                            [
-                                                Pos2::new(div_r.left() + 6., dy),
-                                                Pos2::new(div_r.right() - 6., dy),
-                                            ],
-                                            Stroke::new(1.0_f32, p.line.gamma_multiply(0.45)),
-                                        );
-
-                                        if !expanded {
-                                            let (m_row, m_resp) = ui.allocate_exact_size(
-                                                Vec2::new(ui.available_width(), row_h),
-                                                Sense::click(),
-                                            );
-                                            let m_hov = m_resp.hovered();
-                                            if m_hov {
-                                                ui.ctx().set_cursor_icon(
-                                                    egui::CursorIcon::PointingHand,
-                                                );
-                                                squircle::paint_squircle_filled(
-                                                    ui.painter(),
-                                                    m_row,
-                                                    7.0,
-                                                    blend(p.text, p.surface, 0.06),
-                                                );
-                                            }
-                                            ui.painter().text(
-                                                Pos2::new(m_row.left() + 10., m_row.center().y),
-                                                Align2::LEFT_CENTER,
-                                                tr(ui.ctx(), "Show more"),
-                                                FontId::proportional(12.5),
-                                                if m_hov { p.text } else { p.muted },
-                                            );
-                                            icons::chevron_down(
-                                                ui.painter(),
-                                                Pos2::new(m_row.right() - 12., m_row.center().y),
-                                                if m_hov { p.text } else { p.muted },
-                                            );
-                                            if m_resp.clicked() {
-                                                expanded = true;
-                                                ui.ctx()
-                                                    .data_mut(|d| d.insert_temp(more_id, expanded));
-                                            }
-                                        } else {
-                                            egui::ScrollArea::vertical()
-                                                .id_salt("remux_more_formats_scroll")
-                                                .max_height(210.)
-                                                .show(ui, |ui| {
-                                                    ui.spacing_mut().item_spacing.y = 2.;
-                                                    for tgt in MORE_FORMATS {
-                                                        if draw_item(ui, tgt) {
-                                                            if tgt != current {
-                                                                self.media.remux_target = Some(tgt);
-                                                                target_changed = true;
-                                                            }
-                                                            ui.ctx().data_mut(|d| {
-                                                                d.insert_temp(
-                                                                    more_id,
-                                                                    MORE_FORMATS.contains(&tgt),
-                                                                )
-                                                            });
-                                                            picked = true;
-                                                        }
-                                                    }
-                                                });
-                                            let (l_row, l_resp) = ui.allocate_exact_size(
-                                                Vec2::new(ui.available_width(), row_h),
-                                                Sense::click(),
-                                            );
-                                            let l_hov = l_resp.hovered();
-                                            if l_hov {
-                                                ui.ctx().set_cursor_icon(
-                                                    egui::CursorIcon::PointingHand,
-                                                );
-                                                squircle::paint_squircle_filled(
-                                                    ui.painter(),
-                                                    l_row,
-                                                    7.0,
-                                                    blend(p.text, p.surface, 0.06),
-                                                );
-                                            }
-                                            ui.painter().text(
-                                                Pos2::new(l_row.left() + 10., l_row.center().y),
-                                                Align2::LEFT_CENTER,
-                                                tr(ui.ctx(), "Show less"),
-                                                FontId::proportional(12.5),
-                                                if l_hov { p.text } else { p.muted },
-                                            );
-                                            if l_resp.clicked() {
-                                                expanded = false;
-                                                ui.ctx()
-                                                    .data_mut(|d| d.insert_temp(more_id, expanded));
-                                            }
-                                        }
-
-                                        if picked {
-                                            ui.close();
-                                        }
-                                    });
-                            }
-                            if target_changed {
-                                self.media.recompute_remux_plans();
-                            }
-
-                            if remux_batch_tab {
-                                let warnings_count = self
-                                    .media
-                                    .remux_items
-                                    .iter()
-                                    .filter(|i| {
-                                        i.plan.as_ref().is_some_and(|pl| {
-                                            !pl.blocked
-                                                && pl.advisories.iter().any(|a| {
-                                                    matches!(
-                                                        a.severity,
-                                                        AdvisorySeverity::Warning
-                                                            | AdvisorySeverity::Loss
-                                                    )
-                                                })
-                                        })
-                                    })
-                                    .count();
-                                let blocked_count = self
-                                    .media
-                                    .remux_items
-                                    .iter()
-                                    .filter(|i| i.plan.as_ref().is_some_and(|pl| pl.blocked))
-                                    .count();
-                                let done_count =
-                                    self.media.remux_items.iter().filter(|i| i.done).count();
-                                ui.add_space(14.);
-                                panel_divider(ui, p);
-                                ui.add_space(12.);
-                                ui.label(
-                                    RichText::new(tr(ui.ctx(), "Summary"))
-                                        .font(FontId::new(
-                                            12.,
-                                            egui::FontFamily::Name(
-                                                crate::i18n::FAMILY_SEMIBOLD.into(),
-                                            ),
-                                        ))
-                                        .color(p.muted),
-                                );
-                                ui.add_space(6.);
-                                detail_row(
-                                    ui,
-                                    tr(ui.ctx(), "Total"),
-                                    &self.media.remux_items.len().to_string(),
-                                    p,
-                                );
-                                detail_row(
-                                    ui,
-                                    tr(ui.ctx(), "Ready"),
-                                    &runnable_count.to_string(),
-                                    p,
-                                );
-                                if warnings_count > 0 {
-                                    detail_row(
-                                        ui,
-                                        tr(ui.ctx(), "Warnings"),
-                                        &warnings_count.to_string(),
-                                        p,
-                                    );
-                                }
-                                if blocked_count > 0 {
-                                    detail_row(
-                                        ui,
-                                        tr(ui.ctx(), "Blocked"),
-                                        &blocked_count.to_string(),
-                                        p,
-                                    );
-                                }
-                                if done_count > 0 {
-                                    detail_row(
-                                        ui,
-                                        tr(ui.ctx(), "Done"),
-                                        &done_count.to_string(),
-                                        p,
-                                    );
-                                }
-                                ui.add_space(12.);
-                                panel_divider(ui, p);
-                                ui.add_space(12.);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(tr(
-                                            ui.ctx(),
-                                            "Converts all ready videos to the selected format.",
-                                        ))
-                                        .size(12.5)
-                                        .color(p.muted),
-                                    )
-                                    .wrap(),
-                                );
-                            } else if let Some(idx) = sel {
-                                ui.add_space(14.);
-                                panel_divider(ui, p);
-                                ui.add_space(12.);
-
-                                ui.label(
-                                    RichText::new(tr(ui.ctx(), "Details"))
-                                        .font(FontId::new(
-                                            12.,
-                                            egui::FontFamily::Name(
-                                                crate::i18n::FAMILY_SEMIBOLD.into(),
-                                            ),
-                                        ))
-                                        .color(p.muted),
-                                );
-                                ui.add_space(6.);
-
-                                let item = &self.media.remux_items[idx];
-                                if let Some(plan) = &item.plan {
-                                    let out_name = plan
-                                        .output_path
-                                        .file_name()
-                                        .unwrap_or_default()
-                                        .to_string_lossy();
-                                    detail_row(ui, tr(ui.ctx(), "Output"), &out_name, p);
-                                }
-                                if let Some(probe) = &item.probe {
-                                    if let Some(res) = probe.resolution_label() {
-                                        detail_row(ui, tr(ui.ctx(), "Video"), &res, p);
-                                    }
-                                    detail_row(
-                                        ui,
-                                        tr(ui.ctx(), "Audio"),
-                                        &probe.audio_summary(),
-                                        p,
-                                    );
-                                    detail_row(
-                                        ui,
-                                        tr(ui.ctx(), "Subtitles"),
-                                        &probe.subtitle_summary(),
-                                        p,
-                                    );
-                                }
-                                if let Some(err) = &item.probe_error {
-                                    ui.add_space(10.);
-                                    accent_note(ui, Color32::from_rgb(242, 158, 152), None, err, p);
-                                }
-                                if let Some(plan) = &item.plan
-                                    && !plan.advisories.is_empty()
-                                {
-                                    ui.add_space(14.);
-                                    for adv in &plan.advisories {
-                                        let bar_color = match adv.severity {
-                                            AdvisorySeverity::Loss => {
-                                                Color32::from_rgb(242, 158, 152)
-                                            }
-                                            AdvisorySeverity::Warning => p.accent_ink,
-                                            AdvisorySeverity::Info => p.muted,
-                                        };
-                                        accent_note(ui, bar_color, None, &adv.message, p);
-                                        ui.add_space(10.);
-                                    }
-                                }
-                            } else {
-                                ui.add_space(12.);
-                                panel_divider(ui, p);
-                                let rem_h = (insp_top.bottom() - ui.cursor().top() - 12.).max(140.);
-                                inspector_empty_state(
-                                    ui,
-                                    rem_h,
-                                    icons::remux_tool,
-                                    tr(ui.ctx(), "Select a video to preview its details."),
-                                    p,
-                                );
-                            }
-                            ui.add_space(12.);
-                        },
-                    );
-                });
-        });
-
-        ui.scope_builder(egui::UiBuilder::new().max_rect(insp_bot_inner), |ui| {
-            ui.painter().rect_filled(insp_bot, 0.0, p.bg);
-            panel_divider(ui, p);
-            if self.media.remux_running {
-                ui.add_space(8.);
-                let total = self.media.remux_batch_total.max(1);
-                let cur = (self.media.remux_batch_done + 1).min(total);
-                let active = self
-                    .media
-                    .remux_active_idx
-                    .and_then(|i| self.media.remux_items.get(i));
-                let frac = active.and_then(|i| i.progress).unwrap_or(0.0);
-                let speed = active.and_then(|i| i.speed.as_deref());
-                let label = if active.and_then(|i| i.progress).is_some() {
-                    let pct = (frac.clamp(0.0, 1.0) * 100.).round() as u32;
-                    tr(ui.ctx(), "Converting {current} of {total} · {pct}%")
-                        .replace("{current}", &cur.to_string())
-                        .replace("{total}", &total.to_string())
-                        .replace("{pct}", &pct.to_string())
-                } else {
-                    tr(ui.ctx(), "Converting {current} of {total}…")
-                        .replace("{current}", &cur.to_string())
-                        .replace("{total}", &total.to_string())
-                };
-                media_progress_bar(ui, &label, frac, speed, p);
-            } else {
-                ui.add_space(10.);
-                let prev_replace = self.media.remux_replace;
-                ui.add_enabled_ui(!busy, |ui| {
-                    toggle_with_caption(
-                        ui,
-                        "Replace original",
-                        "Moves original to Recycle Bin after verifying.",
-                        &mut self.media.remux_replace,
-                        p,
-                    );
-                });
-                if self.media.remux_replace != prev_replace {
-                    self.media.recompute_remux_plans();
-                }
-                if show_idle_status {
-                    ui.add_space(4.);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&self.media.remux_status)
-                                .size(11.)
-                                .color(p.muted),
-                        )
-                        .wrap(),
-                    );
-                }
-            }
-            let btn_h = if compact { 32. } else { 36. };
-            let btn_y = insp_bot.bottom() - btn_h;
-            let btn_rect = Rect::from_min_size(
-                Pos2::new(insp_bot_inner.left(), btn_y),
-                Vec2::new(insp_bot_inner.width(), btn_h),
-            );
-            ui.scope_builder(egui::UiBuilder::new().max_rect(btn_rect), |ui| {
-                if self.media.remux_running || self.media.remux_probing {
-                    if danger_button(
-                        ui,
-                        tr(ui.ctx(), "Cancel"),
-                        Vec2::new(btn_rect.width(), btn_h),
-                        true,
-                    )
-                    .clicked()
-                    {
-                        cancel_clicked = true;
-                    }
-                } else if remux_batch_tab {
-                    let label = if runnable_count == 1 {
-                        tr(ui.ctx(), "Convert 1 file").into()
-                    } else {
-                        tr(ui.ctx(), "Convert {count} files")
-                            .replace("{count}", &runnable_count.to_string())
-                    };
-                    let enabled = has_ff && runnable_count > 0;
-                    if primary_button(ui, &label, Vec2::new(btn_rect.width(), btn_h), p, enabled)
-                        .clicked()
-                        && enabled
-                    {
-                        start_remux_all = true;
-                    }
-                } else {
-                    let sel_runnable = sel.is_some_and(|i| {
-                        !self.media.remux_items[i].done
-                            && self.media.remux_items[i]
-                                .plan
-                                .as_ref()
-                                .is_some_and(|pl| !pl.blocked)
-                    });
-                    let enabled = has_ff && sel_runnable;
-                    if primary_button(
-                        ui,
-                        tr(ui.ctx(), "Convert this file"),
-                        Vec2::new(btn_rect.width(), btn_h),
-                        p,
-                        enabled,
-                    )
-                    .clicked()
-                        && enabled
-                    {
-                        start_remux_idx = sel;
-                    }
-                }
-            });
-        });
-
-        self.media
-            .request_thumbs_batch(thumb_reqs, allow_thumb, ui.ctx());
-
-        if cancel_clicked {
-            self.cancel_media_job();
-        }
-        if let Some(i) = select_idx {
-            self.media.remux_selected = Some(i);
-            self.media.remux_batch_tab = false;
-        }
-        if let Some(idx) = remove_idx {
-            self.media.remux_items.remove(idx);
-            self.media.remux_selected = if self.media.remux_items.is_empty() {
-                None
-            } else {
-                self.media
-                    .remux_selected
-                    .map(|s| s.min(self.media.remux_items.len() - 1))
-            };
-        }
-        if clear_all {
-            self.media.remux_items.clear();
-            self.media.prune_dir_entries_cache();
-            self.media.remux_selected = None;
-            self.media.remux_batch_tab = false;
-            self.media.clear_thumb_queue();
-        }
-        if pick_files && let Some(files) = rfd::FileDialog::new().pick_files() {
-            self.load_files_for_remux(files, ui.ctx());
-        }
-        if pick_folder && let Some(dir) = rfd::FileDialog::new().pick_folder() {
-            self.load_files_for_remux(vec![dir], ui.ctx());
-        }
-        if let Some(idx) = start_remux_idx {
-            self.start_remux_jobs(Some(idx), ui.ctx());
-        } else if start_remux_all {
-            self.start_remux_jobs(None, ui.ctx());
-        }
-    }
-
-    pub(super) fn diagnose_ui(&mut self, ui: &mut Ui) {
-        let p = self.palette();
-        let compact = is_compact_ui(ui.ctx());
-        let avail = ui.available_size();
-        let origin = ui.cursor().min;
-        let global_busy = self.media.is_busy();
-        let has_ff = self.media.ffmpeg_paths.is_some();
-        let allow_thumb = self.smoke.is_none();
-        let mut thumb_reqs: Vec<(PathBuf, Option<f64>)> = Vec::new();
-        let mut switch_to_recover: Option<PathBuf> = None;
-
-        let (list_pane, insp_rect) = split_media_panes(
-            ui,
-            "diagnose_split",
-            avail,
-            origin,
-            compact,
-            &mut self.media.inspector_width,
-            p,
-        );
-
-        let mut pick_files = false;
-        let mut pick_folder = false;
-        let mut clear_all = false;
-        let mut remove_idx = None;
-        let mut select_idx = None;
-        let mut deep_scan_idx = None;
-        let mut fix_idx = None;
-
-        ui.scope_builder(egui::UiBuilder::new().max_rect(list_pane), |ui| {
-            let hdr_h = if compact { 28. } else { 32. };
-            let (hdr, _) =
-                ui.allocate_exact_size(Vec2::new(list_pane.width(), hdr_h), Sense::hover());
-            let title_g = ui.painter().layout_no_wrap(
-                tr(ui.ctx(), "Videos").into(),
-                FontId::new(
-                    if compact { 16. } else { 17. },
-                    egui::FontFamily::Name(crate::i18n::FAMILY_HEADING.into()),
-                ),
-                p.text,
-            );
-            let title_w = title_g.size().x;
-            ui.painter().galley(
-                Pos2::new(hdr.left(), hdr.center().y - title_g.size().y * 0.5),
-                title_g,
-                p.text,
-            );
-            let n = self.media.diagnose_items.len();
-            let count_txt = if n == 1 {
-                format!("1 {}", tr(ui.ctx(), "file"))
-            } else {
-                format!("{n} {}", tr(ui.ctx(), "files"))
-            };
-            ui.painter().text(
-                Pos2::new(hdr.left() + title_w + 10., hdr.center().y + 1.),
-                Align2::LEFT_CENTER,
-                count_txt,
-                FontId::proportional(12.),
-                p.muted,
-            );
-            let mut actions = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(hdr)
-                    .layout(Layout::right_to_left(egui::Align::Center)),
-            );
-            actions.spacing_mut().item_spacing.x = 4.;
-            if !self.media.diagnose_items.is_empty()
-                && ghost_action(
-                    &mut actions,
-                    "diag_clear",
-                    tr(ui.ctx(), "Clear"),
-                    !global_busy,
-                    p,
-                )
-                .clicked()
-            {
-                clear_all = true;
-            }
-            if ghost_action(
-                &mut actions,
-                "diag_add_folder",
-                tr(ui.ctx(), "+ Folder"),
-                !global_busy,
-                p,
-            )
-            .clicked()
-            {
-                pick_folder = true;
-            }
-            if ghost_action(
-                &mut actions,
-                "diag_add_files",
-                tr(ui.ctx(), "+ Files"),
-                !global_busy,
-                p,
-            )
-            .clicked()
-            {
-                pick_files = true;
-            }
-
-            ui.add_space(if compact { 6. } else { 8. });
-            panel_divider(ui, p);
-            ui.add_space(4.);
-            let list_rect = Rect::from_min_max(ui.cursor().min, list_pane.max);
-
-            if self.media.diagnose_items.is_empty() {
-                squircle::paint_squircle(
-                    ui.painter(),
-                    list_rect,
-                    12.0,
-                    Color32::TRANSPARENT,
-                    Stroke::new(1.0_f32, p.line.gamma_multiply(0.35)),
-                );
-                let resp = ui.interact(
-                    list_rect,
-                    Id::new("diag_empty_drop"),
-                    if global_busy {
-                        Sense::hover()
-                    } else {
-                        Sense::click()
-                    },
-                );
-                let hov = !global_busy && resp.hovered();
-                if hov {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    squircle::paint_squircle_filled(
-                        ui.painter(),
-                        list_rect.shrink(1.0),
-                        11.0,
-                        blend(p.text, p.bg, 0.03),
-                    );
-                }
-                let c = list_rect.center();
-                icons::diagnose_tool(
-                    ui.painter(),
-                    Pos2::new(c.x, c.y - 20.),
-                    if hov { p.accent_ink } else { p.muted },
-                );
-                ui.painter().text(
-                    Pos2::new(c.x, c.y + 6.),
-                    Align2::CENTER_CENTER,
-                    tr(ui.ctx(), "Drop videos here to scan"),
-                    FontId::new(
-                        13.5,
-                        egui::FontFamily::Name(crate::i18n::FAMILY_SEMIBOLD.into()),
-                    ),
-                    p.text,
-                );
-                ui.painter().text(
-                    Pos2::new(c.x, c.y + 24.),
-                    Align2::CENTER_CENTER,
-                    tr(ui.ctx(), "or click to browse"),
-                    FontId::proportional(12.),
-                    p.muted,
-                );
-                if !global_busy && resp.clicked() {
-                    pick_files = true;
-                }
-            } else {
-                let selected = self.media.diagnose_selected;
-                let inner = list_rect.shrink2(Vec2::new(4., 4.));
-                let row_h = if compact { 48. } else { 54. };
-                let thumb_w = if compact { 48. } else { 56. };
-                let thumb_h = if compact { 27. } else { 32. };
-                let row_count = self.media.diagnose_items.len();
-                ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
-                    ui.spacing_mut().item_spacing.y = 2.;
-                    egui::ScrollArea::vertical()
-                        .id_salt("diagnose_list_scroll")
-                        .auto_shrink([false, false])
-                        .scroll_bar_visibility(
-                            egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
-                        )
-                        .show_rows(ui, row_h, row_count, |ui, range| {
-                            let rw = (ui.available_width() - 10.).max(120.);
-                            for i in range {
-                                let item = &self.media.diagnose_items[i];
-                                let is_sel = selected == Some(i);
-                                let (row_rect, resp) =
-                                    ui.allocate_exact_size(Vec2::new(rw, row_h), Sense::click());
-                                let hov = resp.hovered();
-                                if hov {
-                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                }
-                                if is_sel {
-                                    squircle::paint_squircle_filled(
-                                        ui.painter(),
-                                        row_rect,
-                                        8.0,
-                                        p.button,
-                                    );
-                                    let pill = Rect::from_center_size(
-                                        Pos2::new(row_rect.left() + 4.5, row_rect.center().y),
-                                        Vec2::new(3.0, 20.0),
-                                    );
-                                    ui.painter().rect_filled(pill, 1.5, p.accent_control);
-                                } else if hov {
-                                    squircle::paint_squircle_filled(
-                                        ui.painter(),
-                                        row_rect,
-                                        8.0,
-                                        blend(p.text, p.input, 0.04),
-                                    );
-                                }
-                                if resp.clicked() || resp.secondary_clicked() {
-                                    select_idx = Some(i);
-                                }
-                                let can_row_deep = !global_busy && has_ff;
-                                let can_row_fix = !global_busy && has_ff && item.report.is_some();
-                                resp.context_menu(|ui| {
-                                    if ui
-                                        .add_enabled(
-                                            can_row_deep,
-                                            egui::Button::new(tr(ui.ctx(), "Deep Scan")),
-                                        )
-                                        .clicked()
-                                    {
-                                        deep_scan_idx = Some(i);
-                                        ui.close();
-                                    }
-                                    if ui
-                                        .add_enabled(
-                                            can_row_fix,
-                                            egui::Button::new(tr(ui.ctx(), "Fix file")),
-                                        )
-                                        .clicked()
-                                    {
-                                        fix_idx = Some(i);
-                                        ui.close();
-                                    }
-                                });
-                                let thumb_rect = Rect::from_center_size(
-                                    Pos2::new(
-                                        row_rect.left() + 12. + thumb_w * 0.5,
-                                        row_rect.center().y,
-                                    ),
-                                    Vec2::new(thumb_w, thumb_h),
-                                );
-                                let tex = match self.media.thumbs.get(&item.path) {
-                                    Some(ThumbState::Ready(h)) => Some(h),
-                                    _ => None,
-                                };
-                                paint_thumb(ui, thumb_rect, tex, p, 5.0, true);
-                                if allow_thumb
-                                    && ui.clip_rect().intersects(row_rect)
-                                    && !self.media.thumbs.contains_key(&item.path)
-                                {
-                                    thumb_reqs.push((
-                                        item.path.clone(),
-                                        item.report.as_ref().and_then(|r| r.probe.duration_secs),
-                                    ));
-                                }
-                                let text_x = thumb_rect.right() + 10.;
-                                let show_rm = !global_busy && (hov || is_sel);
-                                let status_right = row_rect.right() - 36.;
-                                let st_color = if item.error.is_some()
-                                    || item.report.as_ref().is_some_and(|r| r.has_errors())
-                                {
-                                    Color32::from_rgb(242, 158, 152)
-                                } else if item
-                                    .report
-                                    .as_ref()
-                                    .is_some_and(|r| r.has_fixable_issues() || r.has_warnings())
-                                {
-                                    p.accent_ink
-                                } else {
-                                    p.muted
-                                };
-                                let status_font = FontId::proportional(11.5);
-                                let st_w = ui
-                                    .painter()
-                                    .layout_no_wrap(
-                                        item.status.clone(),
-                                        status_font.clone(),
-                                        st_color,
-                                    )
-                                    .size()
-                                    .x
-                                    .min((row_rect.width() * 0.42).max(100.));
-                                let right_reserve = st_w + 54.;
-                                let max_text_w =
-                                    (row_rect.right() - right_reserve - text_x).max(40.);
-                                let name =
-                                    item.path.file_name().unwrap_or_default().to_string_lossy();
-                                paint_truncated_text(
-                                    ui.painter(),
-                                    Pos2::new(text_x, row_rect.center().y - 8.),
-                                    max_text_w,
-                                    &name,
-                                    FontId::new(
-                                        13.,
-                                        egui::FontFamily::Name(crate::i18n::FAMILY_SEMIBOLD.into()),
-                                    ),
-                                    p.text,
-                                );
-                                let sub = item
-                                    .report
-                                    .as_ref()
-                                    .map_or_else(String::new, |r| r.probe.row_meta());
-                                if !sub.is_empty() {
-                                    paint_truncated_text(
-                                        ui.painter(),
-                                        Pos2::new(text_x, row_rect.center().y + 9.),
-                                        max_text_w,
-                                        &sub,
-                                        FontId::proportional(11.5),
-                                        p.muted,
-                                    );
-                                }
-                                let st_clip = Rect::from_min_max(
-                                    Pos2::new(status_right - st_w - 2., row_rect.top()),
-                                    Pos2::new(status_right + 1., row_rect.bottom()),
-                                );
-                                ui.painter().with_clip_rect(st_clip).text(
-                                    Pos2::new(status_right, row_rect.center().y),
-                                    Align2::RIGHT_CENTER,
-                                    &item.status,
-                                    status_font,
-                                    st_color,
-                                );
-                                if show_rm {
-                                    let rm_r = Rect::from_center_size(
-                                        Pos2::new(row_rect.right() - 18., row_rect.center().y),
-                                        Vec2::splat(22.),
-                                    );
-                                    let rm =
-                                        ui.interact(rm_r, Id::new(("diag_rm", i)), Sense::click());
-                                    if rm.hovered() {
-                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                        squircle::paint_squircle_filled(
-                                            ui.painter(),
-                                            rm_r,
-                                            6.0,
-                                            blend(p.text, p.input, 0.08),
-                                        );
-                                    }
-                                    icons::close(
-                                        ui.painter(),
-                                        rm_r.center(),
-                                        4.0,
-                                        1.4,
-                                        if rm.hovered() { p.text } else { p.muted },
-                                    );
-                                    if rm.clicked() {
-                                        remove_idx = Some(i);
-                                    }
-                                }
-                            }
-                        });
-                });
-            }
-        });
-
-        let fixable: Vec<usize> = self
-            .media
-            .diagnose_items
-            .iter()
-            .enumerate()
-            .filter(|(_, i)| i.report.as_ref().is_some_and(|r| r.has_fixable_issues()))
-            .map(|(idx, _)| idx)
-            .collect();
-
-        let mut cancel_clicked = false;
-        let mut start_fix_all = false;
-        let show_diag_tabs = self.media.diagnose_items.len() > 1;
-        let mut diag_batch_tab = show_diag_tabs && self.media.diagnose_batch_tab;
-        let sel = self
-            .media
-            .diagnose_selected
-            .filter(|&i| i < self.media.diagnose_items.len());
-
-        let bottom_h = if self.media.diagnose_running {
-            if compact { 82. } else { 90. }
-        } else if compact {
-            100.
-        } else {
-            114.
-        };
-        let insp_top = Rect::from_min_max(
-            insp_rect.min,
-            Pos2::new(
-                insp_rect.right(),
-                (insp_rect.bottom() - bottom_h - 4.).max(insp_rect.top()),
-            ),
-        );
-        let insp_bot = Rect::from_min_max(
-            Pos2::new(insp_rect.left(), insp_rect.bottom() - bottom_h),
-            insp_rect.max,
-        );
-        let insp_bot_inner = Rect::from_min_max(
-            insp_bot.min,
-            Pos2::new(
-                (insp_bot.right() - 10.).max(insp_bot.left() + 120.),
-                insp_bot.bottom(),
-            ),
-        );
-
-        ui.scope_builder(egui::UiBuilder::new().max_rect(insp_top), |ui| {
-            ui.set_clip_rect(ui.clip_rect().intersect(insp_top));
-            egui::ScrollArea::vertical()
-                .id_salt("diagnose_inspector_scroll")
-                .auto_shrink([false, false])
-                .scroll_bar_visibility(
-                    egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
-                )
-                .show(ui, |ui| {
-                    let content_w = (ui.available_width() - 10.).max(120.);
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(content_w, 0.),
-                        Layout::top_down(egui::Align::Min),
-                        |ui| {
-                    ui.spacing_mut().item_spacing.y = 0.;
-                    if self.ffmpeg_inline(ui, p) {
-                        cancel_clicked = true;
-                    }
-                    if show_diag_tabs {
-                        paint_scope_tabs(
-                            ui,
-                            "diag_tab",
-                            &mut self.media.diagnose_batch_tab,
-                            compact,
-                            p,
-                        );
-                        diag_batch_tab = self.media.diagnose_batch_tab;
-                    }
-                    if diag_batch_tab {
-                        let healthy_count = self
-                            .media
-                            .diagnose_items
-                            .iter()
-                            .filter(|i| {
-                                i.error.is_none()
-                                    && i.report.as_ref().is_some_and(|r| {
-                                        !r.has_fixable_issues()
-                                            && !r.has_errors()
-                                            && !r.has_warnings()
-                                    })
-                            })
-                            .count();
-                        let unfixable_count = self
-                            .media
-                            .diagnose_items
-                            .iter()
-                            .filter(|i| {
-                                i.error.is_some()
-                                    || i.report
-                                        .as_ref()
-                                        .is_some_and(|r| r.has_errors() && !r.has_fixable_issues())
-                            })
-                            .count();
-                        let fixed_count = self
-                            .media
-                            .diagnose_items
-                            .iter()
-                            .filter(|i| i.fixed_output.is_some())
-                            .count();
-                        ui.label(
-                            RichText::new(tr(ui.ctx(), "Summary"))
-                                .font(FontId::new(
-                                    12.,
-                                    egui::FontFamily::Name(crate::i18n::FAMILY_SEMIBOLD.into()),
-                                ))
-                                .color(p.muted),
-                        );
-                        ui.add_space(6.);
-                        detail_row(
-                            ui,
-                            tr(ui.ctx(), "Total"),
-                            &self.media.diagnose_items.len().to_string(),
-                            p,
-                        );
-                        detail_row(
-                            ui,
-                            tr(ui.ctx(), "Fixable"),
-                            &fixable.len().to_string(),
-                            p,
-                        );
-                        detail_row(
-                            ui,
-                            tr(ui.ctx(), "Healthy"),
-                            &healthy_count.to_string(),
-                            p,
-                        );
-                        if unfixable_count > 0 {
-                            detail_row(
-                                ui,
-                                tr(ui.ctx(), "Damaged"),
-                                &unfixable_count.to_string(),
-                                p,
-                            );
-                        }
-                        if fixed_count > 0 {
-                            detail_row(
-                                ui,
-                                tr(ui.ctx(), "Fixed"),
-                                &fixed_count.to_string(),
-                                p,
-                            );
-                        }
-                        ui.add_space(12.);
-                        panel_divider(ui, p);
-                        ui.add_space(12.);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(tr(
-                                    ui.ctx(),
-                                    "Fixes all fixable videos in the list. Healthy files are skipped.",
-                                ))
-                                .size(12.5)
-                                .color(p.muted),
-                            )
-                            .wrap(),
-                        );
-                    } else if let Some(idx) = sel {
-                        let diag_path = self.media.diagnose_items[idx].path.clone();
-                        let diag_dur = self.media.diagnose_items[idx]
-                            .report
-                            .as_ref()
-                            .and_then(|r| r.probe.duration_secs);
-                        paint_preview_player(
-                            ui,
-                            "diag_prev",
-                            &diag_path,
-                            diag_dur,
-                            &mut self.media,
-                            allow_thumb,
-                            p,
-                        );
-                        let item = &self.media.diagnose_items[idx];
-                        ui.add_space(10.);
-                        let name = item.path.file_name().unwrap_or_default().to_string_lossy();
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(name)
-                                    .font(FontId::new(
-                                        13.5,
-                                        egui::FontFamily::Name(crate::i18n::FAMILY_SEMIBOLD.into()),
-                                    ))
-                                    .color(p.text),
-                            )
-                            .wrap(),
-                        );
-                        if let Some(report) = &item.report {
-                            ui.add_space(8.);
-                            detail_row(
-                                ui,
-                                tr(ui.ctx(), "Format"),
-                                &report.probe.container_label(),
-                                p,
-                            );
-                            detail_row(
-                                ui,
-                                tr(ui.ctx(), "Size"),
-                                &format_bytes(report.probe.size_bytes),
-                                p,
-                            );
-                            if let Some(d) = report.probe.duration_secs {
-                                detail_row(ui, tr(ui.ctx(), "Length"), &format_duration(d), p);
-                            }
-                        }
-
-                        ui.add_space(12.);
-                        panel_divider(ui, p);
-                        ui.add_space(12.);
-
-                        let (hr_row, _) =
-                            ui.allocate_exact_size(Vec2::new(ui.available_width(), 18.), Sense::hover());
-                        ui.painter().text(
-                            Pos2::new(hr_row.left(), hr_row.center().y),
-                            Align2::LEFT_CENTER,
-                            tr(ui.ctx(), "Health report"),
-                            FontId::new(
-                                12.,
-                                egui::FontFamily::Name(crate::i18n::FAMILY_SEMIBOLD.into()),
-                            ),
-                            p.muted,
-                        );
-                        if let Some(report) = &item.report {
-                            let badge = if report.mode == ScanMode::Deep {
-                                tr(ui.ctx(), "Deep Scan")
-                            } else {
-                                tr(ui.ctx(), "Quick check")
-                            };
-                            ui.painter().text(
-                                Pos2::new(hr_row.right(), hr_row.center().y),
-                                Align2::RIGHT_CENTER,
-                                badge,
-                                FontId::proportional(11.5),
-                                p.muted,
-                            );
-                        }
-                        ui.add_space(10.);
-
-                        if let Some(report) = &item.report {
-                            if report.issues.is_empty() {
-                                let ok_msg = if report.mode == ScanMode::Deep {
-                                    tr(
-                                        ui.ctx(),
-                                        "No problems found. The whole video played cleanly.",
-                                    )
-                                } else {
-                                    tr(
-                                        ui.ctx(),
-                                        "Looks good so far. Run Deep Scan to check the whole video for hidden freezes.",
-                                    )
-                                };
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(ok_msg)
-                                            .size(12.5)
-                                            .color(p.text),
-                                    )
-                                    .wrap(),
-                                );
-                            } else {
-                                for issue in &report.issues {
-                                    let bar_color = match issue.severity {
-                                        IssueSeverity::Error => Color32::from_rgb(242, 158, 152),
-                                        IssueSeverity::Warning => p.accent_ink,
-                                        IssueSeverity::Info => p.muted,
-                                    };
-                                    let caption = if issue.fixable {
-                                        tr(ui.ctx(), "Can be fixed")
-                                    } else if issue.severity == IssueSeverity::Error {
-                                        tr(ui.ctx(), "Cannot be repaired")
-                                    } else {
-                                        tr(ui.ctx(), "Note")
-                                    };
-                                    accent_note(ui, bar_color, Some(caption), &issue.message, p);
-                                    ui.add_space(10.);
-                                }
-                                for line in &report.sample_errors {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(line)
-                                                .monospace()
-                                                .size(10.5)
-                                                .color(p.muted),
-                                        )
-                                        .wrap(),
-                                    );
-                                    ui.add_space(3.);
-                                }
-                            }
-                        }
-                        if let Some(err) = &item.error {
-                            ui.add_space(6.);
-                            accent_note(ui, Color32::from_rgb(242, 158, 152), None, err, p);
-                            ui.add_space(8.);
-                            let rec_btn_h = if compact { 26. } else { 30. };
-                            if secondary_button(
-                                ui,
-                                tr(ui.ctx(), "Try Corrupted Recovery"),
-                                Vec2::new(ui.available_width(), rec_btn_h),
-                                p,
-                                !global_busy,
-                            )
-                            .clicked()
-                            {
-                                switch_to_recover = Some(item.path.clone());
-                            }
-                        }
-                        if let Some(out) = &item.fixed_output {
-                            let out_name = out.file_name().unwrap_or_default().to_string_lossy();
-                            ui.add_space(6.);
-                            detail_row(ui, tr(ui.ctx(), "Output"), &out_name, p);
-                        }
-                        if !item.deep_scanning && !item.fixing {
-                            ui.add_space(12.);
-                            let action_h = if compact { 26. } else { 30. };
-                            let can_deep = !global_busy && has_ff;
-                            if secondary_button(
-                                ui,
-                                tr(ui.ctx(), "Deep Scan"),
-                                Vec2::new(ui.available_width(), action_h),
-                                p,
-                                can_deep,
-                            )
-                            .clicked()
-                            {
-                                deep_scan_idx = Some(idx);
-                            }
-                        }
-                    } else {
-                        let rem_h = (insp_top.bottom() - ui.cursor().top() - 12.).max(140.);
-                        inspector_empty_state(
-                            ui,
-                            rem_h,
-                            icons::diagnose_tool,
-                            tr(ui.ctx(), "Pick a video to view its scan report."),
-                            p,
-                        );
-                    }
-                    ui.add_space(12.);
-                        },
-                    );
-                });
-        });
-
-        ui.scope_builder(egui::UiBuilder::new().max_rect(insp_bot_inner), |ui| {
-            ui.painter().rect_filled(insp_bot, 0.0, p.bg);
-            panel_divider(ui, p);
-            if self.media.diagnose_running {
-                ui.add_space(8.);
-                let active = self
-                    .media
-                    .diagnose_active_idx
-                    .and_then(|i| self.media.diagnose_items.get(i))
-                    .or_else(|| {
-                        self.media
-                            .diagnose_items
-                            .iter()
-                            .find(|i| i.deep_scanning || i.fixing || i.scanning)
-                    });
-                let frac = active.and_then(|i| i.progress).unwrap_or(0.0);
-                let speed = active.and_then(|i| i.speed.as_deref());
-                let label = if let Some(it) = active {
-                    if it.fixing {
-                        let pct = (frac.clamp(0.0, 1.0) * 100.).round() as u32;
-                        format!("{} {pct}%", tr(ui.ctx(), "Fixing…").trim_end_matches('…'))
-                    } else if it.deep_scanning {
-                        let pct = (frac.clamp(0.0, 1.0) * 100.).round() as u32;
-                        format!(
-                            "{} {pct}%",
-                            tr(ui.ctx(), "Deep scanning…").trim_end_matches('…')
-                        )
-                    } else {
-                        tr(ui.ctx(), "Quick checking…").into()
-                    }
-                } else {
-                    tr(ui.ctx(), "Working…").into()
-                };
-                media_progress_bar(ui, &label, frac, speed, p);
-            } else {
-                ui.add_space(10.);
-                ui.add_enabled_ui(!global_busy, |ui| {
-                    toggle_with_caption(
-                        ui,
-                        "Replace original",
-                        "Moves original to Recycle Bin after verifying.",
-                        &mut self.media.diagnose_replace,
-                        p,
-                    );
-                });
-            }
-            let btn_h = if compact { 32. } else { 36. };
-            let btn_y = insp_bot_inner.bottom() - btn_h;
-            let btn_rect = Rect::from_min_size(
-                Pos2::new(insp_bot_inner.left(), btn_y),
-                Vec2::new(insp_bot_inner.width(), btn_h),
-            );
-            ui.scope_builder(egui::UiBuilder::new().max_rect(btn_rect), |ui| {
-                if self.media.diagnose_running {
-                    if danger_button(
-                        ui,
-                        tr(ui.ctx(), "Cancel"),
-                        Vec2::new(btn_rect.width(), btn_h),
-                        true,
-                    )
-                    .clicked()
-                    {
-                        cancel_clicked = true;
-                    }
-                } else if diag_batch_tab {
-                    let label = if fixable.len() == 1 {
-                        tr(ui.ctx(), "Fix 1 file").into()
-                    } else {
-                        tr(ui.ctx(), "Fix {count} files")
-                            .replace("{count}", &fixable.len().to_string())
-                    };
-                    let enabled = has_ff && !fixable.is_empty();
-                    if primary_button(ui, &label, Vec2::new(btn_rect.width(), btn_h), p, enabled)
-                        .clicked()
-                        && enabled
-                    {
-                        start_fix_all = true;
-                    }
-                } else {
-                    let sel_fixable = sel.is_some_and(|i| fixable.contains(&i));
-                    let enabled = has_ff && sel_fixable;
-                    if primary_button(
-                        ui,
-                        tr(ui.ctx(), "Fix this file"),
-                        Vec2::new(btn_rect.width(), btn_h),
-                        p,
-                        enabled,
-                    )
-                    .clicked()
-                        && enabled
-                    {
-                        fix_idx = sel;
-                    }
-                }
-            });
-        });
-
-        self.media
-            .request_thumbs_batch(thumb_reqs, allow_thumb, ui.ctx());
-        if let Some(broken_path) = switch_to_recover {
-            self.set_recover_broken(broken_path, ui.ctx());
-        }
-
-        if cancel_clicked {
-            self.cancel_media_job();
-        }
-        if let Some(i) = select_idx {
-            self.media.diagnose_selected = Some(i);
-            self.media.diagnose_batch_tab = false;
-        }
-        if let Some(idx) = remove_idx {
-            self.media.diagnose_items.remove(idx);
-            self.media.diagnose_selected = if self.media.diagnose_items.is_empty() {
-                None
-            } else {
-                self.media
-                    .diagnose_selected
-                    .map(|s| s.min(self.media.diagnose_items.len() - 1))
-            };
-        }
-        if clear_all {
-            self.media.diagnose_items.clear();
-            self.media.prune_dir_entries_cache();
-            self.media.diagnose_selected = None;
-            self.media.diagnose_batch_tab = false;
-            self.media.clear_thumb_queue();
-        }
-        if pick_files && let Some(files) = rfd::FileDialog::new().pick_files() {
-            self.load_files_for_diagnose(files, ui.ctx());
-        }
-        if pick_folder && let Some(dir) = rfd::FileDialog::new().pick_folder() {
-            self.load_files_for_diagnose(vec![dir], ui.ctx());
-        }
-        if let Some(idx) = deep_scan_idx {
-            self.start_deep_scan(idx, ui.ctx());
-        }
-        if let Some(idx) = fix_idx {
-            self.start_fix_items(vec![idx], ui.ctx());
-        }
-        if start_fix_all {
-            self.start_fix_items(fixable, ui.ctx());
-        }
-    }
-
-    pub(super) fn recover_ui(&mut self, ui: &mut Ui) {
-        let p = self.palette();
-        let compact = is_compact_ui(ui.ctx());
-        let avail = ui.available_size();
-        let origin = ui.cursor().min;
-        let busy = self.media.is_busy();
-        let has_ff = self.media.ffmpeg_paths.is_some();
-        let allow_thumb = self.smoke.is_none();
-
-        let (left_pane, insp_rect) = split_media_panes(
-            ui,
-            "recover_split",
-            avail,
-            origin,
-            compact,
-            &mut self.media.inspector_width,
-            p,
-        );
-
-        let mut thumb_reqs: Vec<(PathBuf, Option<f64>)> = Vec::new();
-        let mut pick_broken = false;
-        let mut clear_broken = false;
-        let mut pick_ref = false;
-        let mut clear_ref = false;
-        let mut start_recover = false;
-        let mut cancel_clicked = false;
-        let mut open_out: Option<PathBuf> = None;
-
-        // --- Left pane: Broken video ---
-        ui.scope_builder(egui::UiBuilder::new().max_rect(left_pane), |ui| {
-            let hdr_h = if compact { 28. } else { 32. };
-            let (hdr, _) =
-                ui.allocate_exact_size(Vec2::new(left_pane.width(), hdr_h), Sense::hover());
-            let title_g = ui.painter().layout_no_wrap(
-                tr(ui.ctx(), "Broken video").into(),
-                FontId::new(
-                    if compact { 16. } else { 17. },
-                    egui::FontFamily::Name(crate::i18n::FAMILY_HEADING.into()),
-                ),
-                p.text,
-            );
-            ui.painter().galley(
-                Pos2::new(hdr.left(), hdr.center().y - title_g.size().y * 0.5),
-                title_g,
-                p.text,
-            );
-            let mut actions = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(hdr)
-                    .layout(Layout::right_to_left(egui::Align::Center)),
-            );
-            actions.spacing_mut().item_spacing.x = 4.;
-            if self.media.recover_broken.is_some() {
-                if ghost_action(
-                    &mut actions,
-                    "recover_clear",
-                    tr(ui.ctx(), "Clear"),
-                    !busy,
-                    p,
-                )
-                .clicked()
-                {
-                    clear_broken = true;
-                }
-                if ghost_action(
-                    &mut actions,
-                    "recover_change",
-                    tr(ui.ctx(), "Change"),
-                    !busy,
-                    p,
-                )
-                .clicked()
-                {
-                    pick_broken = true;
-                }
-            } else if ghost_action(
-                &mut actions,
-                "recover_choose",
-                tr(ui.ctx(), "Choose file"),
-                !busy,
-                p,
-            )
-            .clicked()
-            {
-                pick_broken = true;
-            }
-
-            ui.add_space(if compact { 6. } else { 8. });
-            panel_divider(ui, p);
-            ui.add_space(4.);
-            let box_rect = Rect::from_min_max(ui.cursor().min, left_pane.max);
-
-            if let Some(broken) = &self.media.recover_broken.clone() {
-                let inner = box_rect.shrink(if compact { 20. } else { 28. });
-                ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
-                    ui.vertical_centered(|ui| {
-                        ui.spacing_mut().item_spacing.y = 0.;
-                        let pw = (inner.width() * 0.78).clamp(180., 380.);
-                        let ph = (pw * 9.0 / 16.0).min((inner.height() - 120.).max(100.));
-                        let pw = ph * 16.0 / 9.0;
-                        let used_h = ph
-                            + if self.media.recover_outcome.is_some() {
-                                116.
-                            } else {
-                                76.
-                            };
-                        let top_sp = ((inner.height() - used_h) * 0.45).max(0.);
-                        ui.add_space(top_sp);
-
-                        if let Some(outcome) = &self.media.recover_outcome.clone() {
-                            ui.allocate_ui_with_layout(
-                                Vec2::new(pw, ph),
-                                Layout::top_down(egui::Align::Min),
-                                |ui| {
-                                    paint_preview_player(
-                                        ui,
-                                        "recover_out_prev",
-                                        &outcome.output_path,
-                                        outcome.duration_secs,
-                                        &mut self.media,
-                                        allow_thumb,
-                                        p,
-                                    );
-                                },
-                            );
-                            ui.add_space(14.);
-                            ui.label(
-                                RichText::new(tr(ui.ctx(), "Recovered file saved"))
-                                    .font(FontId::new(
-                                        13.5,
-                                        egui::FontFamily::Name(crate::i18n::FAMILY_SEMIBOLD.into()),
-                                    ))
-                                    .color(p.accent_ink),
-                            );
-                            ui.add_space(4.);
-                            let out_name = outcome
-                                .output_path
-                                .file_name()
-                                .unwrap_or_default()
-                                .to_string_lossy();
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(out_name)
-                                        .font(FontId::new(
-                                            13.5,
-                                            egui::FontFamily::Name(
-                                                crate::i18n::FAMILY_SEMIBOLD.into(),
-                                            ),
-                                        ))
-                                        .color(p.text),
-                                )
-                                .wrap(),
-                            );
-                            let mut parts = Vec::new();
-                            if let Some(d) = outcome.duration_secs {
-                                parts.push(format_duration(d));
-                            }
-                            if outcome.video_frames > 0 {
-                                parts.push(format!("{} frames", outcome.video_frames));
-                            }
-                            if !parts.is_empty() {
-                                ui.add_space(3.);
-                                ui.label(RichText::new(parts.join(" · ")).size(12.).color(p.muted));
-                            }
-                            ui.add_space(12.);
-                            if secondary_button(
-                                ui,
-                                tr(ui.ctx(), "Open folder"),
-                                Vec2::new(140., if compact { 28. } else { 32. }),
-                                p,
-                                true,
-                            )
-                            .clicked()
-                            {
-                                open_out = Some(outcome.output_path.clone());
-                            }
-                        } else {
-                            ui.allocate_ui_with_layout(
-                                Vec2::new(pw, ph),
-                                Layout::top_down(egui::Align::Min),
-                                |ui| {
-                                    paint_preview_player(
-                                        ui,
-                                        "recover_broken_prev",
-                                        broken,
-                                        None,
-                                        &mut self.media,
-                                        allow_thumb,
-                                        p,
-                                    );
-                                },
-                            );
-                            ui.add_space(14.);
-                            let name = broken.file_name().unwrap_or_default().to_string_lossy();
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(name)
-                                        .font(FontId::new(
-                                            14.,
-                                            egui::FontFamily::Name(
-                                                crate::i18n::FAMILY_SEMIBOLD.into(),
-                                            ),
-                                        ))
-                                        .color(p.text),
-                                )
-                                .wrap(),
-                            );
-                            if let Some(dir) = broken.parent() {
-                                ui.add_space(4.);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(dir.to_string_lossy())
-                                            .size(11.5)
-                                            .color(p.muted),
-                                    )
-                                    .truncate(),
-                                );
-                            }
-                            if let Some(a) = &self.media.recover_assessment {
-                                ui.add_space(4.);
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{}, {}",
-                                        a.format_label,
-                                        format_bytes(a.size_bytes)
-                                    ))
-                                    .size(12.)
-                                    .color(p.muted),
-                                );
-                            }
-                        }
-                    });
-                });
-            } else {
-                squircle::paint_squircle(
-                    ui.painter(),
-                    box_rect,
-                    12.0,
-                    Color32::TRANSPARENT,
-                    Stroke::new(1.0_f32, p.line.gamma_multiply(0.35)),
-                );
-                let resp = ui.interact(
-                    box_rect,
-                    Id::new("recover_empty_drop"),
-                    if busy { Sense::hover() } else { Sense::click() },
-                );
-                let hov = !busy && resp.hovered();
-                if hov {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    squircle::paint_squircle_filled(
-                        ui.painter(),
-                        box_rect.shrink(1.0),
-                        11.0,
-                        blend(p.text, p.bg, 0.03),
-                    );
-                }
-                let c = box_rect.center();
-                icons::recover_tool(
-                    ui.painter(),
-                    Pos2::new(c.x, c.y - 20.),
-                    if hov { p.accent_ink } else { p.muted },
-                );
-                ui.painter().text(
-                    Pos2::new(c.x, c.y + 6.),
-                    Align2::CENTER_CENTER,
-                    tr(ui.ctx(), "Drop a broken video here"),
-                    FontId::new(
-                        13.5,
-                        egui::FontFamily::Name(crate::i18n::FAMILY_SEMIBOLD.into()),
-                    ),
-                    p.text,
-                );
-                ui.painter().text(
-                    Pos2::new(c.x, c.y + 24.),
-                    Align2::CENTER_CENTER,
-                    tr(ui.ctx(), "or click to browse"),
-                    FontId::proportional(12.),
-                    p.muted,
-                );
-                if !busy && resp.clicked() {
-                    pick_broken = true;
-                }
-            }
-        });
-
-        // --- Right inspector: Recovery ---
-        let assessment_mode = self.media.recover_assessment.as_ref().map(|a| a.mode);
-        let needs_ref = matches!(
-            assessment_mode,
-            Some(
-                media::recover::RecoveryMode::NeedsReferenceMp4
-                    | media::recover::RecoveryMode::NeedsReferenceMkv
-            )
-        );
-        let needs_ff = matches!(
-            assessment_mode,
-            Some(media::recover::RecoveryMode::DirectSalvage)
-        );
-
-        let bottom_h = if self.media.recover_running {
-            if compact { 82. } else { 90. }
-        } else if compact {
-            44.
-        } else {
-            52.
-        };
-        let insp_top = Rect::from_min_max(
-            insp_rect.min,
-            Pos2::new(
-                insp_rect.right(),
-                (insp_rect.bottom() - bottom_h - 4.).max(insp_rect.top()),
-            ),
-        );
-        let insp_bot = Rect::from_min_max(
-            Pos2::new(insp_rect.left(), insp_rect.bottom() - bottom_h),
-            insp_rect.max,
-        );
-        let insp_bot_inner = Rect::from_min_max(
-            insp_bot.min,
-            Pos2::new(
-                (insp_bot.right() - 10.).max(insp_bot.left() + 120.),
-                insp_bot.bottom(),
-            ),
-        );
-
-        ui.scope_builder(egui::UiBuilder::new().max_rect(insp_top), |ui| {
-            ui.set_clip_rect(ui.clip_rect().intersect(insp_top));
-            egui::ScrollArea::vertical()
-                .id_salt("recover_inspector_scroll")
-                .auto_shrink([false, false])
-                .scroll_bar_visibility(
-                    egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
-                )
-                .show(ui, |ui| {
-                    let content_w = (ui.available_width() - 10.).max(120.);
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(content_w, 0.),
-                        Layout::top_down(egui::Align::Min),
-                        |ui| {
-                    ui.spacing_mut().item_spacing.y = 0.;
-                    if needs_ff && self.ffmpeg_inline(ui, p) {
-                        cancel_clicked = true;
-                    }
-
-                    if let (Some(broken), Some(a)) =
-                        (&self.media.recover_broken, &self.media.recover_assessment)
-                    {
-                        ui.label(
-                            RichText::new(tr(ui.ctx(), "Recovery"))
-                                .font(FontId::new(
-                                    14.,
-                                    egui::FontFamily::Name(crate::i18n::FAMILY_HEADING.into()),
-                                ))
-                                .color(p.text),
-                        );
-                        ui.add_space(10.);
-                        match a.mode {
-                            media::recover::RecoveryMode::DirectSalvage => {
-                                accent_note(
-                                    ui,
-                                    p.accent_ink,
-                                    Some(tr(ui.ctx(), "Ready to recover")),
-                                    tr(
-                                        ui.ctx(),
-                                        "No extra clip needed. Ars will rebuild this file into a playable copy.",
-                                    ),
-                                    p,
-                                );
-                            }
-                            media::recover::RecoveryMode::NeedsReferenceMp4
-                            | media::recover::RecoveryMode::NeedsReferenceMkv => {
-                                accent_note(
-                                    ui,
-                                    Color32::from_rgb(242, 158, 152),
-                                    Some(tr(ui.ctx(), "Working clip needed")),
-                                    tr(
-                                        ui.ctx(),
-                                        "Missing file info. Add a working clip from the same camera, phone, or recorder.",
-                                    ),
-                                    p,
-                                );
-                            }
-                        }
-                        ui.add_space(12.);
-                        let out_ext = broken
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .filter(|e| !e.is_empty())
-                            .unwrap_or("mp4");
-                        let stem = broken.file_stem().unwrap_or_default().to_string_lossy();
-                        let predicted_out = format!("{stem} (recovered).{out_ext}");
-                        detail_row(ui, tr(ui.ctx(), "Output"), &predicted_out, p);
-                        detail_row(
-                            ui,
-                            tr(ui.ctx(), "Original"),
-                            tr(ui.ctx(), "Kept untouched"),
-                            p,
-                        );
-                        detail_row(
-                            ui,
-                            tr(ui.ctx(), "Method"),
-                            if needs_ref {
-                                tr(ui.ctx(), "Rebuild using working clip")
-                            } else {
-                                tr(ui.ctx(), "Direct rebuild")
-                            },
-                            p,
-                        );
-
-                        ui.add_space(14.);
-                        panel_divider(ui, p);
-                        ui.add_space(14.);
-
-                        let (hdr_r, _) = ui.allocate_exact_size(
-                            Vec2::new(ui.available_width(), 20.),
-                            Sense::hover(),
-                        );
-                        ui.painter().text(
-                            Pos2::new(hdr_r.left(), hdr_r.center().y),
-                            Align2::LEFT_CENTER,
-                            tr(ui.ctx(), "Working clip"),
-                            FontId::new(
-                                14.,
-                                egui::FontFamily::Name(crate::i18n::FAMILY_HEADING.into()),
-                            ),
-                            p.text,
-                        );
-                        ui.painter().text(
-                            Pos2::new(hdr_r.right(), hdr_r.center().y),
-                            Align2::RIGHT_CENTER,
-                            if needs_ref {
-                                tr(ui.ctx(), "Required")
-                            } else {
-                                tr(ui.ctx(), "Optional")
-                            },
-                            FontId::new(
-                                11.5,
-                                egui::FontFamily::Name(crate::i18n::FAMILY_SEMIBOLD.into()),
-                            ),
-                            if needs_ref { p.accent_ink } else { p.muted },
-                        );
-                        ui.add_space(4.);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(if needs_ref {
-                                    tr(
-                                        ui.ctx(),
-                                        "Pick a playable clip recorded on the same device.",
-                                    )
-                                } else {
-                                    tr(
-                                        ui.ctx(),
-                                        "Only needed if direct recovery misses video info.",
-                                    )
-                                })
-                                .size(11.5)
-                                .color(p.muted),
-                            )
-                            .wrap(),
-                        );
-                        ui.add_space(10.);
-                        let row_h = if compact { 34. } else { 38. };
-                        let w = ui.available_width();
-                        let (rr, _) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::hover());
-                        squircle::paint_squircle(
-                            ui.painter(),
-                            rr,
-                            9.0,
-                            p.input,
-                            Stroke::new(1.0_f32, p.line.gamma_multiply(0.5)),
-                        );
-                        if let Some(rp) = &self.media.recover_reference {
-                            let rm_r = Rect::from_center_size(
-                                Pos2::new(rr.right() - 18., rr.center().y),
-                                Vec2::splat(22.),
-                            );
-                            let rm = ui.interact(
-                                rm_r,
-                                Id::new("recover_ref_clear"),
-                                if busy { Sense::hover() } else { Sense::click() },
-                            );
-                            if !busy && rm.hovered() {
-                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                squircle::paint_squircle_filled(
-                                    ui.painter(),
-                                    rm_r,
-                                    6.0,
-                                    blend(p.text, p.input, 0.08),
-                                );
-                            }
-                            icons::close(
-                                ui.painter(),
-                                rm_r.center(),
-                                4.0,
-                                1.4,
-                                if !busy && rm.hovered() {
-                                    p.text
-                                } else {
-                                    p.muted
-                                },
-                            );
-                            if !busy && rm.clicked() {
-                                clear_ref = true;
-                            }
-                            let clip = Rect::from_min_max(
-                                Pos2::new(rr.left() + 10., rr.top()),
-                                Pos2::new((rm_r.left() - 6.).max(rr.left() + 40.), rr.bottom()),
-                            );
-                            let rname = rp.file_name().unwrap_or_default().to_string_lossy();
-                            ui.painter().with_clip_rect(clip).text(
-                                Pos2::new(rr.left() + 10., rr.center().y),
-                                Align2::LEFT_CENTER,
-                                rname,
-                                FontId::proportional(12.5),
-                                p.text,
-                            );
-                            ui.add_space(8.);
-                            let tw = ui.available_width().max(120.);
-                            let th = (tw * 9.0 / 16.0).min(140.);
-                            let (tr_r, _) =
-                                ui.allocate_exact_size(Vec2::new(tw, th), Sense::hover());
-                            let tex = match self.media.thumbs.get(rp) {
-                                Some(ThumbState::Ready(h)) => Some(h),
-                                _ => None,
-                            };
-                            paint_thumb(ui, tr_r, tex, p, 8.0, false);
-                            if allow_thumb && !self.media.thumbs.contains_key(rp) {
-                                thumb_reqs.push((rp.clone(), None));
-                            }
-                        } else {
-                            let btn_w = 78.;
-                            let btn_h = if compact { 24. } else { 26. };
-                            let btn_r = Rect::from_min_size(
-                                Pos2::new(rr.right() - 6. - btn_w, rr.center().y - btn_h * 0.5),
-                                Vec2::new(btn_w, btn_h),
-                            );
-                            ui.painter().text(
-                                Pos2::new(rr.left() + 10., rr.center().y),
-                                Align2::LEFT_CENTER,
-                                tr(ui.ctx(), "Choose a clip…"),
-                                FontId::proportional(12.),
-                                p.muted,
-                            );
-                            let br = ui.scope_builder(
-                                egui::UiBuilder::new().max_rect(btn_r),
-                                |ui| {
-                                    secondary_button(
-                                        ui,
-                                        tr(ui.ctx(), "Browse"),
-                                        Vec2::new(btn_w, btn_h),
-                                        p,
-                                        !busy,
-                                    )
-                                },
-                            );
-                            if !busy && br.inner.clicked() {
-                                pick_ref = true;
-                            }
-                        }
-                    } else {
-                        let has_footer_note = self.media.recover_error.is_some()
-                            || (!self.media.recover_running && !self.media.recover_status.is_empty());
-                        let rem_h = if has_footer_note {
-                            140.
-                        } else {
-                            (insp_top.bottom() - ui.cursor().top() - 12.).max(140.)
-                        };
-                        inspector_empty_state(
-                            ui,
-                            rem_h,
-                            icons::recover_tool,
-                            tr(ui.ctx(), "Drop a broken video to check what it needs."),
-                            p,
-                        );
-                    }
-
-                    if let Some(err) = &self.media.recover_error {
-                        ui.add_space(12.);
-                        accent_note(ui, Color32::from_rgb(242, 158, 152), None, err, p);
-                    } else if !self.media.recover_running && !self.media.recover_status.is_empty()
-                    {
-                        ui.add_space(10.);
-                        ui.label(
-                            RichText::new(&self.media.recover_status)
-                                .size(12.)
-                                .color(p.muted),
-                        );
-                    }
-                    ui.add_space(12.);
-                        },
-                    );
-                });
-        });
-
-        ui.scope_builder(egui::UiBuilder::new().max_rect(insp_bot_inner), |ui| {
-            ui.painter().rect_filled(insp_bot, 0.0, p.bg);
-            panel_divider(ui, p);
-            if self.media.recover_running {
-                ui.add_space(8.);
-                let frac = self.media.recover_progress.unwrap_or(0.0);
-                let label = if self.media.recover_status.is_empty() {
-                    tr(ui.ctx(), "Working…").to_owned()
-                } else {
-                    self.media.recover_status.clone()
-                };
-                media_progress_bar(ui, &label, frac, None, p);
-            }
-            let btn_h = if compact { 32. } else { 36. };
-            let btn_y = insp_bot.bottom() - btn_h;
-            let btn_rect = Rect::from_min_size(
-                Pos2::new(insp_bot_inner.left(), btn_y),
-                Vec2::new(insp_bot_inner.width(), btn_h),
-            );
-            ui.scope_builder(egui::UiBuilder::new().max_rect(btn_rect), |ui| {
-                if self.media.recover_running {
-                    if danger_button(
-                        ui,
-                        tr(ui.ctx(), "Cancel"),
-                        Vec2::new(btn_rect.width(), btn_h),
-                        true,
-                    )
-                    .clicked()
-                    {
-                        cancel_clicked = true;
-                    }
-                } else {
-                    let enabled = !busy
-                        && self.media.recover_broken.is_some()
-                        && (!needs_ref || self.media.recover_reference.is_some())
-                        && (!needs_ff || has_ff);
-                    if primary_button(
-                        ui,
-                        tr(ui.ctx(), "Recover video"),
-                        Vec2::new(btn_rect.width(), btn_h),
-                        p,
-                        enabled,
-                    )
-                    .clicked()
-                        && enabled
-                    {
-                        start_recover = true;
-                    }
-                }
-            });
-        });
-
-        self.media
-            .request_thumbs_batch(thumb_reqs, allow_thumb, ui.ctx());
-        if cancel_clicked {
-            self.cancel_media_job();
-        }
-        if clear_broken {
-            self.media.recover_broken = None;
-            self.media.recover_assessment = None;
-            self.media.recover_outcome = None;
-            self.media.recover_error = None;
-            self.media.recover_status.clear();
-        }
-        if clear_ref {
-            self.media.recover_reference = None;
-        }
-        if pick_broken && let Some(file) = rfd::FileDialog::new().pick_file() {
-            self.set_recover_broken(file, ui.ctx());
-        }
-        if pick_ref && let Some(file) = rfd::FileDialog::new().pick_file() {
-            self.media.recover_reference = Some(file);
-            self.media.recover_error = None;
-        }
-        if start_recover {
-            self.start_recover_video(ui.ctx());
-        }
-        if let Some(out) = open_out {
-            open_containing_folder(&out);
-        }
-    }
-
-    pub(super) fn tracks_ui(&mut self, ui: &mut Ui) {
-        let p = self.palette();
-        let compact = is_compact_ui(ui.ctx());
-        let avail = ui.available_size();
-        let origin = ui.cursor().min;
-        let busy = self.media.is_busy();
-        let has_ff = self.media.ffmpeg_paths.is_some();
-
-        let (list_pane, insp_rect) = split_media_panes(
-            ui,
-            "tracks_split",
-            avail,
-            origin,
-            compact,
-            &mut self.media.inspector_width,
-            p,
-        );
-
-        let allow_thumb = self.smoke.is_none();
-        let mut thumb_reqs: Vec<(PathBuf, Option<f64>)> = Vec::new();
-        let mut pick_files = false;
-        let mut pick_folder = false;
-        let mut clear_all = false;
-        let mut remove_idx = None;
-        let mut select_idx = None;
-        let mut add_ext_sub_for = None;
-        let mut extract_for = None;
-        let mut start_apply = false;
-        let mut cancel_clicked = false;
-        let mut batch_changed = false;
-
-        // --- Left pane: Videos ---
-        ui.scope_builder(egui::UiBuilder::new().max_rect(list_pane), |ui| {
-            let hdr_h = if compact { 28. } else { 32. };
-            let (hdr, _) =
-                ui.allocate_exact_size(Vec2::new(list_pane.width(), hdr_h), Sense::hover());
-            let title_g = ui.painter().layout_no_wrap(
-                tr(ui.ctx(), "Videos").into(),
-                FontId::new(
-                    if compact { 16. } else { 17. },
-                    egui::FontFamily::Name(crate::i18n::FAMILY_HEADING.into()),
-                ),
-                p.text,
-            );
-            let title_w = title_g.size().x;
-            ui.painter().galley(
-                Pos2::new(hdr.left(), hdr.center().y - title_g.size().y * 0.5),
-                title_g,
-                p.text,
-            );
-            let n = self.media.tracks_items.len();
-            let count_txt = if n == 1 {
-                format!("1 {}", tr(ui.ctx(), "file"))
-            } else {
-                format!("{n} {}", tr(ui.ctx(), "files"))
-            };
-            ui.painter().text(
-                Pos2::new(hdr.left() + title_w + 10., hdr.center().y + 1.),
-                Align2::LEFT_CENTER,
-                count_txt,
-                FontId::proportional(12.),
-                p.muted,
-            );
-            let mut actions = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(hdr)
-                    .layout(Layout::right_to_left(egui::Align::Center)),
-            );
-            actions.spacing_mut().item_spacing.x = 4.;
-            if !self.media.tracks_items.is_empty()
-                && ghost_action(
-                    &mut actions,
-                    "tracks_clear",
-                    tr(ui.ctx(), "Clear"),
-                    !busy,
-                    p,
-                )
-                .clicked()
-            {
-                clear_all = true;
-            }
-            if ghost_action(
-                &mut actions,
-                "tracks_add_folder",
-                tr(ui.ctx(), "+ Folder"),
-                !busy,
-                p,
-            )
-            .clicked()
-            {
-                pick_folder = true;
-            }
-            if ghost_action(
-                &mut actions,
-                "tracks_add_files",
-                tr(ui.ctx(), "+ Files"),
-                !busy,
-                p,
-            )
-            .clicked()
-            {
-                pick_files = true;
-            }
-
-            ui.add_space(if compact { 6. } else { 8. });
-            panel_divider(ui, p);
-            ui.add_space(4.);
-            let list_rect = Rect::from_min_max(ui.cursor().min, list_pane.max);
-
-            if self.media.tracks_items.is_empty() {
-                squircle::paint_squircle(
-                    ui.painter(),
-                    list_rect,
-                    12.0,
-                    Color32::TRANSPARENT,
-                    Stroke::new(1.0_f32, p.line.gamma_multiply(0.35)),
-                );
-                let resp = ui.interact(
-                    list_rect,
-                    Id::new("tracks_empty_drop"),
-                    if busy { Sense::hover() } else { Sense::click() },
-                );
-                let hov = !busy && resp.hovered();
-                if hov {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    squircle::paint_squircle_filled(
-                        ui.painter(),
-                        list_rect.shrink(1.0),
-                        11.0,
-                        blend(p.text, p.bg, 0.03),
-                    );
-                }
-                let c = list_rect.center();
-                icons::tracks_tool(
-                    ui.painter(),
-                    Pos2::new(c.x, c.y - 20.),
-                    if hov { p.accent_ink } else { p.muted },
-                );
-                ui.painter().text(
-                    Pos2::new(c.x, c.y + 6.),
-                    Align2::CENTER_CENTER,
-                    tr(ui.ctx(), "Drop video files here"),
-                    FontId::new(
-                        13.5,
-                        egui::FontFamily::Name(crate::i18n::FAMILY_SEMIBOLD.into()),
-                    ),
-                    p.text,
-                );
-                ui.painter().text(
-                    Pos2::new(c.x, c.y + 24.),
-                    Align2::CENTER_CENTER,
-                    tr(ui.ctx(), "or click to browse"),
-                    FontId::proportional(12.),
-                    p.muted,
-                );
-                if !busy && resp.clicked() {
-                    pick_files = true;
-                }
-            } else {
-                let selected = self.media.tracks_selected;
-                let inner = list_rect.shrink2(Vec2::new(4., 4.));
-                let row_h = if compact { 48. } else { 54. };
-                let thumb_w = if compact { 48. } else { 56. };
-                let thumb_h = if compact { 27. } else { 32. };
-                let row_count = self.media.tracks_items.len();
-                ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
-                    ui.spacing_mut().item_spacing.y = 2.;
-                    egui::ScrollArea::vertical()
-                        .id_salt("tracks_queue_scroll")
-                        .auto_shrink([false, false])
-                        .scroll_bar_visibility(
-                            egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
-                        )
-                        .show_rows(ui, row_h, row_count, |ui, range| {
-                            let rw = (ui.available_width() - 10.).max(120.);
-                            for i in range {
-                                let item = &self.media.tracks_items[i];
-                                let is_sel = selected == Some(i);
-                                let (row_rect, resp) =
-                                    ui.allocate_exact_size(Vec2::new(rw, row_h), Sense::click());
-                                let hov = resp.hovered();
-                                if hov {
-                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                }
-                                if is_sel {
-                                    squircle::paint_squircle_filled(
-                                        ui.painter(),
-                                        row_rect,
-                                        8.0,
-                                        p.button,
-                                    );
-                                    let pill = Rect::from_center_size(
-                                        Pos2::new(row_rect.left() + 4.5, row_rect.center().y),
-                                        Vec2::new(3.0, 20.0),
-                                    );
-                                    ui.painter().rect_filled(pill, 1.5, p.accent_control);
-                                } else if hov {
-                                    squircle::paint_squircle_filled(
-                                        ui.painter(),
-                                        row_rect,
-                                        8.0,
-                                        blend(p.text, p.input, 0.04),
-                                    );
-                                }
-                                if resp.clicked() {
-                                    select_idx = Some(i);
-                                }
-                                let thumb_rect = Rect::from_center_size(
-                                    Pos2::new(
-                                        row_rect.left() + 12. + thumb_w * 0.5,
-                                        row_rect.center().y,
-                                    ),
-                                    Vec2::new(thumb_w, thumb_h),
-                                );
-                                let tex = match self.media.thumbs.get(&item.path) {
-                                    Some(ThumbState::Ready(h)) => Some(h),
-                                    _ => None,
-                                };
-                                paint_thumb(ui, thumb_rect, tex, p, 5.0, true);
-                                if allow_thumb
-                                    && ui.clip_rect().intersects(row_rect)
-                                    && !self.media.thumbs.contains_key(&item.path)
-                                {
-                                    thumb_reqs.push((
-                                        item.path.clone(),
-                                        item.probe.as_ref().and_then(|pr| pr.duration_secs),
-                                    ));
-                                }
-
-                                let rm_r = Rect::from_center_size(
-                                    Pos2::new(row_rect.right() - 18., row_rect.center().y),
-                                    Vec2::splat(22.),
-                                );
-                                let rm = ui.interact(
-                                    rm_r,
-                                    Id::new(("tracks_rm", i)),
-                                    if busy { Sense::hover() } else { Sense::click() },
-                                );
-                                if !busy && rm.hovered() {
-                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                    squircle::paint_squircle_filled(
-                                        ui.painter(),
-                                        rm_r,
-                                        6.0,
-                                        blend(p.text, p.input, 0.08),
-                                    );
-                                }
-                                icons::close(
-                                    ui.painter(),
-                                    rm_r.center(),
-                                    4.0,
-                                    1.4,
-                                    if !busy && rm.hovered() {
-                                        p.text
-                                    } else {
-                                        p.muted.gamma_multiply(0.75)
-                                    },
-                                );
-                                if !busy && rm.clicked() {
-                                    remove_idx = Some(i);
-                                }
-
-                                let (badge_text, badge_color) = if let Some(frac) = item.progress {
-                                    (format!("{}%", (frac * 100.0).round() as u32), p.accent_ink)
-                                } else if item.done {
-                                    (tr(ui.ctx(), "Done").to_owned(), p.accent_ink)
-                                } else if item.failed {
-                                    (
-                                        tr(ui.ctx(), "Error").to_owned(),
-                                        Color32::from_rgb(242, 158, 152),
-                                    )
-                                } else if item.probe.is_none() && self.media.tracks_probing {
-                                    (tr(ui.ctx(), "Checking…").to_owned(), p.muted)
-                                } else {
-                                    (String::new(), p.muted)
-                                };
-                                let badge_w = if badge_text.is_empty() {
-                                    0.
-                                } else {
-                                    let bg = ui.painter().layout_no_wrap(
-                                        badge_text.clone(),
-                                        FontId::new(
-                                            11.5,
-                                            egui::FontFamily::Name(
-                                                crate::i18n::FAMILY_SEMIBOLD.into(),
-                                            ),
-                                        ),
-                                        badge_color,
-                                    );
-                                    let w = bg.size().x + 8.;
-                                    ui.painter().galley(
-                                        Pos2::new(
-                                            rm_r.left() - 8. - bg.size().x,
-                                            row_rect.center().y - bg.size().y * 0.5,
-                                        ),
-                                        bg,
-                                        badge_color,
-                                    );
-                                    w
-                                };
-
-                                let text_left = thumb_rect.right() + 10.;
-                                let max_text_w = (rm_r.left() - 12. - badge_w - text_left).max(40.);
-                                let name =
-                                    item.path.file_name().unwrap_or_default().to_string_lossy();
-                                paint_truncated_text(
-                                    ui.painter(),
-                                    Pos2::new(text_left, row_rect.center().y - 8.),
-                                    max_text_w,
-                                    &name,
-                                    FontId::new(
-                                        12.5,
-                                        egui::FontFamily::Name(crate::i18n::FAMILY_SEMIBOLD.into()),
-                                    ),
-                                    p.text,
-                                );
-                                let sub_line = if item.probe.is_some() {
-                                    let a_n = item.audio.iter().filter(|t| t.keep).count();
-                                    let s_n = item.subtitles.iter().filter(|t| t.keep).count()
-                                        + item.external_subs.len();
-                                    format!(
-                                        "{a_n} {} · {s_n} {}",
-                                        tr(ui.ctx(), "audio"),
-                                        if s_n == 1 {
-                                            tr(ui.ctx(), "sub")
-                                        } else {
-                                            tr(ui.ctx(), "subs")
-                                        }
-                                    )
-                                } else if item.probe_error.is_some() {
-                                    tr(ui.ctx(), "Could not read video").to_owned()
-                                } else {
-                                    tr(ui.ctx(), "Waiting…").to_owned()
-                                };
-                                paint_truncated_text(
-                                    ui.painter(),
-                                    Pos2::new(text_left, row_rect.center().y + 9.),
-                                    max_text_w,
-                                    &sub_line,
-                                    FontId::proportional(11.5),
-                                    p.muted,
-                                );
-                            }
-                        });
-                });
-            }
-        });
-
-        // --- Right inspector ---
-        let show_tabs = self.media.tracks_items.len() > 1;
-        if !show_tabs {
-            self.media.tracks_batch_tab = false;
-        }
-        let bottom_h = if self.media.tracks_running {
-            if compact { 82. } else { 90. }
-        } else if compact {
-            100.
-        } else {
-            114.
-        };
-        let insp_top = Rect::from_min_max(
-            insp_rect.min,
-            Pos2::new(
-                insp_rect.right(),
-                (insp_rect.bottom() - bottom_h - 4.).max(insp_rect.top()),
-            ),
-        );
-        let insp_bot = Rect::from_min_max(
-            Pos2::new(insp_rect.left(), insp_rect.bottom() - bottom_h),
-            insp_rect.max,
-        );
-        let insp_bot_inner = Rect::from_min_max(
-            insp_bot.min,
-            Pos2::new(
-                (insp_bot.right() - 10.).max(insp_bot.left() + 120.),
-                insp_bot.bottom(),
-            ),
-        );
-
-        ui.scope_builder(egui::UiBuilder::new().max_rect(insp_top), |ui| {
-            ui.set_clip_rect(ui.clip_rect().intersect(insp_top));
-            egui::ScrollArea::vertical()
-                .id_salt("tracks_inspector_scroll")
-                .auto_shrink([false, false])
-                .scroll_bar_visibility(
-                    egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
-                )
-                .show(ui, |ui| {
-                    let content_w = (ui.available_width() - 10.).max(120.);
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(content_w, 0.),
-                        Layout::top_down(egui::Align::Min),
-                        |ui| {
-                    ui.spacing_mut().item_spacing.y = 0.;
-                    if self.ffmpeg_inline(ui, p) {
-                        cancel_clicked = true;
-                    }
-
-                    if show_tabs {
-                        paint_scope_tabs(
-                            ui,
-                            "tracks_tab",
-                            &mut self.media.tracks_batch_tab,
-                            compact,
-                            p,
-                        );
-                    }
-
-                    if self.media.tracks_batch_tab {
-                        // --- All files rules ---
-                        let ctx_copy = ui.ctx().clone();
-                        let lang_options = |include_none: bool| -> Vec<(Option<String>, String)> {
-                            let mut opts = vec![(None, tr(&ctx_copy, "Leave as is").to_owned())];
-                            if include_none {
-                                opts.push((
-                                    Some("none".into()),
-                                    tr(&ctx_copy, "No default").to_owned(),
-                                ));
-                            }
-                            for (code, name) in media::tracks::COMMON_LANGUAGES {
-                                opts.push((Some(code.into()), tr(&ctx_copy, name).to_owned()));
-                            }
-                            opts
-                        };
-                        let filter_opts = [
-                            (media::tracks::TrackFilter::KeepAll, tr(ui.ctx(), "Keep all")),
-                            (
-                                media::tracks::TrackFilter::KeepPreferredOnly,
-                                tr(ui.ctx(), "Preferred only"),
-                            ),
-                            (
-                                media::tracks::TrackFilter::RemoveAll,
-                                tr(ui.ctx(), "Remove all"),
-                            ),
-                        ];
-                        let meta_opts = [
-                            (media::tracks::MetadataStrip::Keep, tr(ui.ctx(), "Keep as is")),
-                            (
-                                media::tracks::MetadataStrip::CleanTags,
-                                tr(ui.ctx(), "Clear track titles"),
-                            ),
-                            (
-                                media::tracks::MetadataStrip::StripAll,
-                                tr(ui.ctx(), "Remove all tags & chapters"),
-                            ),
-                        ];
-                        let heading_font = FontId::new(
-                            14.,
-                            egui::FontFamily::Name(crate::i18n::FAMILY_HEADING.into()),
-                        );
-
-                        // Audio section
-                        ui.label(
-                            RichText::new(tr(ui.ctx(), "Audio"))
-                                .font(heading_font.clone())
-                                .color(p.text),
-                        );
-                        ui.add_space(6.);
-                        let cur_af = filter_opts
-                            .iter()
-                            .find(|(k, _)| *k == self.media.tracks_batch.audio_filter)
-                            .map(|(_, l)| *l)
-                            .unwrap_or("Keep all");
-                        if let Some(val) = inline_dropdown_row(
-                            ui,
-                            "tracks_batch_audio_filter",
-                            tr(ui.ctx(), "Tracks"),
-                            None,
-                            cur_af,
-                            &filter_opts,
-                            &self.media.tracks_batch.audio_filter,
-                            !busy,
-                            p,
-                        ) {
-                            self.media.tracks_batch.audio_filter = val;
-                            batch_changed = true;
-                        }
-                        ui.add_space(4.);
-                        let audio_langs = lang_options(false);
-                        let audio_lang_pairs: Vec<(Option<String>, &str)> = audio_langs
-                            .iter()
-                            .map(|(k, l)| (k.clone(), l.as_str()))
-                            .collect();
-                        let cur_a_label = audio_langs
-                            .iter()
-                            .find(|(k, _)| k == &self.media.tracks_batch.preferred_audio_lang)
-                            .map(|(_, l)| l.as_str())
-                            .unwrap_or("Leave as is");
-                        let audio_active =
-                            self.media.tracks_batch.audio_filter != media::tracks::TrackFilter::RemoveAll;
-                        if let Some(val) = inline_dropdown_row(
-                            ui,
-                            "tracks_batch_audio_lang",
-                            tr(ui.ctx(), "Default language"),
-                            None,
-                            cur_a_label,
-                            &audio_lang_pairs,
-                            &self.media.tracks_batch.preferred_audio_lang,
-                            !busy && audio_active,
-                            p,
-                        ) {
-                            self.media.tracks_batch.preferred_audio_lang = val;
-                            batch_changed = true;
-                        }
-
-                        ui.add_space(12.);
-                        panel_divider(ui, p);
-                        ui.add_space(12.);
-
-                        // Subtitles section
-                        ui.label(
-                            RichText::new(tr(ui.ctx(), "Subtitles"))
-                                .font(heading_font)
-                                .color(p.text),
-                        );
-                        ui.add_space(6.);
-                        let subs_active = self.media.tracks_batch.sub_filter
-                            != media::tracks::TrackFilter::RemoveAll
-                            || self.media.tracks_batch.auto_pair_subs;
-                        let cur_sf = filter_opts
-                            .iter()
-                            .find(|(k, _)| *k == self.media.tracks_batch.sub_filter)
-                            .map(|(_, l)| *l)
-                            .unwrap_or("Keep all");
-                        if let Some(val) = inline_dropdown_row(
-                            ui,
-                            "tracks_batch_sub_filter",
-                            tr(ui.ctx(), "Tracks"),
-                            None,
-                            cur_sf,
-                            &filter_opts,
-                            &self.media.tracks_batch.sub_filter,
-                            !busy,
-                            p,
-                        ) {
-                            self.media.tracks_batch.sub_filter = val;
-                            batch_changed = true;
-                        }
-                        ui.add_space(4.);
-                        let sub_langs = lang_options(true);
-                        let sub_lang_pairs: Vec<(Option<String>, &str)> = sub_langs
-                            .iter()
-                            .map(|(k, l)| (k.clone(), l.as_str()))
-                            .collect();
-                        let cur_s_label = sub_langs
-                            .iter()
-                            .find(|(k, _)| k == &self.media.tracks_batch.preferred_sub_lang)
-                            .map(|(_, l)| l.as_str())
-                            .unwrap_or("Leave as is");
-                        if let Some(val) = inline_dropdown_row(
-                            ui,
-                            "tracks_batch_sub_lang",
-                            tr(ui.ctx(), "Default language"),
-                            None,
-                            cur_s_label,
-                            &sub_lang_pairs,
-                            &self.media.tracks_batch.preferred_sub_lang,
-                            !busy && subs_active,
-                            p,
-                        ) {
-                            self.media.tracks_batch.preferred_sub_lang = val;
-                            batch_changed = true;
-                        }
-                        ui.add_space(8.);
-                        let prev_pair = self.media.tracks_batch.auto_pair_subs;
-                        ui.add_enabled_ui(!busy, |ui| {
-                            toggle_with_caption(
-                                ui,
-                                "Match folder subtitles",
-                                "Adds matching subtitle files next to each video.",
-                                &mut self.media.tracks_batch.auto_pair_subs,
-                                p,
-                            );
-                        });
-                        if self.media.tracks_batch.auto_pair_subs != prev_pair {
-                            batch_changed = true;
-                        }
-                        ui.add_space(6.);
-                        if subtitle_timing_row(
-                            ui,
-                            "tracks_batch_shift",
-                            &mut self.media.tracks_batch.subtitle_shift_ms,
-                            !busy && subs_active,
-                            p,
-                        ) {
-                            batch_changed = true;
-                        }
-                        ui.add_space(6.);
-                        let prev_strip = self.media.tracks_batch.strip_subtitle_styling;
-                        ui.add_enabled_ui(!busy && subs_active, |ui| {
-                            toggle_with_caption(
-                                ui,
-                                "Plain text subtitles",
-                                "Strip custom subtitle fonts and styling.",
-                                &mut self.media.tracks_batch.strip_subtitle_styling,
-                                p,
-                            );
-                        });
-                        if self.media.tracks_batch.strip_subtitle_styling != prev_strip {
-                            batch_changed = true;
-                        }
-
-                        ui.add_space(12.);
-                        panel_divider(ui, p);
-                        ui.add_space(12.);
-
-                        let cur_m = meta_opts
-                            .iter()
-                            .find(|(k, _)| *k == self.media.tracks_batch.metadata_strip)
-                            .map(|(_, l)| *l)
-                            .unwrap_or("Keep as is");
-                        if let Some(val) = inline_dropdown_row(
-                            ui,
-                            "tracks_batch_meta",
-                            tr(ui.ctx(), "Extra file info"),
-                            Some(tr(
-                                ui.ctx(),
-                                metadata_strip_hint(self.media.tracks_batch.metadata_strip),
-                            )),
-                            cur_m,
-                            &meta_opts,
-                            &self.media.tracks_batch.metadata_strip,
-                            !busy,
-                            p,
-                        ) {
-                            self.media.tracks_batch.metadata_strip = val;
-                            batch_changed = true;
-                        }
-                    } else if let Some(idx) = self
-                        .media
-                        .tracks_selected
-                        .filter(|&i| i < self.media.tracks_items.len())
-                    {
-                        // --- This file view ---
-                        let path_clone = self.media.tracks_items[idx].path.clone();
-                        let dur_opt = self.media.tracks_items[idx]
-                            .probe
-                            .as_ref()
-                            .and_then(|pr| pr.duration_secs);
-                        paint_preview_player(
-                            ui,
-                            "tracks_prev",
-                            &path_clone,
-                            dur_opt,
-                            &mut self.media,
-                            allow_thumb,
-                            p,
-                        );
-                        ui.add_space(12.);
-
-                        let item = &mut self.media.tracks_items[idx];
-                        if let Some(err) = &item.probe_error {
-                            accent_note(ui, Color32::from_rgb(242, 158, 152), None, err, p);
-                        } else if item.probe.is_none() {
-                            ui.label(
-                                RichText::new(tr(ui.ctx(), "Reading tracks…"))
-                                    .size(12.5)
-                                    .color(p.muted),
-                            );
-                        } else {
-                            // Audio tracks
-                            let kept_audio = item.audio.iter().filter(|t| t.keep).count();
-                            let (_, toggle_all_audio) = draw_track_section_header(
-                                ui,
-                                ("tracks_audio_hdr", idx),
-                                tr(ui.ctx(), "Audio"),
-                                kept_audio,
-                                item.audio.len(),
-                                !busy,
-                                p,
-                            );
-                            if toggle_all_audio {
-                                let next = kept_audio < item.audio.len();
-                                for t in &mut item.audio {
-                                    t.keep = next;
-                                    if !next {
-                                        t.is_default = false;
-                                    }
-                                }
-                            }
-                            if item.audio.is_empty() {
-                                ui.label(
-                                    RichText::new(tr(ui.ctx(), "No audio in this file."))
-                                        .size(12.)
-                                        .color(p.muted),
-                                );
-                                ui.add_space(2.);
-                            } else {
-                                ui.add_space(5.);
-                                let len = item.audio.len();
-                                let mut swap: Option<(usize, usize)> = None;
-                                let mut make_default: Option<usize> = None;
-                                for (ti, track) in item.audio.iter_mut().enumerate() {
-                                    let lbl = media::tracks::track_label(track, ti);
-                                    let ev = draw_track_row(
-                                        ui,
-                                        ("ta", idx, ti),
-                                        &lbl,
-                                        &mut track.keep,
-                                        track.is_default,
-                                        ti > 0 && len > 1,
-                                        ti + 1 < len && len > 1,
-                                        !busy,
-                                        18.,
-                                        p,
-                                    );
-                                    if !track.keep {
-                                        track.is_default = false;
-                                    }
-                                    if ev.default_clicked {
-                                        make_default = Some(ti);
-                                    }
-                                    if ev.move_up && ti > 0 {
-                                        swap = Some((ti, ti - 1));
-                                    }
-                                    if ev.move_down && ti + 1 < len {
-                                        swap = Some((ti, ti + 1));
-                                    }
-                                    ui.add_space(3.);
-                                }
-                                if let Some(d_idx) = make_default {
-                                    let was_def = item.audio[d_idx].is_default;
-                                    for (ti, t) in item.audio.iter_mut().enumerate() {
-                                        t.is_default = ti == d_idx && !was_def;
-                                    }
-                                    if !was_def {
-                                        item.audio[d_idx].keep = true;
-                                    }
-                                }
-                                if let Some((a, b)) = swap {
-                                    item.audio.swap(a, b);
-                                }
-                            }
-
-                            ui.add_space(12.);
-                            panel_divider(ui, p);
-                            ui.add_space(12.);
-
-                            // Subtitle tracks
-                            let hdr_h = if compact { 24. } else { 26. };
-                            let (sh, _) = ui.allocate_exact_size(
-                                Vec2::new(ui.available_width(), hdr_h),
-                                Sense::hover(),
-                            );
-                            let sub_font = FontId::new(
-                                14.,
-                                egui::FontFamily::Name(crate::i18n::FAMILY_HEADING.into()),
-                            );
-                            let sub_title = tr(ui.ctx(), "Subtitles");
-                            let sub_galley =
-                                ui.painter()
-                                    .layout_no_wrap(sub_title.to_owned(), sub_font, p.text);
-                            ui.painter().galley(
-                                Pos2::new(sh.left(), sh.center().y - sub_galley.size().y * 0.5),
-                                sub_galley,
-                                p.text,
-                            );
-                            let any_sub_kept = item.subtitles.iter().any(|t| t.keep);
-                            let mut s_acts = ui.new_child(
-                                egui::UiBuilder::new()
-                                    .max_rect(sh)
-                                    .layout(Layout::right_to_left(egui::Align::Center)),
-                            );
-                            s_acts.spacing_mut().item_spacing.x = 4.;
-                            if !item.subtitles.is_empty() {
-                                let more_popup_id = Id::new(("tracks_sub_more_popup", idx));
-                                let more_open = egui::Popup::is_id_open(s_acts.ctx(), more_popup_id);
-                                let (more_r, more_resp) = s_acts.allocate_exact_size(
-                                    Vec2::splat(22.),
-                                    if busy { Sense::hover() } else { Sense::click() },
-                                );
-                                let more_resp =
-                                    more_resp.on_hover_text(tr(s_acts.ctx(), "More options"));
-                                let more_hov = !busy && (more_resp.hovered() || more_open);
-                                if more_hov {
-                                    s_acts.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                    squircle::paint_squircle_filled(
-                                        s_acts.painter(),
-                                        more_r,
-                                        6.0,
-                                        blend(p.text, p.bg, 0.08),
-                                    );
-                                }
-                                let dot_col = if busy {
-                                    p.muted.gamma_multiply(0.5)
-                                } else if more_hov {
-                                    p.text
-                                } else {
-                                    p.muted
-                                };
-                                let mc = more_r.center();
-                                for dx in [-4.5_f32, 0.0, 4.5] {
-                                    s_acts.painter().circle_filled(
-                                        Pos2::new(mc.x + dx, mc.y),
-                                        1.4,
-                                        dot_col,
-                                    );
-                                }
-                                if !busy {
-                                    let menu_row = |ui: &mut Ui,
-                                                    id_s: &str,
-                                                    label: &str,
-                                                    enabled: bool|
-                                     -> bool {
-                                        let h = if compact { 26. } else { 28. };
-                                        let (rr, resp) = ui.allocate_exact_size(
-                                            Vec2::new(ui.available_width(), h),
-                                            if enabled {
-                                                Sense::click()
-                                            } else {
-                                                Sense::hover()
-                                            },
-                                        );
-                                        let hov = enabled && resp.hovered();
-                                        if hov {
-                                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                            squircle::paint_squircle_filled(
-                                                ui.painter(),
-                                                rr,
-                                                7.0,
-                                                blend(p.text, p.surface, 0.06),
-                                            );
-                                        }
-                                        ui.painter().text(
-                                            Pos2::new(rr.left() + 10., rr.center().y),
-                                            Align2::LEFT_CENTER,
-                                            label,
-                                            FontId::proportional(12.5),
-                                            if enabled {
-                                                p.text
-                                            } else {
-                                                p.muted.gamma_multiply(0.5)
-                                            },
-                                        );
-                                        let _ = id_s;
-                                        enabled && resp.clicked()
-                                    };
-                                    egui::Popup::menu(&more_resp)
-                                        .id(more_popup_id)
-                                        .close_behavior(
-                                            egui::PopupCloseBehavior::CloseOnClickOutside,
-                                        )
-                                        .frame(
-                                            egui::Frame::new()
-                                                .fill(p.surface)
-                                                .stroke(Stroke::new(1.0_f32, p.line))
-                                                .corner_radius(10)
-                                                .inner_margin(6.),
-                                        )
-                                        .show(|ui| {
-                                            ui.set_width(156.);
-                                            ui.spacing_mut().item_spacing.y = 2.;
-                                            if any_sub_kept
-                                                && menu_row(
-                                                    ui,
-                                                    "sub_extract",
-                                                    tr(ui.ctx(), "Extract subtitles"),
-                                                    !busy && has_ff,
-                                                )
-                                            {
-                                                extract_for = Some(idx);
-                                                ui.close();
-                                            }
-                                            let toggle_lbl = if any_sub_kept {
-                                                tr(ui.ctx(), "Remove all")
-                                            } else {
-                                                tr(ui.ctx(), "Keep all")
-                                            };
-                                            if menu_row(ui, "sub_toggle", toggle_lbl, !busy) {
-                                                let next = !any_sub_kept;
-                                                for t in &mut item.subtitles {
-                                                    t.keep = next;
-                                                    if !next {
-                                                        t.is_default = false;
-                                                    }
-                                                }
-                                                ui.close();
-                                            }
-                                        });
-                                }
-                            }
-                            let (add_r, add_resp) = s_acts.allocate_exact_size(
-                                Vec2::splat(22.),
-                                if busy { Sense::hover() } else { Sense::click() },
-                            );
-                            let add_resp = add_resp.on_hover_text(tr(s_acts.ctx(), "Add subtitle"));
-                            let add_hov = !busy && add_resp.hovered();
-                            if add_hov {
-                                s_acts.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                squircle::paint_squircle_filled(
-                                    s_acts.painter(),
-                                    add_r,
-                                    6.0,
-                                    blend(p.text, p.bg, 0.08),
-                                );
-                            }
-                            icons::plus(
-                                s_acts.painter(),
-                                add_r.center(),
-                                if busy {
-                                    p.muted.gamma_multiply(0.5)
-                                } else if add_hov {
-                                    p.text
-                                } else {
-                                    p.muted
-                                },
-                            );
-                            if !busy && add_resp.clicked() {
-                                add_ext_sub_for = Some(idx);
-                            }
-
-                            let item_ext = item
-                                .path
-                                .extension()
-                                .and_then(|e| e.to_str())
-                                .map(|s| s.to_ascii_lowercase())
-                                .unwrap_or_default();
-                            if matches!(item_ext.as_str(), "mp4" | "mov" | "m4v" | "3gp")
-                                && item
-                                    .subtitles
-                                    .iter()
-                                    .any(|s| s.keep && media::tracks::is_bitmap_subtitle(&s.codec))
-                            {
-                                accent_note(
-                                    ui,
-                                    p.accent_ink,
-                                    None,
-                                    tr(
-                                        ui.ctx(),
-                                        "Picture subtitles cannot be saved in MP4 and will be skipped.",
-                                    ),
-                                    p,
-                                );
-                                ui.add_space(6.);
-                            }
-                            if item.subtitles.is_empty() && item.external_subs.is_empty() {
-                                ui.label(
-                                    RichText::new(tr(ui.ctx(), "No subtitles in this file."))
-                                        .size(12.)
-                                        .color(p.muted),
-                                );
-                                ui.add_space(2.);
-                            } else {
-                                ui.add_space(2.);
-                                let len = item.subtitles.len();
-                                let mut swap: Option<(usize, usize)> = None;
-                                let mut make_default: Option<usize> = None;
-                                for (ti, track) in item.subtitles.iter_mut().enumerate() {
-                                    let lbl = media::tracks::track_label(track, ti);
-                                    let ev = draw_track_row(
-                                        ui,
-                                        ("ts", idx, ti),
-                                        &lbl,
-                                        &mut track.keep,
-                                        track.is_default,
-                                        ti > 0 && len > 1,
-                                        ti + 1 < len && len > 1,
-                                        !busy,
-                                        0.,
-                                        p,
-                                    );
-                                    if !track.keep {
-                                        track.is_default = false;
-                                    }
-                                    if ev.default_clicked {
-                                        make_default = Some(ti);
-                                    }
-                                    if ev.move_up && ti > 0 {
-                                        swap = Some((ti, ti - 1));
-                                    }
-                                    if ev.move_down && ti + 1 < len {
-                                        swap = Some((ti, ti + 1));
-                                    }
-                                    ui.add_space(3.);
-                                }
-                                if let Some(d_idx) = make_default {
-                                    let was_def = item.subtitles[d_idx].is_default;
-                                    for (ti, t) in item.subtitles.iter_mut().enumerate() {
-                                        t.is_default = ti == d_idx && !was_def;
-                                    }
-                                    if !was_def {
-                                        item.subtitles[d_idx].keep = true;
-                                        for s in &mut item.external_subs {
-                                            s.is_default = false;
-                                        }
-                                    }
-                                }
-                                if let Some((a, b)) = swap {
-                                    item.subtitles.swap(a, b);
-                                }
-
-                                let mut rm_ext: Option<usize> = None;
-                                let mut ext_default: Option<usize> = None;
-                                for (ei, es) in item.external_subs.iter().enumerate() {
-                                    let name = es
-                                        .path
-                                        .file_name()
-                                        .unwrap_or_default()
-                                        .to_string_lossy()
-                                        .into_owned();
-                                    let (rr, _) = ui.allocate_exact_size(
-                                        Vec2::new(ui.available_width(), 28.),
-                                        Sense::hover(),
-                                    );
-                                    let rm_r = Rect::from_center_size(
-                                        Pos2::new(rr.right() - 13., rr.center().y),
-                                        Vec2::splat(20.),
-                                    );
-                                    let rm = ui.interact(
-                                        rm_r,
-                                        Id::new(("tracks_ext_rm", idx, ei)),
-                                        if busy { Sense::hover() } else { Sense::click() },
-                                    );
-                                    if !busy && rm.hovered() {
-                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                    }
-                                    icons::close(
-                                        ui.painter(),
-                                        rm_r.center(),
-                                        3.8,
-                                        1.35,
-                                        if !busy && rm.hovered() { p.text } else { p.muted },
-                                    );
-                                    if !busy && rm.clicked() {
-                                        rm_ext = Some(ei);
-                                    }
-                                    let def_r = Rect::from_min_size(
-                                        Pos2::new(rm_r.left() - 60., rr.center().y - 10.),
-                                        Vec2::new(54., 20.),
-                                    );
-                                    if default_pill(
-                                        ui,
-                                        ("tracks_ext_def", idx, ei),
-                                        def_r,
-                                        es.is_default,
-                                        !busy,
-                                        p,
-                                    ) {
-                                        ext_default = Some(ei);
-                                    }
-                                    let text_max_w =
-                                        (def_r.left() - 12. - (rr.left() + 6.)).max(40.);
-                                    let ext_label = format!("+ {name}");
-                                    let ext_trunc = paint_truncated_text(
-                                        ui.painter(),
-                                        Pos2::new(rr.left() + 6., rr.center().y),
-                                        text_max_w,
-                                        &ext_label,
-                                        FontId::proportional(12.),
-                                        p.accent_ink,
-                                    );
-                                    if ext_trunc {
-                                        let lbl_r = Rect::from_min_max(
-                                            rr.min,
-                                            Pos2::new(
-                                                (def_r.left() - 12.).max(rr.left() + 40.),
-                                                rr.bottom(),
-                                            ),
-                                        );
-                                        ui.interact(
-                                            lbl_r,
-                                            Id::new(("tracks_ext_tip", idx, ei)),
-                                            Sense::hover(),
-                                        )
-                                        .on_hover_text(&name);
-                                    }
-                                    ui.add_space(3.);
-                                }
-                                if let Some(ed) = ext_default {
-                                    let was = item.external_subs[ed].is_default;
-                                    for (ei, s) in item.external_subs.iter_mut().enumerate() {
-                                        s.is_default = ei == ed && !was;
-                                    }
-                                    if !was {
-                                        for t in &mut item.subtitles {
-                                            t.is_default = false;
-                                        }
-                                    }
-                                }
-                                if let Some(ri) = rm_ext {
-                                    item.external_subs.remove(ri);
-                                }
-                            }
-                            if let Some(ex_msg) = &item.extract_status {
-                                ui.add_space(6.);
-                                accent_note(ui, p.accent_ink, None, ex_msg, p);
-                            }
-
-                            ui.add_space(12.);
-                            panel_divider(ui, p);
-                            ui.add_space(12.);
-
-                            subtitle_timing_row(
-                                ui,
-                                "tracks_single_shift",
-                                &mut item.subtitle_shift_ms,
-                                !busy,
-                                p,
-                            );
-                            ui.add_space(10.);
-                            ui.add_enabled_ui(!busy, |ui| {
-                                toggle_with_caption(
-                                    ui,
-                                    "Plain text subtitles",
-                                    "Strip custom subtitle fonts and styling.",
-                                    &mut item.strip_subtitle_styling,
-                                    p,
-                                );
-                            });
-                            ui.add_space(14.);
-                            section_caption(ui, tr(ui.ctx(), "Extra file info"), p);
-                            ui.add_space(5.);
-                            let meta_opts = [
-                                (media::tracks::MetadataStrip::Keep, tr(ui.ctx(), "Keep as is")),
-                                (
-                                    media::tracks::MetadataStrip::CleanTags,
-                                    tr(ui.ctx(), "Clear track titles"),
-                                ),
-                                (
-                                    media::tracks::MetadataStrip::StripAll,
-                                    tr(ui.ctx(), "Remove all tags & chapters"),
-                                ),
-                            ];
-                            let cur_m = meta_opts
-                                .iter()
-                                .find(|(k, _)| *k == item.metadata_strip)
-                                .map(|(_, l)| *l)
-                                .unwrap_or("Keep as is");
-                            if let Some(val) = tracks_dropdown(
-                                ui,
-                                "tracks_single_meta",
-                                cur_m,
-                                &meta_opts,
-                                &item.metadata_strip,
-                                !busy,
-                                p,
-                            ) {
-                                item.metadata_strip = val;
-                            }
-                            field_hint(
-                                ui,
-                                tr(ui.ctx(), metadata_strip_hint(item.metadata_strip)),
-                                p,
-                            );
-                        }
-                    } else {
-                        let rem_h = (insp_top.bottom() - ui.cursor().top() - 12.).max(140.);
-                        inspector_empty_state(
-                            ui,
-                            rem_h,
-                            icons::tracks_tool,
-                            tr(ui.ctx(), "Pick a video to manage its audio and subtitles."),
-                            p,
-                        );
-                    }
-                    ui.add_space(12.);
-                        },
-                    );
-                });
-        });
-
-        // --- Docked bottom action bar ---
-        ui.scope_builder(egui::UiBuilder::new().max_rect(insp_bot_inner), |ui| {
-            ui.painter().rect_filled(insp_bot, 0.0, p.bg);
-            panel_divider(ui, p);
-            if self.media.tracks_running {
-                ui.add_space(8.);
-                let total = self.media.tracks_batch_total.max(1);
-                let cur = (self.media.tracks_batch_done + 1).min(total);
-                let active = self
-                    .media
-                    .tracks_active_idx
-                    .and_then(|i| self.media.tracks_items.get(i));
-                let frac = active.and_then(|i| i.progress).unwrap_or(0.0);
-                let spd = active.and_then(|i| i.speed.as_deref());
-                let lbl = format!("{} {cur} / {total}", tr(ui.ctx(), "Saving"));
-                media_progress_bar(ui, &lbl, frac, spd, p);
-                let btn_h = if compact { 32. } else { 36. };
-                let btn_rect = Rect::from_min_size(
-                    Pos2::new(insp_bot_inner.left(), insp_bot_inner.bottom() - btn_h),
-                    Vec2::new(insp_bot_inner.width(), btn_h),
-                );
-                ui.scope_builder(egui::UiBuilder::new().max_rect(btn_rect), |ui| {
-                    if danger_button(
-                        ui,
-                        tr(ui.ctx(), "Cancel"),
-                        Vec2::new(btn_rect.width(), btn_h),
-                        true,
-                    )
-                    .clicked()
-                    {
-                        cancel_clicked = true;
-                    }
-                });
-            } else {
-                ui.add_space(10.);
-                ui.add_enabled_ui(!busy, |ui| {
-                    toggle_with_caption(
-                        ui,
-                        "Replace original",
-                        "Moves original to Recycle Bin after verifying.",
-                        &mut self.media.tracks_replace,
-                        p,
-                    );
-                });
-                let (btn_label, enabled) = if self.media.tracks_batch_tab {
-                    let ready_count = self
-                        .media
-                        .tracks_items
-                        .iter()
-                        .filter(|i| i.probe.is_some())
-                        .count();
-                    let label = if ready_count == 1 {
-                        tr(ui.ctx(), "Apply to 1 file").to_owned()
-                    } else {
-                        format!(
-                            "{} {ready_count} {}",
-                            tr(ui.ctx(), "Apply to"),
-                            tr(ui.ctx(), "files")
-                        )
-                    };
-                    (label, !busy && has_ff && ready_count > 0)
-                } else {
-                    let selected_ready = self
-                        .media
-                        .tracks_selected
-                        .and_then(|i| self.media.tracks_items.get(i))
-                        .is_some_and(|it| it.probe.is_some());
-                    (
-                        tr(ui.ctx(), "Apply to this file").to_owned(),
-                        !busy && has_ff && selected_ready,
-                    )
-                };
-                let btn_h = if compact { 32. } else { 36. };
-                let btn_rect = Rect::from_min_size(
-                    Pos2::new(insp_bot_inner.left(), insp_bot_inner.bottom() - btn_h),
-                    Vec2::new(insp_bot_inner.width(), btn_h),
-                );
-                ui.scope_builder(egui::UiBuilder::new().max_rect(btn_rect), |ui| {
-                    if primary_button(
-                        ui,
-                        &btn_label,
-                        Vec2::new(btn_rect.width(), btn_h),
-                        p,
-                        enabled,
-                    )
-                    .clicked()
-                        && enabled
-                    {
-                        start_apply = true;
-                    }
-                });
-            }
-        });
-
-        self.media
-            .request_thumbs_batch(thumb_reqs, allow_thumb, ui.ctx());
-        if batch_changed {
-            self.apply_tracks_batch_rules();
-        }
-        if cancel_clicked {
-            self.cancel_media_job();
-        }
-        if let Some(i) = select_idx {
-            self.media.tracks_selected = Some(i);
-            self.media.tracks_batch_tab = false;
-        }
-        if let Some(i) = remove_idx
-            && i < self.media.tracks_items.len()
+        while !self.media.is_busy()
+            && let Some(tool) = self.media.waiting_tools.pop()
         {
-            self.media.tracks_items.remove(i);
-            self.media.tracks_selected = if self.media.tracks_items.is_empty() {
-                None
-            } else {
-                Some(i.min(self.media.tracks_items.len() - 1))
-            };
+            match tool {
+                HomeTool::Remux => self.check_waiting_remux(ctx),
+                HomeTool::Diagnose => self.check_waiting_diagnose(ctx),
+                HomeTool::Tracks => self.check_waiting_tracks(ctx),
+                HomeTool::Recover => self.check_waiting_recover(ctx),
+                HomeTool::Rename => {}
+            }
         }
-        if clear_all {
-            self.media.tracks_items.clear();
-            self.media.prune_dir_entries_cache();
-            self.media.tracks_selected = None;
-            self.media.tracks_batch_tab = false;
-            self.media.tracks_status.clear();
-            self.media.clear_thumb_queue();
+        if !self.media.is_busy() {
+            self.media.notice.take_if(|n| n.until_idle);
+            self.pick_up_shared_files(ctx);
         }
-        if pick_files && let Some(files) = rfd::FileDialog::new().pick_files() {
-            self.load_files_for_tracks(files, ui.ctx());
+        if !self.media.is_busy() {
+            self.fetch_missing_ffmpeg(ctx);
         }
-        if pick_folder && let Some(dir) = rfd::FileDialog::new().pick_folder() {
-            self.load_files_for_tracks(vec![dir], ui.ctx());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::media_pages::{already_label, open_error_line, row_status};
+    use super::super::media_parts::{
+        PaneLayout, SHORT_LIST_H, pane_layout, split_media_panes, time_left,
+    };
+    use super::*;
+
+    fn app(name: &str) -> (Context, App, PathBuf) {
+        let root = std::env::temp_dir().join(format!("ars-media-ui-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let ctx = Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = App::new(&cc, Some(root.join("app")));
+        app.media.ffmpeg_checked = true;
+        app.media.ffmpeg_paths = None;
+        (ctx, app, root)
+    }
+
+    fn settle(app: &mut App, ctx: &Context) {
+        for _ in 0..500 {
+            app.poll_media(ctx);
+            if !app.media.is_busy() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        if let Some(idx) = add_ext_sub_for
-            && let Some(files) = rfd::FileDialog::new()
-                .add_filter("Subtitles", &["srt", "ass", "ssa", "vtt"])
-                .pick_files()
-            && let Some(item) = self.media.tracks_items.get_mut(idx)
-        {
-            let mut seen: std::collections::HashSet<String> = item
-                .external_subs
-                .iter()
-                .map(|s| engine::key(&s.path))
-                .collect();
-            for fp in files {
-                let k = engine::key(&fp);
-                if seen.insert(k) {
-                    let lang = fp
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .and_then(|st| st.rsplit('.').next())
-                        .and_then(media::tracks::normalize_lang)
-                        .map(str::to_owned);
-                    item.external_subs.push(media::tracks::ExternalSub {
-                        path: fp,
-                        language: lang,
-                        is_default: false,
-                    });
+        panic!("the job never finished");
+    }
+
+    fn video(name: &str, format_name: &str) -> MediaProbe {
+        MediaProbe {
+            path: PathBuf::from(name),
+            format_name: format_name.into(),
+            duration_secs: Some(10.),
+            size_bytes: 1000,
+            start_time_secs: None,
+            streams: vec![media::StreamInfo {
+                index: 0,
+                kind: media::StreamKind::Video,
+                codec: "h264".into(),
+                language: None,
+                title: None,
+                width: Some(1280),
+                height: Some(720),
+                channels: None,
+                is_attached_pic: false,
+                is_default: true,
+                is_forced: false,
+            }],
+            mp4_faststart: None,
+        }
+    }
+
+    #[test]
+    fn files_already_in_the_chosen_format_are_skipped() {
+        let (ctx, mut app, root) = app("already");
+        for (name, format) in [
+            ("a.mkv", "matroska,webm"),
+            ("b.mp4", "mov,mp4,m4a,3gp"),
+            // Named MP4 but really an MKV, so converting it does something.
+            ("c.mp4", "matroska,webm"),
+        ] {
+            let probe = video(name, format);
+            app.media.remux_items.push(RemuxItem {
+                probe: Some(probe.clone()),
+                ..RemuxItem::new(probe.path, "Ready".into())
+            });
+        }
+        let runnable = |app: &mut App, target| {
+            app.media.remux_target = Some(target);
+            app.media.recompute_remux_plans();
+            let items = app.media.remux_items.iter();
+            items
+                .map(|i| app.media.remux_runnable(i))
+                .collect::<Vec<_>>()
+        };
+        let mp4 = runnable(&mut app, TargetContainer::Mp4);
+        assert_eq!(mp4, [true, false, true]);
+        let mkv = runnable(&mut app, TargetContainer::Mkv);
+        assert_eq!(mkv, [false, true, true]);
+        assert_eq!(already_label(&ctx, TargetContainer::Mkv), "Already MKV");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn long_messages_leave_the_status_column() {
+        let ctx = Context::default();
+        let split = |status, outcome| row_status(&ctx, status, outcome);
+        assert_eq!(split("Ready", None), ("Ready".into(), None));
+        assert_eq!(split("Done", Some("Done")), ("Done".into(), None));
+        assert_eq!(split("", Some("Error")), (String::new(), None));
+        assert_eq!(
+            split("No room left on this drive.", Some("Error")),
+            ("Error".into(), Some("No room left on this drive.".into()))
+        );
+        assert_eq!(
+            open_error_line(&ctx, media::CANNOT_OPEN),
+            "Damaged, can't be opened"
+        );
+    }
+
+    #[test]
+    fn a_short_window_leaves_room_for_the_settings() {
+        let ctx = Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let (app_ctx, app, root) = app("short");
+                drop(app_ctx);
+                let p = app.palette();
+                let avail = Vec2::new(384., 292.);
+                assert!(pane_layout(avail) == PaneLayout::Short);
+                let (list, settings) =
+                    split_media_panes(ui, "test", avail, Pos2::ZERO, true, &mut 0., p);
+                assert_eq!(list.height(), SHORT_LIST_H);
+                assert!(settings.top() >= list.bottom());
+                // The format with its title, and the bar with the button.
+                assert!(settings.height() >= 60. + 58., "{}", settings.height());
+                let _ = std::fs::remove_dir_all(&root);
+            });
+        });
+    }
+
+    #[test]
+    fn files_sent_during_a_job_open_their_tool_and_say_why_nothing_loaded() {
+        let (ctx, mut app, root) = app("busy");
+        let video = root.join("clip.mkv");
+        std::fs::write(&video, b"not really a video").unwrap();
+        app.home_tool = HomeTool::Remux;
+        app.media.remux_running = true;
+
+        app.load_files_for_tracks(vec![video.clone()], &ctx);
+        assert!(app.home_tool == HomeTool::Tracks);
+        assert!(app.media.tracks_items.is_empty());
+        assert!(app.media.notice_for(HomeTool::Tracks).is_some());
+        assert!(app.media.notice_for(HomeTool::Remux).is_none());
+        app.poll_media(&ctx);
+        assert!(app.media.notice_for(HomeTool::Tracks).is_some());
+
+        app.load_files_for_recover(vec![video], &ctx);
+        assert!(app.media.recover_items.is_empty());
+        assert!(app.media.notice_for(HomeTool::Recover).is_some());
+
+        app.media.remux_running = false;
+        app.poll_media(&ctx);
+        assert!(app.media.notice.is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn removing_a_file_keeps_the_open_one_open() {
+        assert_eq!(selected_after_removal(Some(3), 1, 4), Some(2));
+        assert_eq!(selected_after_removal(Some(1), 3, 4), Some(1));
+        assert_eq!(selected_after_removal(Some(2), 2, 2), Some(1));
+        assert_eq!(selected_after_removal(Some(0), 0, 0), None);
+    }
+
+    #[test]
+    fn the_progress_bar_message_and_button_never_touch() {
+        let (ctx, mut app, root) = app("gaps");
+        app.page = Page::Home;
+        app.home_tool = HomeTool::Remux;
+        app.media.remux_running = true;
+        app.media.meter = Some(JobMeter::new(vec![(0, 100)]));
+        let accent = app.palette().accent_control;
+        for (width, height) in [(1080., 740.), (640., 480.)] {
+            for busy_note in [false, true] {
+                app.media.notice = None;
+                if busy_note {
+                    app.refuse_while_busy(HomeTool::Remux, &ctx);
+                }
+                app.media.remux_active_idx = Some(0);
+                if app.media.remux_items.is_empty() {
+                    app.finish_collect_remux(vec![root.join("clip.mkv")], &ctx);
+                    app.media.remux_items[0].progress = Some(0.5);
+                }
+                let mut shapes = Vec::new();
+                for _ in 0..3 {
+                    shapes = ctx
+                        .run(
+                            egui::RawInput {
+                                screen_rect: Some(Rect::from_min_size(
+                                    Pos2::ZERO,
+                                    Vec2::new(width, height),
+                                )),
+                                ..Default::default()
+                            },
+                            |ctx| {
+                                egui::CentralPanel::default().show(ctx, |ui| app.remux_ui(ui));
+                            },
+                        )
+                        .shapes;
+                }
+                let text_rect = |wanted: &str| {
+                    shapes.iter().find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text() == wanted => {
+                            Some(t.visual_bounding_rect())
+                        }
+                        _ => None,
+                    })
+                };
+                let bar = shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::Rect(r) if r.fill == accent && r.rect.height() == 6. => {
+                            Some(r.rect)
+                        }
+                        _ => None,
+                    })
+                    .max_by(|a, b| a.top().total_cmp(&b.top()))
+                    .expect("no progress bar");
+                let button_h = 38.;
+                let button_top = text_rect("Cancel").expect("no button").center().y - button_h / 2.;
+                assert!(button_top - bar.bottom() >= 6., "bar touches the button");
+                let note = text_rect("Wait for the current task to finish first.");
+                assert_eq!(note.is_some(), busy_note);
+                if let Some(note) = note {
+                    assert!(note.top() - bar.bottom() >= 4., "message touches the bar");
+                    assert!(
+                        button_top - note.bottom() >= 6.,
+                        "message touches the button"
+                    );
                 }
             }
         }
-        if let Some(idx) = extract_for {
-            self.start_extract_subs(idx, ui.ctx());
-        }
-        if start_apply {
-            if self.media.tracks_batch_tab {
-                self.start_tracks_jobs(None, ui.ctx());
-            } else {
-                self.start_tracks_jobs(self.media.tracks_selected, ui.ctx());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn shown(ctx: &Context, app: &mut App, events: Vec<egui::Event>) -> Vec<(String, Rect)> {
+        fn texts(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+            match shape {
+                egui::Shape::Vec(all) => all.iter().for_each(|s| texts(s, out)),
+                egui::Shape::Text(t) => {
+                    out.push((t.galley.text().to_owned(), t.visual_bounding_rect()));
+                }
+                _ => {}
             }
         }
-    }
-}
-
-struct TrackRowEvent {
-    default_clicked: bool,
-    move_up: bool,
-    move_down: bool,
-}
-
-fn paint_scope_tabs(ui: &mut Ui, id_prefix: &str, batch_tab: &mut bool, compact: bool, p: Palette) {
-    let tab_h = if compact { 26. } else { 30. };
-    let (bar, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), tab_h), Sense::hover());
-    let tab_font = FontId::new(
-        13.,
-        egui::FontFamily::Name(crate::i18n::FAMILY_SEMIBOLD.into()),
-    );
-    let t1 = tr(ui.ctx(), "This file");
-    let t2 = tr(ui.ctx(), "All files");
-    let w1 = ui
-        .painter()
-        .layout_no_wrap(t1.into(), tab_font.clone(), p.text)
-        .size()
-        .x;
-    let w2 = ui
-        .painter()
-        .layout_no_wrap(t2.into(), tab_font.clone(), p.text)
-        .size()
-        .x;
-    let r1 = Rect::from_min_size(bar.min, Vec2::new(w1, tab_h));
-    let r2 = Rect::from_min_size(Pos2::new(r1.right() + 18., bar.top()), Vec2::new(w2, tab_h));
-    let draw_t = |ui: &mut Ui, r: Rect, id_suffix: &str, txt: &str, active: bool| -> bool {
-        let resp = ui.interact(r, Id::new((id_prefix, id_suffix)), Sense::click());
-        if resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        ui.painter().text(
-            Pos2::new(r.left(), r.center().y),
-            Align2::LEFT_CENTER,
-            txt,
-            tab_font.clone(),
-            if active || resp.hovered() {
-                p.text
-            } else {
-                p.muted
-            },
-        );
-        if active {
-            ui.painter().rect_filled(
-                Rect::from_min_max(
-                    Pos2::new(r.left(), r.bottom() - 2.),
-                    Pos2::new(r.right(), r.bottom()),
-                ),
-                1.0,
-                p.accent_control,
-            );
-        }
-        resp.clicked()
-    };
-    if draw_t(ui, r1, "single", t1, !*batch_tab) {
-        *batch_tab = false;
-    }
-    if draw_t(ui, r2, "batch", t2, *batch_tab) {
-        *batch_tab = true;
-    }
-    ui.add_space(4.);
-    panel_divider(ui, p);
-    ui.add_space(12.);
-}
-
-fn section_caption(ui: &mut Ui, text: &str, p: Palette) {
-    ui.label(
-        RichText::new(text)
-            .font(FontId::new(
-                12.,
-                egui::FontFamily::Name(crate::i18n::FAMILY_SEMIBOLD.into()),
-            ))
-            .color(p.muted),
-    );
-}
-
-fn draw_chevron_up(painter: &egui::Painter, c: Pos2, color: Color32) {
-    let pts = vec![
-        c + Vec2::new(-3.2, 1.4),
-        c + Vec2::new(0.0, -1.8),
-        c + Vec2::new(3.2, 1.4),
-    ];
-    painter.add(egui::Shape::line(pts, Stroke::new(1.4_f32, color)));
-}
-
-fn draw_chevron_down_small(painter: &egui::Painter, c: Pos2, color: Color32) {
-    let pts = vec![
-        c + Vec2::new(-3.2, -1.4),
-        c + Vec2::new(0.0, 1.8),
-        c + Vec2::new(3.2, -1.4),
-    ];
-    painter.add(egui::Shape::line(pts, Stroke::new(1.4_f32, color)));
-}
-
-fn default_pill(
-    ui: &mut Ui,
-    id: impl std::hash::Hash,
-    rect: Rect,
-    is_default: bool,
-    enabled: bool,
-    p: Palette,
-) -> bool {
-    let resp = ui.interact(
-        rect,
-        Id::new(id),
-        if enabled {
-            Sense::click()
-        } else {
-            Sense::hover()
-        },
-    );
-    let hov = enabled && resp.hovered();
-    if hov {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    let fill = if is_default {
-        blend(p.accent_fill, p.button, 0.45)
-    } else if hov {
-        blend(p.text, p.button, 0.08)
-    } else {
-        p.button
-    };
-    let border = if is_default {
-        p.accent_ink
-    } else if hov {
-        p.line
-    } else {
-        p.line.gamma_multiply(0.45)
-    };
-    squircle::paint_squircle(ui.painter(), rect, 6.0, fill, Stroke::new(1.0_f32, border));
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        tr(ui.ctx(), "Default"),
-        FontId::new(
-            10.5,
-            egui::FontFamily::Name(crate::i18n::FAMILY_SEMIBOLD.into()),
-        ),
-        if is_default {
-            p.accent_ink
-        } else if enabled {
-            p.muted
-        } else {
-            p.muted.gamma_multiply(0.5)
-        },
-    );
-    enabled && resp.clicked()
-}
-
-fn metadata_strip_hint(mode: media::tracks::MetadataStrip) -> &'static str {
-    match mode {
-        media::tracks::MetadataStrip::Keep => "Keeps all titles, tags, and chapters.",
-        media::tracks::MetadataStrip::CleanTags => "Clears track titles and uploader tags.",
-        media::tracks::MetadataStrip::StripAll => "Removes all metadata tags and chapters.",
-    }
-}
-
-fn draw_track_section_header(
-    ui: &mut Ui,
-    id_salt: impl std::hash::Hash,
-    title: &str,
-    kept_count: usize,
-    total_count: usize,
-    enabled: bool,
-    p: Palette,
-) -> (Rect, bool) {
-    let hdr_h = if is_compact_ui(ui.ctx()) { 24. } else { 26. };
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), hdr_h), Sense::hover());
-    let title_font = FontId::new(
-        14.,
-        egui::FontFamily::Name(crate::i18n::FAMILY_HEADING.into()),
-    );
-    let mut toggled = false;
-    let title_x = if total_count > 0 {
-        let cb_rect = Rect::from_center_size(
-            Pos2::new(rect.left() + 8., rect.center().y),
-            Vec2::splat(16.),
-        );
-        let all_kept = kept_count == total_count;
-        let partial = kept_count > 0 && !all_kept;
-        let tip = if all_kept {
-            tr(ui.ctx(), "Remove all")
-        } else {
-            tr(ui.ctx(), "Keep all")
-        };
-        let cb_resp = ui
-            .interact(
-                cb_rect.expand(4.),
-                Id::new(id_salt),
-                if enabled {
-                    Sense::click()
-                } else {
-                    Sense::hover()
-                },
-            )
-            .on_hover_text(tip);
-        if enabled && cb_resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        if enabled && cb_resp.clicked() {
-            toggled = true;
-        }
-        let filled = all_kept || partial;
-        squircle::paint_squircle(
-            ui.painter(),
-            cb_rect,
-            4.5,
-            if filled { p.accent_control } else { p.input },
-            Stroke::new(1.0_f32, if filled { p.accent_control } else { p.line }),
-        );
-        if all_kept {
-            icons::checkbox_mark(ui.painter(), cb_rect, p.on_control);
-        } else if partial {
-            let cy = cb_rect.center().y;
-            let cx = cb_rect.center().x;
-            ui.painter().line_segment(
-                [Pos2::new(cx - 3.5, cy), Pos2::new(cx + 3.5, cy)],
-                Stroke::new(1.8_f32, p.on_control),
-            );
-        }
-        rect.left() + 24.
-    } else {
-        rect.left()
-    };
-    ui.painter().text(
-        Pos2::new(title_x, rect.center().y),
-        Align2::LEFT_CENTER,
-        title,
-        title_font,
-        p.text,
-    );
-    (rect, toggled)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_track_row(
-    ui: &mut Ui,
-    id: impl std::hash::Hash + Copy,
-    label: &str,
-    keep: &mut bool,
-    is_default: bool,
-    can_up: bool,
-    can_down: bool,
-    enabled: bool,
-    indent: f32,
-    p: Palette,
-) -> TrackRowEvent {
-    let row_h = 30.;
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::hover());
-    let row_rect = Rect::from_min_max(Pos2::new(rect.left() + indent, rect.top()), rect.max);
-    squircle::paint_squircle_filled(ui.painter(), row_rect, 7.0, blend(p.input, p.bg, 0.35));
-
-    let cb_rect = Rect::from_center_size(
-        Pos2::new(row_rect.left() + 13., row_rect.center().y),
-        Vec2::splat(13.),
-    );
-    let cb_resp = ui.interact(
-        cb_rect.expand(4.),
-        Id::new((id, "cb")),
-        if enabled {
-            Sense::click()
-        } else {
-            Sense::hover()
-        },
-    );
-    if enabled && cb_resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    if enabled && cb_resp.clicked() {
-        *keep = !*keep;
-    }
-    squircle::paint_squircle(
-        ui.painter(),
-        cb_rect,
-        3.5,
-        if *keep { p.accent_control } else { p.input },
-        Stroke::new(1.0_f32, if *keep { p.accent_control } else { p.line }),
-    );
-    if *keep {
-        icons::checkbox_mark(ui.painter(), cb_rect, p.on_control);
-    }
-
-    let mut right_x = row_rect.right() - 4.;
-    let mut move_down = false;
-    let mut move_up = false;
-    if can_up || can_down {
-        let down_r = Rect::from_center_size(
-            Pos2::new(right_x - 9., row_rect.center().y),
-            Vec2::new(18., 22.),
-        );
-        let dr = ui.interact(
-            down_r,
-            Id::new((id, "dn")),
-            if enabled && can_down {
-                Sense::click()
-            } else {
-                Sense::hover()
-            },
-        );
-        if enabled && can_down && dr.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        draw_chevron_down_small(
-            ui.painter(),
-            down_r.center(),
-            if enabled && can_down {
-                if dr.hovered() { p.text } else { p.muted }
-            } else {
-                p.muted.gamma_multiply(0.28)
-            },
-        );
-        move_down = enabled && can_down && dr.clicked();
-        right_x -= 20.;
-
-        let up_r = Rect::from_center_size(
-            Pos2::new(right_x - 9., row_rect.center().y),
-            Vec2::new(18., 22.),
-        );
-        let ur = ui.interact(
-            up_r,
-            Id::new((id, "up")),
-            if enabled && can_up {
-                Sense::click()
-            } else {
-                Sense::hover()
-            },
-        );
-        if enabled && can_up && ur.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        draw_chevron_up(
-            ui.painter(),
-            up_r.center(),
-            if enabled && can_up {
-                if ur.hovered() { p.text } else { p.muted }
-            } else {
-                p.muted.gamma_multiply(0.28)
-            },
-        );
-        move_up = enabled && can_up && ur.clicked();
-        right_x -= 22.;
-    }
-
-    let def_r = Rect::from_min_size(
-        Pos2::new(right_x - 54., row_rect.center().y - 10.),
-        Vec2::new(54., 20.),
-    );
-    let default_clicked = default_pill(ui, (id, "def"), def_r, is_default, enabled, p);
-
-    let text_left = row_rect.left() + 27.;
-    let text_max_w = (def_r.left() - 12. - text_left).max(30.);
-    let truncated = paint_truncated_text(
-        ui.painter(),
-        Pos2::new(text_left, row_rect.center().y),
-        text_max_w,
-        label,
-        FontId::proportional(12.2),
-        if *keep { p.text } else { p.muted },
-    );
-    if truncated {
-        let lbl_rect = Rect::from_min_max(
-            Pos2::new(text_left, row_rect.top()),
-            Pos2::new((def_r.left() - 12.).max(text_left + 30.), row_rect.bottom()),
-        );
-        ui.interact(lbl_rect, Id::new((id, "tip")), Sense::hover())
-            .on_hover_text(label);
-    }
-
-    TrackRowEvent {
-        default_clicked,
-        move_up,
-        move_down,
-    }
-}
-
-fn subtitle_timing_row(
-    ui: &mut Ui,
-    id_salt: &str,
-    shift_ms: &mut i64,
-    enabled: bool,
-    p: Palette,
-) -> bool {
-    let w = ui.available_width();
-    let btn_sz = 22.;
-    let val_w = 42.;
-    let ctrl_w = btn_sz + val_w + btn_sz;
-    let ctrl_h = 22.;
-    let max_w = (w - ctrl_w - 12.).max(110.);
-    let title_galley = crate::i18n::tr_wrapped(
-        ui.painter(),
-        ui.ctx(),
-        "Subtitle timing",
-        FontId::proportional(13.),
-        p.text,
-        max_w,
-    );
-    let title_h = title_galley.size().y;
-    let cap_galley = crate::i18n::tr_wrapped(
-        ui.painter(),
-        ui.ctx(),
-        "Shift subtitles earlier or later.",
-        FontId::proportional(11.5),
-        p.muted,
-        max_w,
-    );
-    let cap_h = cap_galley.size().y;
-    let gap = 1.0_f32;
-    let text_h = title_h + gap + cap_h;
-    let total_h = (text_h + 8.0).max(38.0);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, total_h), Sense::hover());
-    let title_y = rect.top() + (rect.height() - text_h) * 0.5;
-    ui.painter()
-        .galley(Pos2::new(rect.left(), title_y), title_galley, p.text);
-    ui.painter().galley(
-        Pos2::new(rect.left(), title_y + title_h + gap),
-        cap_galley,
-        p.muted,
-    );
-    let mut changed = false;
-    let group_left = rect.right() - ctrl_w;
-    let cy = rect.center().y;
-    let minus_r = Rect::from_min_size(
-        Pos2::new(group_left, cy - ctrl_h * 0.5),
-        Vec2::new(btn_sz, ctrl_h),
-    );
-    let val_r = Rect::from_min_size(
-        Pos2::new(minus_r.right(), cy - ctrl_h * 0.5),
-        Vec2::new(val_w, ctrl_h),
-    );
-    let plus_r = Rect::from_min_size(
-        Pos2::new(val_r.right(), cy - ctrl_h * 0.5),
-        Vec2::new(btn_sz, ctrl_h),
-    );
-
-    let minus_resp = ui
-        .interact(
-            minus_r,
-            Id::new((id_salt, "m")),
-            if enabled {
-                Sense::click()
-            } else {
-                Sense::hover()
-            },
-        )
-        .on_hover_text("-0.5s");
-    let plus_resp = ui
-        .interact(
-            plus_r,
-            Id::new((id_salt, "p")),
-            if enabled {
-                Sense::click()
-            } else {
-                Sense::hover()
-            },
-        )
-        .on_hover_text("+0.5s");
-    let can_reset = enabled && *shift_ms != 0;
-    let val_resp = ui.interact(
-        val_r,
-        Id::new((id_salt, "v")),
-        if can_reset {
-            Sense::click()
-        } else {
-            Sense::hover()
-        },
-    );
-
-    let paint_icon_btn = |r: Rect, resp: &Response, is_plus: bool| {
-        let hov = enabled && resp.hovered();
-        if hov {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            let alpha = if resp.is_pointer_button_down_on() {
-                0.13
-            } else {
-                0.07
-            };
-            squircle::paint_squircle_filled(ui.painter(), r, 6.0, blend(p.text, p.bg, alpha));
-        }
-        let col = if !enabled {
-            p.muted.gamma_multiply(0.45)
-        } else if hov {
-            p.text
-        } else {
-            p.muted
-        };
-        if is_plus {
-            icons::plus(ui.painter(), r.center(), col);
-        } else {
-            icons::minus(ui.painter(), r.center(), col);
-        }
-    };
-    paint_icon_btn(minus_r, &minus_resp, false);
-    paint_icon_btn(plus_r, &plus_resp, true);
-
-    if can_reset && val_resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        squircle::paint_squircle_filled(ui.painter(), val_r, 6.0, blend(p.text, p.bg, 0.06));
-    }
-
-    let val_text = if *shift_ms == 0 {
-        "0.0s".to_owned()
-    } else {
-        format!("{:+.1}s", *shift_ms as f64 / 1000.0)
-    };
-    ui.painter().text(
-        val_r.center(),
-        Align2::CENTER_CENTER,
-        val_text,
-        FontId::new(
-            12.5,
-            egui::FontFamily::Name(crate::i18n::FAMILY_SEMIBOLD.into()),
-        ),
-        if *shift_ms == 0 {
-            p.muted
-        } else {
-            p.accent_ink
-        },
-    );
-
-    if enabled && minus_resp.clicked() {
-        *shift_ms = (*shift_ms - 500).clamp(-60_000, 60_000);
-        changed = true;
-    }
-    if enabled && plus_resp.clicked() {
-        *shift_ms = (*shift_ms + 500).clamp(-60_000, 60_000);
-        changed = true;
-    }
-    if can_reset && val_resp.clicked() {
-        *shift_ms = 0;
-        changed = true;
-    }
-    changed
-}
-
-#[allow(clippy::too_many_arguments)]
-fn inline_dropdown_row<T: Clone + PartialEq>(
-    ui: &mut Ui,
-    id_salt: &str,
-    label: &str,
-    caption: Option<&str>,
-    current_label: &str,
-    options: &[(T, &str)],
-    current_val: &T,
-    enabled: bool,
-    p: Palette,
-) -> Option<T> {
-    let w = ui.available_width();
-    let ctrl_w = (w * 0.48).clamp(136., 170.);
-    let ctrl_h = if is_compact_ui(ui.ctx()) { 26. } else { 28. };
-    let max_label_w = (w - ctrl_w - 12.).max(90.);
-    let label_color = if enabled { p.text } else { p.muted };
-    let label_g = ui.painter().layout(
-        label.to_owned(),
-        FontId::proportional(13.),
-        label_color,
-        max_label_w,
-    );
-    let cap_g = caption.map(|c| {
-        ui.painter().layout(
-            c.to_owned(),
-            FontId::proportional(11.5),
-            p.muted,
-            max_label_w,
-        )
-    });
-    let gap = if cap_g.is_some() { 1.0_f32 } else { 0.0_f32 };
-    let text_h = label_g.size().y + gap + cap_g.as_ref().map_or(0.0, |g| g.size().y);
-    let total_h = (text_h + 8.0).max(ctrl_h + 4.0);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, total_h), Sense::hover());
-    let title_y = rect.top() + (rect.height() - text_h) * 0.5;
-    let label_h = label_g.size().y;
-    ui.painter()
-        .galley(Pos2::new(rect.left(), title_y), label_g, label_color);
-    if let Some(cg) = cap_g {
-        ui.painter()
-            .galley(Pos2::new(rect.left(), title_y + label_h + gap), cg, p.muted);
-    }
-
-    let trigger_rect = Rect::from_min_size(
-        Pos2::new(rect.right() - ctrl_w, rect.center().y - ctrl_h * 0.5),
-        Vec2::new(ctrl_w, ctrl_h),
-    );
-    let popup_id = Id::new((id_salt, "popup"));
-    let popup_open = enabled && egui::Popup::is_id_open(ui.ctx(), popup_id);
-    let trigger = ui.interact(
-        trigger_rect,
-        Id::new((id_salt, "trigger")),
-        if enabled {
-            Sense::click()
-        } else {
-            Sense::hover()
-        },
-    );
-    let hov = enabled && trigger.hovered();
-    if hov {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    let dd_fill = if !enabled {
-        blend(p.input, p.button, 0.35)
-    } else if popup_open {
-        blend(p.accent_fill, p.button, 0.55)
-    } else if hov {
-        blend(p.text, p.button, 0.08)
-    } else {
-        p.button
-    };
-    let dd_border = if !enabled {
-        p.line.gamma_multiply(0.45)
-    } else if popup_open {
-        p.accent_ink
-    } else if hov {
-        blend(p.accent_ink, p.line, 0.35)
-    } else {
-        p.line
-    };
-    squircle::paint_squircle(
-        ui.painter(),
-        trigger_rect,
-        8.0,
-        dd_fill,
-        Stroke::new(1.0_f32, dd_border),
-    );
-    paint_truncated_text(
-        ui.painter(),
-        Pos2::new(trigger_rect.left() + 10., trigger_rect.center().y),
-        (ctrl_w - 30.).max(40.),
-        current_label,
-        FontId::proportional(12.5),
-        if enabled { p.text } else { p.muted },
-    );
-    icons::chevron_down(
-        ui.painter(),
-        Pos2::new(trigger_rect.right() - 12., trigger_rect.center().y),
-        if !enabled {
-            p.muted.gamma_multiply(0.5)
-        } else if popup_open || hov {
-            p.accent_ink
-        } else {
-            p.muted
-        },
-    );
-    let mut chosen = None;
-    if enabled {
-        egui::Popup::menu(&trigger)
-            .id(popup_id)
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .frame(
-                egui::Frame::new()
-                    .fill(p.surface)
-                    .stroke(Stroke::new(1.0_f32, p.line))
-                    .corner_radius(10)
-                    .inner_margin(6.),
-            )
-            .show(|ui| {
-                ui.set_width((ctrl_w.max(180.) - 12.).max(140.));
-                egui::ScrollArea::vertical()
-                    .id_salt((id_salt, "scroll"))
-                    .max_height(240.)
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 2.;
-                        let row_h = if is_compact_ui(ui.ctx()) { 26. } else { 28. };
-                        for (val, opt_label) in options {
-                            let sel = val == current_val;
-                            let (row, resp) = ui.allocate_exact_size(
-                                Vec2::new(ui.available_width(), row_h),
-                                Sense::click(),
-                            );
-                            let rhov = resp.hovered();
-                            if rhov {
-                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                            }
-                            if sel || rhov {
-                                squircle::paint_squircle_filled(
-                                    ui.painter(),
-                                    row,
-                                    7.0,
-                                    if sel {
-                                        p.selected
-                                    } else {
-                                        blend(p.text, p.surface, 0.06)
-                                    },
-                                );
-                            }
-                            ui.painter().text(
-                                Pos2::new(row.left() + 10., row.center().y),
-                                Align2::LEFT_CENTER,
-                                *opt_label,
-                                FontId::proportional(12.5),
-                                if sel { p.accent_ink } else { p.text },
-                            );
-                            if resp.clicked() {
-                                if !sel {
-                                    chosen = Some(val.clone());
-                                }
-                                ui.close();
-                            }
-                        }
-                    });
-            });
-    }
-    chosen
-}
-
-fn tracks_dropdown<T: Clone + PartialEq>(
-    ui: &mut Ui,
-    id_salt: &str,
-    current_label: &str,
-    options: &[(T, &str)],
-    current_val: &T,
-    enabled: bool,
-    p: Palette,
-) -> Option<T> {
-    let trigger_w = ui.available_width();
-    let trigger_h = if is_compact_ui(ui.ctx()) { 30. } else { 34. };
-    let popup_id = Id::new((id_salt, "popup"));
-    let popup_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
-    let (trigger_rect, trigger) = ui.allocate_exact_size(
-        Vec2::new(trigger_w, trigger_h),
-        if enabled {
-            Sense::click()
-        } else {
-            Sense::hover()
-        },
-    );
-    let hov = enabled && trigger.hovered();
-    if hov {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    let dd_fill = if popup_open {
-        blend(p.accent_fill, p.button, 0.55)
-    } else if hov {
-        blend(p.text, p.button, 0.08)
-    } else {
-        p.button
-    };
-    let dd_border = if popup_open {
-        p.accent_ink
-    } else if hov {
-        blend(p.accent_ink, p.line, 0.35)
-    } else {
-        p.line
-    };
-    squircle::paint_squircle(
-        ui.painter(),
-        trigger_rect,
-        9.0,
-        dd_fill,
-        Stroke::new(1.0_f32, dd_border),
-    );
-    ui.painter().text(
-        Pos2::new(trigger_rect.left() + 12., trigger_rect.center().y),
-        Align2::LEFT_CENTER,
-        current_label,
-        FontId::proportional(12.5),
-        if enabled { p.text } else { p.muted },
-    );
-    icons::chevron_down(
-        ui.painter(),
-        Pos2::new(trigger_rect.right() - 14., trigger_rect.center().y),
-        if popup_open || hov {
-            p.accent_ink
-        } else {
-            p.muted
-        },
-    );
-    let mut chosen = None;
-    if enabled {
-        egui::Popup::menu(&trigger)
-            .id(popup_id)
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .frame(
-                egui::Frame::new()
-                    .fill(p.surface)
-                    .stroke(Stroke::new(1.0_f32, p.line))
-                    .corner_radius(10)
-                    .inner_margin(6.),
-            )
-            .show(|ui| {
-                ui.set_width((trigger_w - 12.).max(140.));
-                egui::ScrollArea::vertical()
-                    .id_salt((id_salt, "scroll"))
-                    .max_height(240.)
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 2.;
-                        let row_h = if is_compact_ui(ui.ctx()) { 26. } else { 28. };
-                        for (val, label) in options {
-                            let sel = val == current_val;
-                            let (row, resp) = ui.allocate_exact_size(
-                                Vec2::new(ui.available_width(), row_h),
-                                Sense::click(),
-                            );
-                            let rhov = resp.hovered();
-                            if rhov {
-                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                            }
-                            if sel || rhov {
-                                squircle::paint_squircle_filled(
-                                    ui.painter(),
-                                    row,
-                                    7.0,
-                                    if sel {
-                                        p.selected
-                                    } else {
-                                        blend(p.text, p.surface, 0.06)
-                                    },
-                                );
-                            }
-                            ui.painter().text(
-                                Pos2::new(row.left() + 10., row.center().y),
-                                Align2::LEFT_CENTER,
-                                *label,
-                                FontId::proportional(12.5),
-                                if sel { p.accent_ink } else { p.text },
-                            );
-                            if resp.clicked() {
-                                if !sel {
-                                    chosen = Some(val.clone());
-                                }
-                                ui.close();
-                            }
-                        }
-                    });
-            });
-    }
-    chosen
-}
-
-fn split_media_panes(
-    ui: &mut Ui,
-    id_salt: &str,
-    avail: Vec2,
-    origin: Pos2,
-    compact: bool,
-    inspector_width: &mut f32,
-    p: Palette,
-) -> (Rect, Rect) {
-    if avail.x < 700. {
-        let qh = (avail.y * 0.44).clamp(140., (avail.y - 200.).max(140.));
-        let q = Rect::from_min_size(origin, Vec2::new(avail.x, qh));
-        let y_div = (q.bottom() + 10.).round() + 0.5;
-        ui.painter().line_segment(
-            [
-                Pos2::new(origin.x, y_div),
-                Pos2::new(origin.x + avail.x, y_div),
-            ],
-            Stroke::new(1.0_f32, p.line.gamma_multiply(0.5)),
-        );
-        let i = Rect::from_min_max(
-            Pos2::new(origin.x, q.bottom() + 20.),
-            Pos2::new(origin.x + avail.x, origin.y + avail.y),
-        );
-        return (q, i);
-    }
-
-    let gap = if compact { 22. } else { 28. };
-    let min_insp = 260.;
-    let max_insp = (avail.x - 240. - gap).max(min_insp);
-    let default_w = if compact { 312. } else { 352. };
-    let insp_w = (if *inspector_width > 1.0 {
-        *inspector_width
-    } else {
-        default_w
-    })
-    .clamp(min_insp, max_insp);
-    let qw = (avail.x - insp_w - gap).max(240.);
-    let q = Rect::from_min_size(origin, Vec2::new(qw, avail.y));
-    let x_div = (q.right() + gap * 0.5).round() + 0.5;
-
-    let hit = Rect::from_center_size(
-        Pos2::new(x_div, origin.y + avail.y * 0.5),
-        Vec2::new(12., avail.y),
-    );
-    let resp = ui.interact(hit, Id::new(id_salt), Sense::click_and_drag());
-    let active = resp.hovered() || resp.dragged();
-    if active {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-    }
-    if resp.double_clicked() {
-        *inspector_width = 0.0;
-    } else if resp.dragged()
-        && let Some(pos) = resp.interact_pointer_pos()
-    {
-        *inspector_width = (origin.x + avail.x - pos.x - gap * 0.5).clamp(min_insp, max_insp);
-    }
-    let line_col = if active {
-        p.accent_ink.gamma_multiply(0.85)
-    } else {
-        p.line.gamma_multiply(0.5)
-    };
-    ui.painter().line_segment(
-        [
-            Pos2::new(x_div, origin.y),
-            Pos2::new(x_div, origin.y + avail.y),
-        ],
-        Stroke::new(1.0_f32, line_col),
-    );
-    if active {
-        let grip = Rect::from_center_size(
-            Pos2::new(x_div, origin.y + avail.y * 0.5),
-            Vec2::new(3.0, 36.0),
-        );
-        ui.painter().rect_filled(grip, 1.5, p.accent_ink);
-    }
-    let i = Rect::from_min_max(
-        Pos2::new(q.right() + gap, origin.y),
-        Pos2::new(origin.x + avail.x, origin.y + avail.y),
-    );
-    (q, i)
-}
-
-fn paint_truncated_text(
-    painter: &egui::Painter,
-    left_center: Pos2,
-    max_w: f32,
-    text: &str,
-    font: FontId,
-    color: Color32,
-) -> bool {
-    let mut job = egui::text::LayoutJob::single_section(
-        text.to_owned(),
-        egui::TextFormat {
-            font_id: font,
-            color,
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1080., 740.))),
+            events,
             ..Default::default()
-        },
-    );
-    job.wrap = egui::text::TextWrapping {
-        max_width: max_w.max(12.0),
-        max_rows: 1,
-        break_anywhere: true,
-        overflow_character: Some('…'),
-    };
-    let galley = painter.layout_job(job);
-    let truncated = galley.elided;
-    let y = left_center.y - galley.size().y * 0.5;
-    painter.galley(Pos2::new(left_center.x, y), galley, color);
-    truncated
-}
-
-fn field_hint(ui: &mut Ui, text: &str, p: Palette) {
-    ui.add_space(3.);
-    ui.add(egui::Label::new(RichText::new(text).size(11.5).color(p.muted)).wrap());
-}
-
-fn paint_preview_player(
-    ui: &mut Ui,
-    id_salt: &str,
-    path: &Path,
-    duration_secs: Option<f64>,
-    media: &mut MediaState,
-    allow_spawn: bool,
-    p: Palette,
-) {
-    let prev_w = ui.available_width().max(120.);
-    let prev_h = (prev_w * 9.0 / 16.0).min(200.);
-    let (prev_r, _) = ui.allocate_exact_size(Vec2::new(prev_w, prev_h), Sense::hover());
-
-    media.request_preview_frames(path, duration_secs, allow_spawn, ui.ctx());
-
-    let (tex_opt, count, active_idx) = match media.previews.get(path) {
-        Some(PreviewFramesState::Ready { frames, active }) if !frames.is_empty() => {
-            let i = (*active).min(frames.len() - 1);
-            (Some(frames[i].clone()), frames.len(), i)
+        };
+        let mut out = Vec::new();
+        for shape in ctx.run(input, |ctx| app.update_ui(ctx)).shapes {
+            texts(&shape.shape, &mut out);
         }
-        _ => {
-            let fallback = match media.thumbs.get(path) {
-                Some(ThumbState::Ready(h)) => Some(h.clone()),
-                _ => None,
-            };
-            (fallback, 0, 0)
-        }
-    };
-    paint_thumb(ui, prev_r, tex_opt.as_ref(), p, 8.0, true);
-
-    // Top-right compact frame switcher pill: < 1/5 >
-    let pill_w = 82.0;
-    let pill_h = 24.0;
-    let pill = Rect::from_min_size(
-        Pos2::new(prev_r.right() - 8. - pill_w, prev_r.top() + 8.),
-        Vec2::new(pill_w, pill_h),
-    );
-    ui.painter()
-        .rect_filled(pill, 6.0, Color32::from_black_alpha(185));
-    ui.painter().rect_stroke(
-        pill,
-        6.0,
-        Stroke::new(1.0_f32, Color32::from_white_alpha(38)),
-        egui::StrokeKind::Inside,
-    );
-
-    let can_nav = count > 1;
-    let left_r = Rect::from_min_size(pill.min, Vec2::new(24.0, pill_h));
-    let right_r = Rect::from_min_size(
-        Pos2::new(pill.right() - 24.0, pill.top()),
-        Vec2::new(24.0, pill_h),
-    );
-    let lr = ui.interact(
-        left_r,
-        Id::new((id_salt, "prev_l")),
-        if can_nav {
-            Sense::click()
-        } else {
-            Sense::hover()
-        },
-    );
-    let rr = ui.interact(
-        right_r,
-        Id::new((id_salt, "prev_r")),
-        if can_nav {
-            Sense::click()
-        } else {
-            Sense::hover()
-        },
-    );
-    if can_nav && (lr.hovered() || rr.hovered()) {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        out
     }
 
-    let arrow_col = |hovered: bool| {
-        if !can_nav {
-            Color32::from_white_alpha(95)
-        } else if hovered {
-            p.accent_ink
-        } else {
-            Color32::from_white_alpha(230)
-        }
-    };
-    let lc = left_r.center();
-    ui.painter().add(egui::Shape::line(
-        vec![
-            lc + Vec2::new(2.0, -3.5),
-            lc + Vec2::new(-1.8, 0.0),
-            lc + Vec2::new(2.0, 3.5),
-        ],
-        Stroke::new(1.5_f32, arrow_col(lr.hovered())),
-    ));
-    let rc = right_r.center();
-    ui.painter().add(egui::Shape::line(
-        vec![
-            rc + Vec2::new(-2.0, -3.5),
-            rc + Vec2::new(1.8, 0.0),
-            rc + Vec2::new(-2.0, 3.5),
-        ],
-        Stroke::new(1.5_f32, arrow_col(rr.hovered())),
-    ));
-
-    let label = if count > 0 {
-        format!("{}/{count}", active_idx + 1)
-    } else {
-        "1/5".to_owned()
-    };
-    ui.painter().text(
-        pill.center(),
-        Align2::CENTER_CENTER,
-        label,
-        FontId::new(
-            11.0,
-            egui::FontFamily::Name(crate::i18n::FAMILY_SEMIBOLD.into()),
-        ),
-        if count > 0 {
-            Color32::from_white_alpha(240)
-        } else {
-            Color32::from_white_alpha(130)
-        },
-    );
-
-    if can_nav
-        && let Some(PreviewFramesState::Ready { frames, active }) = media.previews.get_mut(path)
-    {
-        let len = frames.len();
-        if lr.clicked() {
-            *active = (*active + len - 1) % len;
-        } else if rr.clicked() {
-            *active = (*active + 1) % len;
-        }
+    fn click(ctx: &Context, app: &mut App, pos: Pos2) {
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        shown(ctx, app, vec![egui::Event::PointerMoved(pos)]);
+        shown(ctx, app, vec![button(true)]);
+        shown(ctx, app, vec![button(false)]);
+        shown(ctx, app, vec![]);
     }
-}
 
-fn open_containing_folder(path: &Path) {
-    let target = if path.is_dir() {
-        path
-    } else if let Some(parent) = path.parent()
-        && parent.is_dir()
-    {
-        parent
-    } else {
-        return;
-    };
-    #[cfg(windows)]
-    {
-        let _ = std::process::Command::new("explorer.exe")
-            .arg(target)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
+    fn text_at(texts: &[(String, Rect)], wanted: &str) -> Rect {
+        let found = texts.iter().find(|(text, _)| text == wanted);
+        found.unwrap_or_else(|| panic!("no '{wanted}' on screen")).1
     }
-    #[cfg(not(windows))]
-    {
-        let _ = std::process::Command::new("xdg-open")
-            .arg(target)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-    }
-}
 
-pub(super) fn paint_thumb(
-    ui: &Ui,
-    rect: Rect,
-    tex: Option<&egui::TextureHandle>,
-    p: Palette,
-    radius: f32,
-    cover: bool,
-) {
-    let bg = blend(p.bg, p.input, 0.55);
-    squircle::paint_squircle_filled(ui.painter(), rect, radius, bg);
-    if let Some(handle) = tex {
-        let img_sz = handle.size_vec2();
-        if img_sz.x > 0.0 && img_sz.y > 0.0 && rect.width() > 0.0 && rect.height() > 0.0 {
-            let img_ar = img_sz.x / img_sz.y;
-            let rect_ar = rect.width() / rect.height();
-            let (draw_rect, uv) = if cover {
-                let uv = if img_ar > rect_ar {
-                    let frac = (rect_ar / img_ar).clamp(0.0, 1.0);
-                    let m = (1.0 - frac) * 0.5;
-                    Rect::from_min_max(Pos2::new(m, 0.0), Pos2::new(1.0 - m, 1.0))
-                } else {
-                    let frac = (img_ar / rect_ar).clamp(0.0, 1.0);
-                    let m = (1.0 - frac) * 0.5;
-                    Rect::from_min_max(Pos2::new(0.0, m), Pos2::new(1.0, 1.0 - m))
-                };
-                (rect, uv)
+    #[test]
+    fn only_ticked_files_are_converted_and_the_boxes_line_up_with_the_title() {
+        let (ctx, mut app, root) = app("ticks");
+        app.page = Page::Home;
+        app.home_tool = HomeTool::Remux;
+        for name in ["a.mkv", "b.mkv", "c.mp4"] {
+            let format = if name == "c.mp4" {
+                "mov,mp4"
             } else {
-                let size = if img_ar > rect_ar {
-                    Vec2::new(rect.width(), rect.width() / img_ar)
-                } else {
-                    Vec2::new(rect.height() * img_ar, rect.height())
-                };
-                (
-                    Rect::from_center_size(rect.center(), size),
-                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                )
+                "matroska,webm"
             };
-            egui::Image::from_texture((handle.id(), img_sz))
-                .uv(uv)
-                .corner_radius(radius)
-                .paint_at(ui, draw_rect);
+            let probe = video(name, format);
+            app.media.remux_items.push(RemuxItem {
+                probe: Some(probe.clone()),
+                ..RemuxItem::new(probe.path, "Ready".into())
+            });
         }
-    } else {
-        let c = rect.center();
-        let s = (rect.height() * 0.22).clamp(3.5, 9.0);
-        let tri = vec![
-            c + Vec2::new(-s * 0.55, -s * 0.85),
-            c + Vec2::new(s * 0.9, 0.0),
-            c + Vec2::new(-s * 0.55, s * 0.85),
-        ];
-        ui.painter().add(egui::Shape::convex_polygon(
-            tri,
-            p.muted.gamma_multiply(0.55),
-            Stroke::NONE,
-        ));
-    }
-    ui.painter().rect_stroke(
-        rect,
-        radius,
-        Stroke::new(1.0_f32, p.line.gamma_multiply(0.55)),
-        egui::StrokeKind::Inside,
-    );
-}
+        app.media.ffmpeg_paths = Some(install::FfmpegPaths {
+            ffmpeg: "ffmpeg".into(),
+            ffprobe: "ffprobe".into(),
+            source: install::FfmpegSource::SystemPath,
+        });
+        app.media.remux_selected = Some(0);
+        app.media.recompute_remux_plans();
+        shown(&ctx, &mut app, vec![]);
+        let texts = shown(&ctx, &mut app, vec![]);
+        text_at(&texts, "Convert 2 files");
+        text_at(&texts, "Already MP4");
 
-fn inspector_empty_state(
-    ui: &mut Ui,
-    min_h: f32,
-    draw_icon: impl FnOnce(&egui::Painter, Pos2, Color32),
-    text: &str,
-    p: Palette,
-) {
-    let width = ui.available_width().max(120.);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, min_h.max(120.)), Sense::hover());
-    let c = rect.center();
-    let max_w = (rect.width() - 32.).clamp(120., 230.);
-    let mut job =
-        egui::text::LayoutJob::simple(text.to_owned(), FontId::proportional(12.5), p.muted, max_w);
-    job.halign = egui::Align::Center;
-    let galley = ui.painter().layout_job(job);
-    let icon_sz = 18.0_f32;
-    let gap = 10.0_f32;
-    let total_h = icon_sz + gap + galley.size().y;
-    let top_y = c.y - total_h * 0.5;
-    draw_icon(
-        ui.painter(),
-        Pos2::new(c.x, top_y + icon_sz * 0.5),
-        p.muted.gamma_multiply(0.75),
-    );
-    let pos = Pos2::new(
-        c.x - galley.rect.center().x,
-        top_y + icon_sz + gap - galley.rect.min.y,
-    );
-    ui.painter().galley(pos, galley, p.muted);
-}
-
-fn panel_divider(ui: &mut Ui, p: Palette) {
-    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.), Sense::hover());
-    let y = r.center().y.round() + 0.5;
-    ui.painter().line_segment(
-        [Pos2::new(r.left(), y), Pos2::new(r.right(), y)],
-        Stroke::new(1.0_f32, p.line.gamma_multiply(0.45)),
-    );
-}
-
-fn ghost_action(ui: &mut Ui, id: &str, label: &str, enabled: bool, p: Palette) -> Response {
-    let font = FontId::new(
-        12.5,
-        egui::FontFamily::Name(crate::i18n::FAMILY_SEMIBOLD.into()),
-    );
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), font.clone(), p.muted);
-    let h = if is_compact_ui(ui.ctx()) { 24. } else { 26. };
-    let w = galley.size().x + 16.;
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
-    let resp = ui.interact(
-        rect,
-        Id::new(id),
-        if enabled {
-            Sense::click()
-        } else {
-            Sense::hover()
-        },
-    );
-    let hovered = enabled && resp.hovered();
-    if hovered {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        squircle::paint_squircle_filled(ui.painter(), rect, 7.0, blend(p.text, p.bg, 0.06));
-    }
-    let color = if !enabled {
-        p.muted.gamma_multiply(0.5)
-    } else if hovered {
-        p.text
-    } else {
-        p.muted
-    };
-    ui.painter()
-        .text(rect.center(), Align2::CENTER_CENTER, label, font, color);
-    resp
-}
-
-fn media_progress_bar(ui: &mut Ui, label: &str, frac: f32, speed: Option<&str>, p: Palette) {
-    let w = ui.available_width();
-    let (hdr, _) = ui.allocate_exact_size(Vec2::new(w, 16.), Sense::hover());
-    ui.painter().text(
-        Pos2::new(hdr.left(), hdr.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        FontId::proportional(11.5),
-        p.muted,
-    );
-    if let Some(spd) = speed {
-        ui.painter().text(
-            Pos2::new(hdr.right(), hdr.center().y),
-            Align2::RIGHT_CENTER,
-            spd,
-            FontId::new(
-                11.5,
-                egui::FontFamily::Name(crate::i18n::FAMILY_SEMIBOLD.into()),
-            ),
-            p.text,
+        let tick = |i: usize| ctx.read_response(Id::new(("remux", "tick", i))).unwrap();
+        let title = text_at(&texts, "Videos");
+        let row = tick(1).rect;
+        assert!((row.center().x - 9. - title.left()).abs() < 1.5);
+        click(&ctx, &mut app, row.center());
+        assert!(!app.media.remux_items[1].ticked);
+        assert_eq!(
+            app.media.remux_selected,
+            Some(0),
+            "a tick must not open the file"
         );
+        text_at(&shown(&ctx, &mut app, vec![]), "Convert 1 file");
+        // There is nothing to do with a file that is an MP4 already.
+        let locked = tick(2).rect.center();
+        click(&ctx, &mut app, locked);
+        assert!(app.media.remux_items[2].ticked);
+        text_at(&shown(&ctx, &mut app, vec![]), "Convert 1 file");
+        let _ = std::fs::remove_dir_all(&root);
     }
-    ui.add_space(5.);
-    let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(w, 6.), Sense::hover());
-    ui.painter().rect_filled(bar_rect, 3.0, p.button);
-    let fw = bar_rect.width() * frac.clamp(0.0, 1.0);
-    if fw > 0.5 {
-        ui.painter().rect_filled(
-            Rect::from_min_size(bar_rect.min, Vec2::new(fw, bar_rect.height())),
-            3.0,
-            p.accent_control,
+
+    #[test]
+    fn files_follow_you_between_the_three_tools_and_leave_together() {
+        let (ctx, mut app, root) = app("shared");
+        app.page = Page::Home;
+        let files: Vec<PathBuf> = ["a.mkv", "b.mkv"].map(|n| root.join(n)).into();
+        for file in &files {
+            std::fs::write(file, b"not really a video").unwrap();
+        }
+        app.load_files_for_remux(files.clone(), &ctx);
+        settle(&mut app, &ctx);
+        assert_eq!(app.media.remux_items.len(), 2);
+        assert!(app.media.tracks_items.is_empty());
+        for tool in [HomeTool::Tracks, HomeTool::Diagnose] {
+            app.home_tool = tool;
+            app.poll_media(&ctx);
+            settle(&mut app, &ctx);
+        }
+        assert_eq!(app.media.tracks_items.len(), 2);
+        assert_eq!(app.media.diagnose_items.len(), 2);
+
+        app.remove_file(HomeTool::Diagnose, 0);
+        assert_eq!(app.media.remux_items.len(), 1);
+        assert_eq!(app.media.tracks_items.len(), 1);
+        app.home_tool = HomeTool::Remux;
+        app.poll_media(&ctx);
+        settle(&mut app, &ctx);
+        assert_eq!(
+            app.media.remux_items.len(),
+            1,
+            "a removed file must not return"
         );
-    }
-}
 
-fn detail_row(ui: &mut Ui, label: &str, value: &str, p: Palette) {
-    let w = ui.available_width();
-    let label_w = 70.;
-    let val_w = (w - label_w - 8.).max(60.);
-    let lg = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), FontId::proportional(12.), p.muted);
-    let vg = ui
-        .painter()
-        .layout(value.to_owned(), FontId::proportional(12.), p.text, val_w);
-    let h = (lg.size().y.max(vg.size().y) + 12.).max(26.);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
-    ui.painter().galley(
-        Pos2::new(rect.left(), rect.center().y - lg.size().y * 0.5),
-        lg,
-        p.muted,
-    );
-    let vx = (rect.right() - vg.size().x).max(rect.left() + label_w + 8.);
-    ui.painter().galley(
-        Pos2::new(vx, rect.center().y - vg.size().y * 0.5),
-        vg,
-        p.text,
-    );
-}
-
-fn accent_note(ui: &mut Ui, bar_color: Color32, caption: Option<&str>, text: &str, p: Palette) {
-    let w = ui.available_width();
-    let pad_l = 10.;
-    let pad_y = 3.;
-    let text_w = (w - pad_l).max(60.);
-    let cg = caption.map(|c| {
-        ui.painter().layout_no_wrap(
-            c.to_owned(),
-            FontId::new(
-                11.,
-                egui::FontFamily::Name(crate::i18n::FAMILY_SEMIBOLD.into()),
-            ),
-            bar_color,
-        )
-    });
-    let mg = ui
-        .painter()
-        .layout(text.to_owned(), FontId::proportional(12.), p.text, text_w);
-    let cap_h = cg.as_ref().map_or(0., |g| g.size().y + 4.);
-    let total_h = pad_y * 2. + cap_h + mg.size().y;
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, total_h), Sense::hover());
-    ui.painter().rect_filled(
-        Rect::from_min_max(
-            Pos2::new(rect.left(), rect.top() + 2.),
-            Pos2::new(rect.left() + 2., rect.bottom() - 2.),
-        ),
-        1.0,
-        bar_color,
-    );
-    let mut ty = rect.top() + pad_y;
-    if let Some(g) = cg {
-        ui.painter()
-            .galley(Pos2::new(rect.left() + pad_l, ty), g, bar_color);
-        ty += cap_h;
+        app.file_replaced(HomeTool::Remux, &files[1], &root.join("b.mp4"));
+        assert_eq!(app.media.tracks_items[0].path, root.join("b.mp4"));
+        app.clear_files(HomeTool::Tracks);
+        assert!(app.media.remux_items.is_empty() && app.media.diagnose_items.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
-    ui.painter()
-        .galley(Pos2::new(rect.left() + pad_l, ty), mg, p.text);
+
+    #[test]
+    fn a_replaced_file_is_listed_once_and_leaves_under_both_names() {
+        let (ctx, mut app, root) = app("replaced");
+        app.page = Page::Home;
+        let old = root.join("a.mkv");
+        let new = root.join("a.mp4");
+        std::fs::write(&new, b"not really a video").unwrap();
+        app.home_tool = HomeTool::Remux;
+        app.media.remux_items.push(RemuxItem {
+            done: true,
+            output_path: Some(new.clone()),
+            original_trashed: true,
+            ..RemuxItem::new(old, "Done".into())
+        });
+        app.media.files_added = 1;
+        app.media.files_seen = [1, 0, 0];
+        for tool in [HomeTool::Diagnose, HomeTool::Remux, HomeTool::Tracks] {
+            app.home_tool = tool;
+            app.poll_media(&ctx);
+            settle(&mut app, &ctx);
+        }
+        app.home_tool = HomeTool::Remux;
+        app.poll_media(&ctx);
+        settle(&mut app, &ctx);
+        assert_eq!(app.media.remux_items.len(), 1, "it is there already");
+        assert_eq!(app.media.diagnose_items[0].path, new);
+        assert_eq!(app.media.tracks_items[0].path, new);
+        app.remove_file(HomeTool::Remux, 0);
+        assert!(app.media.diagnose_items.is_empty() && app.media.tracks_items.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_bar_only_says_recycle_bin_when_every_original_went_there() {
+        let (_, mut app, root) = app("recycle");
+        for trashed in [true, false] {
+            app.media.remux_items.push(RemuxItem {
+                done: true,
+                output_path: Some(root.join("new.mp4")),
+                original_trashed: trashed,
+                ..RemuxItem::new(root.join("old.mkv"), "Done".into())
+            });
+        }
+        app.begin_meter(HomeTool::Remux, vec![0]);
+        app.end_meter(HomeTool::Remux);
+        assert!(app.media.finished.as_ref().unwrap().replaced);
+        app.begin_meter(HomeTool::Remux, vec![0, 1]);
+        app.end_meter(HomeTool::Remux);
+        let finished = app.media.finished.as_ref().unwrap();
+        assert!(!finished.replaced && finished.worked == 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_canceled_check_does_not_look_busy_forever() {
+        let (_, mut app, root) = app("recover-cancel");
+        let media = &mut app.media;
+        media
+            .recover_items
+            .push(RecoverItem::new(root.join("a.mp4")));
+        media.release_unfinished_items("Canceled");
+        assert!(!media.recover_items[0].canceled, "nobody canceled yet");
+        media
+            .cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        media.release_unfinished_items("Canceled");
+        assert!(media.recover_items[0].canceled);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn files_dropped_while_ffmpeg_is_fetched_wait_for_it() {
+        let (ctx, mut app, root) = app("fetching");
+        app.media.ffmpeg_checked = true;
+        app.media.ffmpeg_downloading = true;
+        app.load_files_for_tracks(vec![root.join("a.mkv")], &ctx);
+        app.load_files_for_tracks(vec![root.join("b.mkv")], &ctx);
+        assert!(app.media.notice.is_none(), "nothing was refused");
+        let waiting = app.media.pending_paths.as_ref().unwrap();
+        assert_eq!((waiting.0, waiting.1.len()), (HomeTool::Tracks, 2));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn changed_files_are_ticked_by_themselves() {
+        let (_, mut app, root) = app("auto-tick");
+        for name in ["a.mkv", "b.mkv", "c.mkv"] {
+            let probe = video(name, "matroska,webm");
+            app.media.tracks_items.push(TracksItem {
+                probe: Some(probe.clone()),
+                ..TracksItem::new(probe.path, Vec::new(), "Ready".into())
+            });
+        }
+        let media = &mut app.media;
+        media.tracks_selected = Some(0);
+        let ticked = |m: &MediaState| [0, 1, 2].map(|i| m.tracks_ticked(i));
+        assert_eq!(ticked(media), [true, false, false]);
+        media.tracks_items[1].edited = true;
+        assert_eq!(ticked(media), [true, true, false]);
+        media.tracks_items[0].ticked_here = Some(false);
+        assert_eq!(ticked(media), [false, true, false]);
+        media.tracks_batch_tab = true;
+        assert_eq!(ticked(media), [true, true, true]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn taking_a_rule_back_brings_back_what_was_chosen() {
+        use media::tracks::{TrackEntry, TrackFilter};
+        let (_, mut app, root) = app("rules");
+        let track = |index, language: &str, is_default| TrackEntry {
+            stream_index: index,
+            codec: "aac".into(),
+            language: Some(language.into()),
+            title: None,
+            channels: Some(2),
+            keep: true,
+            is_default,
+            is_forced: false,
+        };
+        let probe = video("a.mkv", "matroska,webm");
+        app.media.tracks_items.push(TracksItem {
+            probe: Some(probe.clone()),
+            audio: vec![track(1, "jpn", true), track(2, "eng", false)],
+            subtitles: vec![track(3, "eng", true), track(4, "spa", false)],
+            ..TracksItem::new(probe.path, Vec::new(), "Ready".into())
+        });
+        // Chosen by hand: no Spanish subtitles, and the rest half a second later.
+        let item = &mut app.media.tracks_items[0];
+        item.subtitles[1].keep = false;
+        item.subtitle_shift_ms = 500;
+        item.edited_by_hand();
+        let chosen = |app: &App| {
+            let item = &app.media.tracks_items[0];
+            let tracks = |list: &[TrackEntry]| -> Vec<(u32, bool, bool)> {
+                let one = |t: &TrackEntry| (t.stream_index, t.keep, t.is_default);
+                list.iter().map(one).collect()
+            };
+            (
+                tracks(&item.audio),
+                tracks(&item.subtitles),
+                item.subtitle_shift_ms,
+            )
+        };
+        let before = chosen(&app);
+
+        app.media.tracks_batch.remove_chapters = true;
+        app.apply_tracks_batch_rules();
+        assert_eq!(chosen(&app), before, "other choices must not change");
+        assert!(app.media.tracks_items[0].remove_chapters);
+        app.media.tracks_batch.preferred_audio_lang = Some("eng".into());
+        app.media.tracks_batch.sub_filter = TrackFilter::RemoveAll;
+        app.apply_tracks_batch_rules();
+        let item = &app.media.tracks_items[0];
+        assert_eq!(item.audio[0].stream_index, 2);
+        assert!(item.audio[0].is_default && !item.subtitles.iter().any(|t| t.keep));
+
+        app.media.tracks_items[0].ticked = false;
+        app.apply_tracks_batch_rules();
+        assert_eq!(chosen(&app), before, "an unticked file is left alone");
+        app.media.tracks_items[0].ticked = true;
+        app.media.tracks_batch = Default::default();
+        app.apply_tracks_batch_rules();
+        assert_eq!(chosen(&app), before);
+        assert!(!app.media.tracks_items[0].remove_chapters);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn progress_counts_every_file_by_its_size() {
+        let mut meter = JobMeter::new(vec![(4, 100), (7, 300), (9, 600)]);
+        assert_eq!((meter.current(), meter.total()), (1, 3));
+        assert!((meter.overall(0.5) - 0.05).abs() < 1e-4);
+        assert_eq!(meter.ahead_of(4), None);
+        assert_eq!(meter.ahead_of(7), Some(0));
+        assert_eq!(meter.ahead_of(9), Some(1));
+        meter.done = 1;
+        assert!((meter.overall(0.) - 0.1).abs() < 1e-4);
+        assert_eq!((meter.current(), meter.ahead_of(9)), (2, Some(0)));
+        assert_eq!(meter.secs_left(0.5, None), None, "too early to tell");
+        meter.started = Instant::now() - Duration::from_secs(25);
+        // 250 of 1000 parts took 25 seconds, so 750 more take 75.
+        assert!((meter.secs_left(0.5, None).unwrap() - 75.).abs() < 1.);
+        assert!((meter.secs_left(0.5, Some(15.)).unwrap() - 75.).abs() < 1.);
+        meter.done = 2;
+        assert_eq!(meter.secs_left(0.5, Some(8.)), Some(8.));
+    }
+
+    #[test]
+    fn broken_videos_find_their_good_neighbour_and_come_back() {
+        let Some(paths) = install::discover_ffmpeg(&engine::data_dir()) else {
+            return;
+        };
+        let (ctx, mut app, root) = app("recover-batch");
+        let make = |name: &str, seconds: &str| {
+            let file = root.join(name);
+            let source = format!("testsrc=s=320x180:r=30:d={seconds}");
+            let made = std::process::Command::new(&paths.ffmpeg)
+                .args([
+                    "-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i", &source,
+                ])
+                .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+                .arg(&file)
+                .status()
+                .unwrap();
+            assert!(made.success());
+            file
+        };
+        make("good.mp4", "2");
+        let mut broken = Vec::new();
+        for name in ["one.mp4", "two.mp4"] {
+            let file = make(name, "3");
+            let bytes = std::fs::read(&file).unwrap();
+            std::fs::write(&file, &bytes[..bytes.len() * 4 / 5]).unwrap();
+            broken.push(file);
+        }
+        app.media.ffmpeg_paths = Some(paths.clone());
+        app.load_files_for_recover(vec![root.clone()], &ctx);
+        settle(&mut app, &ctx);
+        // The app's own folder may hold files too; only the three videos count.
+        assert_eq!(app.media.recover_items.len(), 3);
+        let state = |app: &App, name: &str| {
+            let items = app.media.recover_items.iter();
+            let item = items.clone().find(|i| i.path.ends_with(name)).unwrap();
+            (item.ticked, item.ready(), item.reference.clone())
+        };
+        assert_eq!(
+            state(&app, "good.mp4"),
+            (false, true, None),
+            "a healthy file is left alone"
+        );
+        assert_eq!(
+            state(&app, "one.mp4"),
+            (true, true, Some(root.join("good.mp4")))
+        );
+        app.start_recover_jobs(&[0, 1, 2], &ctx);
+        assert_eq!(app.media.meter.as_ref().unwrap().total(), 3);
+        settle(&mut app, &ctx);
+        let done = app.media.finished.as_ref().unwrap();
+        assert_eq!((done.worked, done.failed), (3, 0));
+        assert!(root.join("one (recovered).mp4").is_file());
+        assert!(broken.iter().all(|b| b.is_file()), "the originals stay");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn time_left_is_whole_minutes() {
+        let ctx = Context::default();
+        assert_eq!(time_left(&ctx, 3.), "Under 1 min left");
+        assert_eq!(time_left(&ctx, 61.), "2 min left");
+        assert_eq!(time_left(&ctx, 59.5 * 60.), "1 hr 0 min left");
+        assert_eq!(time_left(&ctx, 95. * 60.), "1 hr 35 min left");
+    }
+
+    #[test]
+    fn a_failed_request_is_shown_until_the_next_one() {
+        let (ctx, mut app, root) = app("error");
+        app.show_tool_error(HomeTool::Diagnose, "Missing file.".into());
+        app.poll_media(&ctx);
+        assert_eq!(
+            app.media.notice_for(HomeTool::Diagnose),
+            Some("Missing file.")
+        );
+        let video = root.join("clip.mkv");
+        std::fs::write(&video, b"not really a video").unwrap();
+        app.load_files_for_diagnose(vec![video], &ctx);
+        assert!(app.media.notice.is_none());
+        settle(&mut app, &ctx);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn files_added_before_ffmpeg_are_checked_in_every_tool_without_switching_tabs() {
+        let Some(paths) = install::discover_ffmpeg(&engine::data_dir()) else {
+            return;
+        };
+        let (ctx, mut app, root) = app("late-ffmpeg");
+        let video = root.join("clip.mkv");
+        let made = std::process::Command::new(&paths.ffmpeg)
+            .args(["-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i"])
+            .args(["testsrc2=s=160x120:r=25:d=1", "-c:v", "mpeg4"])
+            .arg(&video)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        app.load_files_for_remux(vec![video.clone()], &ctx);
+        settle(&mut app, &ctx);
+        app.load_files_for_tracks(vec![video.clone()], &ctx);
+        settle(&mut app, &ctx);
+        app.load_files_for_diagnose(vec![video], &ctx);
+        settle(&mut app, &ctx);
+        assert!(app.media.remux_items[0].probe.is_none());
+        assert_ne!(app.media.remux_items[0].status, "Canceled");
+        assert_ne!(app.media.tracks_items[0].status, "Canceled");
+        assert_ne!(app.media.diagnose_items[0].status, "Canceled");
+
+        let (id, tx, _) = app.media.spawn_job_channel();
+        app.media.ffmpeg_downloading = true;
+        tx.send((id, MediaEvent::FfmpegDownloaded(Ok(paths))))
+            .unwrap();
+        settle(&mut app, &ctx);
+        assert!(app.media.remux_items[0].probe.is_some());
+        assert!(app.media.tracks_items[0].probe.is_some());
+        assert!(app.media.diagnose_items[0].report.is_some());
+        assert!(app.home_tool == HomeTool::Diagnose);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn canceling_releases_every_file_and_adding_one_checks_them_again() {
+        let (ctx, mut app, root) = app("cancel");
+        let video = root.join("clip.mkv");
+        std::fs::write(&video, b"not really a video").unwrap();
+        app.load_files_for_diagnose(vec![video.clone()], &ctx);
+        settle(&mut app, &ctx);
+        let (id, tx, _) = app.media.spawn_job_channel();
+        app.media.diagnose_running = true;
+        app.media.diagnose_items[0].fixing = true;
+        app.media.diagnose_items[0].progress = Some(0.4);
+        app.cancel_media_job();
+        tx.send((id, MediaEvent::DiagnoseBatchFinished)).unwrap();
+        settle(&mut app, &ctx);
+        let item = &app.media.diagnose_items[0];
+        assert!(!item.fixing && item.progress.is_none());
+        assert_eq!(item.status, "Canceled");
+
+        if let Some(paths) = install::discover_ffmpeg(&engine::data_dir()) {
+            app.media.ffmpeg_paths = Some(paths);
+            app.load_files_for_diagnose(vec![video], &ctx);
+            settle(&mut app, &ctx);
+            assert_eq!(app.media.diagnose_items.len(), 1);
+            let item = &app.media.diagnose_items[0];
+            assert!(item.report.is_some() || item.error.is_some());
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

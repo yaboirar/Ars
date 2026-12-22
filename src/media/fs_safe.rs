@@ -8,7 +8,9 @@ fn create_sibling_dot_path(dir: &Path, prefix: &str, ext: &str) -> Result<PathBu
     let meta = fs::symlink_metadata(engine::extended_path(dir))
         .map_err(|e| format!("Output folder unavailable: {e}"))?;
     if !meta.file_type().is_dir() || engine::is_reparse_or_symlink(dir, &meta) {
-        return Err("Refusing to write a temporary file through a link or junction.".into());
+        return Err(
+            "This folder is a link to another place. Open the real folder and try again.".into(),
+        );
     }
     let clean_ext = ext.trim_start_matches('.');
     for _ in 0..10_000 {
@@ -477,6 +479,20 @@ pub fn trash_file(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// `wanted`, or the next free name when another program took it while the new file was made.
+fn still_free(wanted: &Path) -> PathBuf {
+    let free = |p: &Path| fs::symlink_metadata(engine::extended_path(p)).is_err();
+    if free(wanted) {
+        return wanted.to_path_buf();
+    }
+    let stem = wanted.file_stem().unwrap_or_default().to_string_lossy();
+    let ext = wanted.extension().unwrap_or_default().to_string_lossy();
+    (2..10_000)
+        .map(|n| wanted.with_file_name(format!("{stem} ({n}).{ext}")))
+        .find(|p| free(p))
+        .unwrap_or_else(|| wanted.to_path_buf())
+}
+
 /// Verifies `temp` before touching the source or placing `final_target`.
 /// Returns `(output_path, original_trashed, optional_trash_warning)`.
 #[cfg(test)]
@@ -510,7 +526,7 @@ pub fn finalize_media_output_cancelable(
             return Err("Canceled.".into());
         }
         return Err(format!(
-            "Output verification failed; original untouched: {e}"
+            "The new video did not pass the check, so the original was kept. ({e})"
         ));
     }
     if cancel.load(Ordering::Relaxed) {
@@ -519,6 +535,12 @@ pub fn finalize_media_output_cancelable(
     }
 
     let same_slot = engine::key(source) == engine::key(final_target);
+    let free_name = if same_slot {
+        final_target.to_path_buf()
+    } else {
+        still_free(final_target)
+    };
+    let final_target = free_name.as_path();
     if !replace_original {
         if let Err(e) = engine::move_no_replace(temp, final_target) {
             let _ = fs::remove_file(engine::extended_path(temp));
@@ -561,19 +583,15 @@ pub fn finalize_media_output_cancelable(
             };
         return match trash_file(&recycle_path) {
             Ok(()) => Ok((final_target.to_path_buf(), true, None)),
-            Err(warn) => {
-                let note = if moved_readable {
-                    let kept_name = recycle_path
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy();
-                    format!("Output saved; original kept as {kept_name} ({warn})")
+            Err(_) => {
+                let kept = if moved_readable {
+                    let name = recycle_path.file_name().unwrap_or_default();
+                    name.to_string_lossy().into_owned()
                 } else {
-                    format!(
-                        "Output saved; original kept at {} ({warn})",
-                        recycle_path.display()
-                    )
+                    recycle_path.display().to_string()
                 };
+                let note =
+                    format!("The original could not go to the Recycle Bin. It was kept as {kept}.");
                 Ok((final_target.to_path_buf(), false, Some(note)))
             }
         };
@@ -588,10 +606,10 @@ pub fn finalize_media_output_cancelable(
     }
     match trash_file(source) {
         Ok(()) => Ok((final_target.to_path_buf(), true, None)),
-        Err(warn) => Ok((
+        Err(_) => Ok((
             final_target.to_path_buf(),
             false,
-            Some(format!("Output saved, but original was kept: {warn}")),
+            Some("The original could not go to the Recycle Bin, so it was kept.".into()),
         )),
     }
 }
@@ -607,14 +625,14 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let src = root.join("Movie.mkv");
         fs::write(&src, b"src").unwrap();
-        let p1 = non_colliding_output_path(&src, "mp4", "remuxed").unwrap();
+        let p1 = non_colliding_output_path(&src, "mp4", "converted").unwrap();
         assert_eq!(p1.file_name().unwrap(), "Movie.mp4");
         fs::write(&p1, b"existing").unwrap();
-        let p2 = non_colliding_output_path(&src, "mp4", "remuxed").unwrap();
-        assert_eq!(p2.file_name().unwrap(), "Movie (remuxed).mp4");
+        let p2 = non_colliding_output_path(&src, "mp4", "converted").unwrap();
+        assert_eq!(p2.file_name().unwrap(), "Movie (converted).mp4");
         fs::write(&p2, b"existing2").unwrap();
-        let p3 = non_colliding_output_path(&src, "mp4", "remuxed").unwrap();
-        assert_eq!(p3.file_name().unwrap(), "Movie (remuxed 2).mp4");
+        let p3 = non_colliding_output_path(&src, "mp4", "converted").unwrap();
+        assert_eq!(p3.file_name().unwrap(), "Movie (converted 2).mp4");
         let f1 = non_colliding_output_path(&src, "mkv", "fixed").unwrap();
         assert_eq!(f1.file_name().unwrap(), "Movie (fixed).mkv");
         let _ = fs::remove_dir_all(&root);
@@ -635,6 +653,24 @@ mod tests {
         assert!(src.exists());
         assert!(!tmp.exists());
         assert!(!out.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_name_taken_during_the_job_does_not_waste_it() {
+        let root = std::env::temp_dir().join(format!("ars-taken-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let src = root.join("ep.mkv");
+        let out = root.join("ep.mp4");
+        fs::write(&src, b"source").unwrap();
+        fs::write(&out, b"someone else's").unwrap();
+        let tmp = create_sibling_temp_path(&root, "mp4").unwrap();
+        fs::write(&tmp, b"new").unwrap();
+        let (saved, ..) = finalize_media_output(&tmp, &src, &out, false, |_| Ok(())).unwrap();
+        assert_eq!(saved, root.join("ep (2).mp4"));
+        assert_eq!(fs::read(&out).unwrap(), b"someone else's");
+        assert_eq!(fs::read(&saved).unwrap(), b"new");
         let _ = fs::remove_dir_all(&root);
     }
 

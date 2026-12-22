@@ -1,27 +1,27 @@
 # <img src="assets/icon.png" width="32" align="absmiddle" alt="Ars" /> Ars
 
-A fast desktop app for Windows and Linux to rename, convert, fix, recover, and organize your videos locally.
+A fast desktop app for Windows and Linux that renames, converts, fixes, and recovers your videos, right on your own computer.
 
 ![Ars](assets/screenshots/home.png)
 
 ## Download
 
-- **Windows:** [Ars-Setup-0.0.1.exe](https://github.com/yaboirar/Ars/releases/download/v0.0.1/Ars-Setup-0.0.1.exe) (recommended, adds a video right-click menu) or [Ars-v0.0.1-windows.zip](https://github.com/yaboirar/Ars/releases/download/v0.0.1/Ars-v0.0.1-windows.zip) (portable). If Windows SmartScreen warns about an unsigned app, click **More info**, then **Run anyway**.
-- **Linux:** [Ars-0.0.1-linux-amd64.deb](https://github.com/yaboirar/Ars/releases/download/v0.0.1/Ars-0.0.1-linux-amd64.deb) (`sudo apt install ./Ars-0.0.1-linux-amd64.deb`) or [Ars-v0.0.1-linux-x86_64.tar.gz](https://github.com/yaboirar/Ars/releases/download/v0.0.1/Ars-v0.0.1-linux-x86_64.tar.gz) (portable).
+- **Windows:** [Ars-Setup-0.0.1.exe](https://github.com/yaboirar/Ars/releases/download/v0.0.1/Ars-Setup-0.0.1.exe) (recommended, adds a video right-click menu) or [Ars-v0.0.1-windows.zip](https://github.com/yaboirar/Ars/releases/download/v0.0.1/Ars-v0.0.1-windows.zip) (no install needed). Windows may say it "protected your PC" the first time you open Ars, because the app is new. Click **More info**, then **Run anyway**.
+- **Linux (Ubuntu 24.04 or newer):** [Ars-0.0.1-linux-amd64.deb](https://github.com/yaboirar/Ars/releases/download/v0.0.1/Ars-0.0.1-linux-amd64.deb) (`sudo apt install ./Ars-0.0.1-linux-amd64.deb`) or [Ars-v0.0.1-linux-x86_64.tar.gz](https://github.com/yaboirar/Ars/releases/download/v0.0.1/Ars-v0.0.1-linux-x86_64.tar.gz) (no install needed).
 
 ## What it does
 
-- **Rename Videos:** Clean up messy anime, TV, and movie filenames in bulk (for example `[SubsPlease] Frieren - 05 (1080p) [A1B2C3D4].mkv` to `Frieren S01E05.mkv`). Use built-in presets or your own pattern, add Find & Replace rules, check the preview first, and undo in one click.
-- **Change Format:** Switch video formats like MKV, MP4, MOV, and WebM in seconds without re-encoding or losing video quality.
-- **Diagnose & Fix:** Scan videos for playback or timeline problems and repair them.
-- **Recover Video:** Salvage broken or cut-off MP4 and MKV recordings, with optional reference video support when a file is missing its header.
-- **Audio & Subtitles:** Reorder or drop tracks, pick default languages, adjust subtitle timing, strip custom subtitle fonts, or embed and extract subtitle files.
+- **Rename Videos:** Clean up messy anime, TV, and movie filenames, a whole folder at a time. `[SubsPlease] Frieren - 05 (1080p) [A1B2C3D4].mkv` becomes `Frieren S01E05.mkv`. Pick a ready-made style or make your own, see every new name before anything changes, and undo in one click.
+- **Change Format:** Turn an MKV into an MP4, MOV, and more in seconds, with no loss of quality.
+- **Diagnose & Fix:** Check why a video won't play properly and repair it when possible.
+- **Recover Video:** Rescue MP4 and MKV recordings that were cut off or won't open. If one needs a good video from the same camera, Ars looks for it in the same folder.
+- **Audio & Subtitles:** Remove or reorder audio and subtitles, choose which language plays first, fix subtitle timing, and add or save subtitle files.
 
 ## Details
 
-- Everything runs on your PC with no account and no uploads. Renaming works completely offline; the video tools use FFmpeg if installed or download it once on first use.
-- Originals stay untouched by default. If you turn on **Replace original**, old copies go to your Recycle Bin or Trash instead of being deleted permanently.
-- Includes dark mode, warm light mode, compact mode, zoom up to 200%, 11 languages, and clean uninstall.
+- No account, no uploads, and nothing else to install. Everything works offline.
+- Your original videos are kept. If you turn on **Replace original**, the old copy goes to the Recycle Bin or Trash, so you can still get it back.
+- Dark and light mode, a compact view, zoom up to 200%, and 11 languages.
 - Works with 26 video formats: MKV, MP4, MOV, AVI, WebM, M4V, WMV, FLV, MPG, MPEG, MPE, M2V, TS, MTS, M2TS, VOB, OGV, OGM, 3GP, 3G2, ASF, DIVX, F4V, MXF, RM, and RMVB.
 
 ## Screenshots

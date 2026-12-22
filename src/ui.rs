@@ -1,6 +1,8 @@
 use super::*;
 use crate::i18n::tr;
 mod icons;
+mod media_pages;
+mod media_parts;
 mod media_views;
 mod squircle;
 mod views;
@@ -52,7 +54,7 @@ pub(crate) const FAQ_ITEMS: &[FaqItem] = &[
     },
     FaqItem {
         question: "How do Naming rules and Find & Replace work?",
-        answer: "Pick a preset in Naming rules, or use Find & Replace to swap or delete text (leave Replace blank to delete).",
+        answer: "Pick a Name style on Files, build your own in Naming rules, or use Find & Replace to swap or delete text (leave Replace blank to delete).",
         example: "Find '_' → Replace ' ' turns 'My_Show.mkv' into 'My Show.mkv'",
     },
     faq(
@@ -78,7 +80,7 @@ pub(crate) const FAQ_ITEMS: &[FaqItem] = &[
     ),
     faq(
         "What can Fix repair?",
-        "Slow skipping, missing duration, audio sync timestamps, and wrong file extensions — without lowering quality.",
+        "Videos that freeze or jump, start with a blank moment, do not show their length, or have the wrong file type. The quality stays the same.",
     ),
     faq(
         "Diagnose & Fix vs. Recover Video?",
@@ -90,20 +92,20 @@ pub(crate) const FAQ_ITEMS: &[FaqItem] = &[
         example: "'Recording.mkv' → 'Recording (recovered).mkv'",
     },
     faq(
-        "When do I need a working clip?",
-        "Broken MP4/MOV files need a short working clip from the same camera or phone. MKV, AVI, and TS usually recover directly.",
+        "When does Recover Video ask for another video?",
+        "Some broken MP4/MOV files can only be rebuilt with a good video from the same camera. Ars looks for one in the same folder and only asks if there is none.",
     ),
     faq(
         "How do I change defaults or remove tracks?",
-        "Uncheck tracks or click Default on This file, or switch to All files to apply one rule to a whole season.",
+        "Untick a track to remove it. Point at a track and click Make default, or use All files to apply one rule to a whole season.",
     ),
     faq(
         "How do I add or extract subtitles?",
-        "Click + to add a subtitle file, ⋯ → Extract subtitles to save them out, or Match folder subtitles on All files.",
+        "Click + Add for a subtitle file, More options → Extract to get them as files, or Match folder subtitles on All files.",
     ),
     faq(
-        "What do Subtitle timing, Plain text subtitles, and Extra file info do?",
-        "Shift out-of-sync subs by 0.5s steps, strip custom fonts for TVs/phones, or clear leftover titles, tags, and chapters.",
+        "What do the subtitle and file info options do?",
+        "Subtitle timing moves early or late subtitles in 0.5s steps. Plain text subtitles drops custom fonts for TVs and phones. The two Remove switches clear leftover titles, tags, and chapters.",
     ),
 ];
 
@@ -234,6 +236,23 @@ mod title_bar_tests {
         assert!(contrast_ratio(p.accent_ink, p.bg) >= 4.5);
         assert!(contrast_ratio(p.on_control, p.accent_control) >= 4.2);
         assert!(rel_luminance(p.on_control) > 0.85);
+    }
+    #[test]
+    fn error_text_is_readable_in_both_themes() {
+        let ctx = Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let mut app = App::new(
+            &cc,
+            Some(std::env::temp_dir().join(format!("ars-danger-{}", std::process::id()))),
+        );
+        for dark in [true, false] {
+            app.settings.dark_mode = dark;
+            let p = app.palette();
+            // `button` is the fill of a selected row.
+            for behind in [p.bg, p.button] {
+                assert!(contrast_ratio(p.danger, behind) >= 4.5, "dark: {dark}");
+            }
+        }
     }
     #[test]
     fn default_accent_matches_brand_logo() {
@@ -450,15 +469,14 @@ mod title_bar_tests {
         app.page = Page::Home;
         run(&ctx, &mut app);
         assert!((app.effective_zoom - 1.32).abs() < 0.01);
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join("ars-zoom-test"));
     }
     #[test]
     fn switching_between_all_pages_tools_and_rename_tabs_never_panics() {
         let ctx = Context::default();
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
-        let mut app = App::new(
-            &cc,
-            Some(std::env::temp_dir().join(format!("ars-nav-crash-test-{}", std::process::id()))),
-        );
+        let data = std::env::temp_dir().join(format!("ars-nav-crash-test-{}", std::process::id()));
+        let mut app = App::new(&cc, Some(data.clone()));
         let run = |ctx: &Context, app: &mut App, events: Vec<egui::Event>| {
             let _ = ctx.run(
                 egui::RawInput {
@@ -532,6 +550,7 @@ mod title_bar_tests {
         click_at(&ctx, &mut app, rename_btn);
         run(&ctx, &mut app, vec![]);
         assert!(app.page == Page::Home);
+        let _ = std::fs::remove_dir_all(data);
     }
     #[test]
     fn mark_as_episode_modal_aligns_season_and_episode_steppers() {
@@ -966,6 +985,7 @@ struct Palette {
     on_control: Color32,
     accent_fill: Color32,
     selected: Color32,
+    danger: Color32,
 }
 
 fn rel_luminance(c: Color32) -> f32 {
@@ -1044,6 +1064,7 @@ impl App {
                 on_control: on_color(accent),
                 accent_fill: blend(accent, surface, 0.16),
                 selected: blend(accent, surface, 0.23),
+                danger: Color32::from_rgb(242, 158, 152),
             }
         } else {
             // Warm brownish Mondstadt parchment light palette anchored at #ECE6DA.
@@ -1067,6 +1088,7 @@ impl App {
                 on_control,
                 accent_fill: blend(accent_control, input, 0.14),
                 selected: blend(accent_control, input, 0.16),
+                danger: Color32::from_rgb(0xA9, 0x24, 0x1D),
             }
         }
     }
@@ -1120,8 +1142,8 @@ impl App {
             dormant_background_opacity: 0.0,
             active_background_opacity: 0.0,
             interact_background_opacity: 0.08,
-            dormant_handle_opacity: 0.16,
-            active_handle_opacity: 0.34,
+            dormant_handle_opacity: 0.0,
+            active_handle_opacity: 0.0,
             interact_handle_opacity: 0.55,
         };
         style.interaction.selectable_labels = false;
@@ -1380,15 +1402,21 @@ impl App {
             draw_icon(ui.painter(), icon_pos, icon_color);
             if !icon_only {
                 let text_color = if active || hovered { p.text } else { p.muted };
-                let clip = Rect::from_min_max(
-                    Pos2::new(r.left() + 36., r.top()),
-                    Pos2::new(r.right() - 8., r.bottom()),
-                );
-                ui.painter().with_clip_rect(clip).text(
-                    Pos2::new(r.left() + 38., r.center().y),
-                    Align2::LEFT_CENTER,
-                    label_tr,
-                    font,
+                let room = r.right() - 4. - (r.left() + 38.);
+                let mut galley =
+                    ui.painter()
+                        .layout_no_wrap(label_tr.to_owned(), font.clone(), text_color);
+                if galley.size().x > room {
+                    let size = (font.size * room / galley.size().x).max(11.);
+                    let font = FontId::new(size, font.family);
+                    galley = ui
+                        .painter()
+                        .layout_no_wrap(label_tr.to_owned(), font, text_color);
+                }
+                let clip = Rect::from_min_max(Pos2::new(r.left() + 36., r.top()), r.max);
+                ui.painter().with_clip_rect(clip).galley(
+                    Pos2::new(r.left() + 38., r.center().y - galley.size().y * 0.5),
+                    galley,
                     text_color,
                 );
             }
@@ -1761,8 +1789,13 @@ impl App {
         let btn_h = if compact { 30. } else { 36. };
         let (_, count, _, _) = self.row_counts();
         let y = rect.center().y - btn_h * 0.5;
-        let rename_label =
-            tr(ui.ctx(), "Rename {count} files").replace("{count}", &count.to_string());
+        let rename_label = media_pages::files_label(
+            ui.ctx(),
+            count,
+            "Rename",
+            "Rename 1 file",
+            "Rename {count} files",
+        );
         let undo_label = tr(ui.ctx(), "Undo last batch");
         let rename_font = FontId::new(
             13.,
@@ -1772,7 +1805,7 @@ impl App {
             13.,
             egui::FontFamily::Name(crate::i18n::FAMILY_SEMIBOLD.into()),
         );
-        let max_buttons_w = (rect.width() - 24.).max(180.);
+        let max_buttons_w = (rect.width() - 36.).max(180.);
         let raw_rename_w = ui
             .painter()
             .layout_no_wrap(rename_label.clone(), rename_font.clone(), p.text)
@@ -1786,6 +1819,8 @@ impl App {
             .x
             + 28.;
         let gap = 10.;
+        // The bar is wider than the page above it. Its ends line up with the list.
+        let inset = if compact { 4. } else { 10. };
         let mut rename_w = raw_rename_w.max(136.);
         let mut undo_w = raw_undo_w.max(136.);
         if rename_w + undo_w + gap > max_buttons_w {
@@ -1794,7 +1829,7 @@ impl App {
             undo_w *= scale;
         }
         let rename = Rect::from_min_size(
-            Pos2::new(rect.right() - rename_w - 4., y),
+            Pos2::new(rect.right() - inset - rename_w, y),
             Vec2::new(rename_w, btn_h),
         );
         let undo = Rect::from_min_size(
@@ -1803,7 +1838,7 @@ impl App {
         );
         let zoom_sz = if compact { 28. } else { 32. };
         let zoom_rect = Rect::from_center_size(
-            Pos2::new(rect.left() + 4. + zoom_sz * 0.5, rect.center().y),
+            Pos2::new(rect.left() + inset + 6.5, rect.center().y),
             Vec2::splat(zoom_sz),
         );
         let zoom_modified = self.settings.home_zoom_percent != 100;
@@ -1922,13 +1957,19 @@ impl App {
             Pos2::new(undo.left() - 12., rect.bottom() - 8.),
         );
         if self.error && text.width() > 40. {
-            paint_left(
-                ui,
-                text,
-                &self.status,
-                Color32::from_rgb(242, 158, 152),
-                12.,
+            let status = crate::i18n::tr_message(ui.ctx(), &self.status);
+            let cut = media_parts::paint_truncated_text(
+                ui.painter(),
+                text.left_center(),
+                text.width(),
+                &status,
+                FontId::proportional(12.),
+                p.danger,
             );
+            if cut {
+                ui.interact(text, Id::new("footer_status"), Sense::hover())
+                    .on_hover_text(status);
+            }
         }
         if squircle::squircle_button(
             ui,
@@ -2030,10 +2071,22 @@ impl App {
             rect.min + Vec2::new(2., 1.),
             Pos2::new(rect.right() - bw, rect.bottom() - 1.),
         );
+        // The end of a long path says which folder it is, so that part is shown until it is edited.
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        let editing = ui.memory(|m| m.has_focus(Id::new(id)));
+        let tail = (kind == "Browse" && !editing)
+            .then(|| path_tail(ui.painter(), text, &font, input.width() - 20.))
+            .flatten();
+        let color = if tail.is_some() {
+            Color32::TRANSPARENT
+        } else {
+            p.text
+        };
         let edit = ui.put(
             input,
             egui::TextEdit::singleline(text)
                 .id(Id::new(id))
+                .text_color(color)
                 .hint_text(
                     RichText::new(tr(
                         ui.ctx(),
@@ -2050,6 +2103,11 @@ impl App {
                 .min_size(input.size())
                 .margin(Vec2::new(10., 0.)),
         );
+        if let Some(tail) = tail.filter(|_| !edit.has_focus()) {
+            let at = Pos2::new(input.left() + 10., input.center().y);
+            ui.painter()
+                .text(at, Align2::LEFT_CENTER, tail, font, p.text);
+        }
         let r = Rect::from_min_max(
             Pos2::new(rect.right() - bw + 2., rect.top() + 3.),
             rect.max - Vec2::new(3., 3.),
@@ -2064,6 +2122,143 @@ impl App {
         };
         (edit, button.clicked())
     }
+    /// The dropdown that picks how new names are built, each with an example.
+    fn name_style(&mut self, ui: &mut Ui, rect: Rect, p: Palette) {
+        // A folder with only movies is named by the movie style.
+        let movies =
+            !self.rows.is_empty() && self.rows.iter().all(|r| r.kind == engine::MediaKind::Movie);
+        let (styles, current) = if movies {
+            (naming::MOVIE_PRESETS, &self.settings.movie_format)
+        } else {
+            (naming::EPISODE_PRESETS, &self.settings.number_format)
+        };
+        let picked = styles.iter().find(|(_, f)| f.trim() == current.trim());
+        let shown = tr(ui.ctx(), picked.map_or("Your own", |(name, _)| *name));
+        let enabled = !self.busy;
+        let sense = if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        };
+        let trigger = ui.interact(rect, Id::new("name_style"), sense);
+        let popup_id = Id::new("name_style_popup");
+        let open = enabled && egui::Popup::is_id_open(ui.ctx(), popup_id);
+        let hov = enabled && trigger.hovered();
+        if hov {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        media_parts::dropdown_box(ui, rect, shown, enabled, open, hov, p);
+        trigger.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, enabled, "Name style")
+        });
+        if !enabled {
+            return;
+        }
+        let mut chosen = None;
+        let mut make_own = false;
+        let width = ui.ctx().content_rect().width().min(324.) - 12.;
+        egui::Popup::menu(&trigger)
+            .id(popup_id)
+            .align(egui::RectAlign::BOTTOM_END)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .frame(media_parts::menu_frame(p))
+            .show(|ui| {
+                ui.set_width(width);
+                ui.spacing_mut().item_spacing.y = 0.;
+                let semibold = media_parts::semibold;
+                let show = self.series.trim();
+                let show = if show.is_empty() {
+                    tr(ui.ctx(), "Show name")
+                } else {
+                    show
+                };
+                for (name, format) in styles {
+                    let active = picked.is_some_and(|(n, _)| n == name);
+                    let (row, resp) = ui.allocate_exact_size(Vec2::new(width, 50.), Sense::click());
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if active || resp.hovered() {
+                        let fill = if active {
+                            p.selected
+                        } else {
+                            blend(p.text, p.surface, 0.06)
+                        };
+                        squircle::paint_squircle_filled(ui.painter(), row, 7.0, fill);
+                    }
+                    let example =
+                        naming::style_example(format, movies, show, tr(ui.ctx(), "Episode title"));
+                    let color = if active { p.accent_ink } else { p.text };
+                    let lines = [
+                        (-8., tr(ui.ctx(), name), semibold(13.), color),
+                        (9., &*example, FontId::proportional(12.), p.muted),
+                    ];
+                    for (dy, text, font, color) in lines {
+                        let at = Pos2::new(row.left() + 12., row.center().y + dy);
+                        let room = width - 24.;
+                        media_parts::paint_truncated_text(
+                            ui.painter(),
+                            at,
+                            room,
+                            text,
+                            font,
+                            color,
+                        );
+                    }
+                    if resp.clicked() {
+                        chosen = Some((*format).to_owned());
+                        ui.close();
+                    }
+                }
+                ui.add_space(4.);
+                media_parts::panel_divider(ui, p);
+                ui.add_space(4.);
+                let (row, resp) = ui.allocate_exact_size(Vec2::new(width, 38.), Sense::click());
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    let fill = blend(p.text, p.surface, 0.06);
+                    squircle::paint_squircle_filled(ui.painter(), row, 7.0, fill);
+                }
+                let label = ui.painter().text(
+                    Pos2::new(row.left() + 12., row.center().y),
+                    Align2::LEFT_CENTER,
+                    tr(ui.ctx(), "Make your own"),
+                    semibold(13.),
+                    p.text,
+                );
+                let hint = ui.painter().layout_no_wrap(
+                    tr(ui.ctx(), "Opens Naming rules").to_owned(),
+                    FontId::proportional(12.),
+                    p.muted,
+                );
+                let at = Pos2::new(
+                    row.right() - 12. - hint.size().x,
+                    row.center().y - hint.size().y * 0.5,
+                );
+                if at.x > label.right() + 10. {
+                    ui.painter().galley(at, hint, p.muted);
+                }
+                if resp.clicked() {
+                    make_own = true;
+                    ui.close();
+                }
+            });
+        if let Some(format) = chosen {
+            if movies {
+                self.movie_format_draft = format.clone();
+                self.settings.movie_format = format;
+            } else {
+                self.format_draft = format.clone();
+                self.settings.number_format = format;
+            }
+            self.apply_preferences(ui.ctx());
+        }
+        if make_own {
+            let tab = Id::new("naming_style_tab_movies");
+            ui.data_mut(|d| d.insert_temp(tab, movies));
+            self.navigate(Page::Configuration, ui.ctx());
+        }
+    }
     fn home(&mut self, ui: &mut Ui) {
         let p = self.palette();
         let compact = is_compact_ui(ui.ctx());
@@ -2071,32 +2266,50 @@ impl App {
         let label_offset = if compact { 20. } else { 24. };
         let width = ui.available_width();
         let top = ui.cursor().min;
-        let left = (width - 16.) * 0.6;
-        let fr = Rect::from_min_size(top + Vec2::new(0., label_offset), Vec2::new(left, field_h));
-        let sr = Rect::from_min_size(
-            top + Vec2::new(left + 16., label_offset),
-            Vec2::new(width - left - 16., field_h),
+        // Three fields in one row. A narrow window has no room for that, so the style goes below
+        // the other two, unless it is short as well.
+        let two_rows = width < 560. && ui.available_height() > 330.;
+        let row_h = label_offset + field_h + if compact { 6. } else { 10. };
+        let gap = if width < 560. { 10. } else { 16. };
+        let place = |x: f32, row: f32, w: f32| {
+            let at = top + Vec2::new(x, label_offset + row * row_h);
+            Rect::from_min_size(at, Vec2::new(w, field_h))
+        };
+        let (fr, sr, style_rect) = if two_rows {
+            let left = ((width - gap) * 0.6).round();
+            (
+                place(0., 0., left),
+                place(left + gap, 0., width - left - gap),
+                place(0., 1., width),
+            )
+        } else {
+            let room = width - gap * 2.;
+            let (left, middle) = ((room * 0.46).round(), (room * 0.255).round());
+            (
+                place(0., 0., left),
+                place(left + gap, 0., middle),
+                place(left + middle + gap * 2., 0., room - left - middle),
+            )
+        };
+        let name_font = FontId::new(
+            12.,
+            egui::FontFamily::Name(crate::i18n::FAMILY_SEMIBOLD.into()),
         );
-        ui.painter().text(
-            top,
-            Align2::LEFT_TOP,
-            tr(ui.ctx(), "Folder"),
-            FontId::new(
-                12.,
-                egui::FontFamily::Name(crate::i18n::FAMILY_SEMIBOLD.into()),
-            ),
-            p.muted,
-        );
-        ui.painter().text(
-            top + Vec2::new(left + 16., 0.),
-            Align2::LEFT_TOP,
-            tr(ui.ctx(), "Show name"),
-            FontId::new(
-                12.,
-                egui::FontFamily::Name(crate::i18n::FAMILY_SEMIBOLD.into()),
-            ),
-            p.muted,
-        );
+        for (rect, name) in [
+            (fr, "Folder"),
+            (sr, "Show name"),
+            (style_rect, "Name style"),
+        ] {
+            media_parts::paint_truncated_text(
+                ui.painter(),
+                rect.left_top() - Vec2::new(0., label_offset - 8.),
+                rect.width(),
+                tr(ui.ctx(), name),
+                name_font.clone(),
+                p.muted,
+            );
+        }
+        self.name_style(ui, style_rect, p);
         let (fe, browse) = Self::field(ui, fr, &mut self.folder, "folder", "Browse", p);
         let (se, refresh) = Self::field(ui, sr, &mut self.series, "series", "Refresh", p);
         if fe.has_focus() || se.has_focus() {
@@ -2130,10 +2343,7 @@ impl App {
         }
         ui.advance_cursor_after_rect(Rect::from_min_size(
             top,
-            Vec2::new(
-                width,
-                label_offset + field_h + if compact { 6. } else { 10. },
-            ),
+            Vec2::new(width, if two_rows { row_h * 2. } else { row_h }),
         ));
         let (_, _, selected, _) = self.row_counts();
         let heading_h = if compact { 28. } else { 36. };
@@ -2172,14 +2382,18 @@ impl App {
         let counts_avail = counts_right - counts_left;
         if counts_avail > 16. {
             let counts_font = FontId::proportional(12.);
-            let full_counts = format!(
-                "{} {}  |  {} {}",
-                self.rows.len(),
-                tr(ui.ctx(), "files"),
-                selected,
-                tr(ui.ctx(), "selected")
-            );
-            let short_counts = format!("{} {}", self.rows.len(), tr(ui.ctx(), "files"));
+            let unit = if self.rows.len() == 1 {
+                "file"
+            } else {
+                "files"
+            };
+            let short_counts = format!("{} {}", self.rows.len(), tr(ui.ctx(), unit));
+            // "0 selected" next to ticked files would only be confusing.
+            let full_counts = if selected == 0 {
+                short_counts.clone()
+            } else {
+                format!("{short_counts}  |  {selected} {}", tr(ui.ctx(), "selected"))
+            };
             let full_galley =
                 ui.painter()
                     .layout_no_wrap(full_counts, counts_font.clone(), p.muted);
@@ -2355,6 +2569,13 @@ enum ActionIcon {
     UnselectAll,
     CompactList,
     Zoom,
+}
+
+fn button_font() -> FontId {
+    FontId::new(
+        13.,
+        egui::FontFamily::Name(crate::i18n::FAMILY_SEMIBOLD.into()),
+    )
 }
 
 fn secondary_button(
@@ -2611,112 +2832,6 @@ fn icon_button(
     response.on_hover_text(tr(ui.ctx(), label))
 }
 
-fn uninstall_action(ui: &mut Ui, p: Palette, enabled: bool) -> Response {
-    let color = if enabled {
-        if p.bg.r() < 128 {
-            Color32::from_rgb(225, 131, 131)
-        } else {
-            Color32::from_rgb(170, 55, 55)
-        }
-    } else {
-        p.muted.gamma_multiply(0.45)
-    };
-    let btn_font = FontId::new(
-        13.,
-        egui::FontFamily::Name(crate::i18n::FAMILY_SEMIBOLD.into()),
-    );
-    let text = ui
-        .painter()
-        .layout_no_wrap(tr(ui.ctx(), "Uninstall").into(), btn_font, color);
-    let width = (text.size().x + 44.).max(94.);
-    let text_w = (ui.available_width() - width - 16.).max(80.);
-    let label = crate::i18n::tr_wrapped(
-        ui.painter(),
-        ui.ctx(),
-        "Uninstall Ars",
-        FontId::proportional(13.5),
-        p.text,
-        text_w,
-    );
-    let caption = crate::i18n::tr_wrapped(
-        ui.painter(),
-        ui.ctx(),
-        "Clean uninstall: removes Ars, saved settings, caches, and right-click menus completely.",
-        FontId::proportional(11.5),
-        p.muted,
-        text_w,
-    );
-    let text_h = label.size().y + 3. + caption.size().y;
-    let compact = is_compact_ui(ui.ctx());
-    let min_h = if compact { 36_f32 } else { 44_f32 };
-    let btn_h = if compact { 28_f32 } else { 34_f32 };
-    let row_h = min_h.max(text_h + 10.);
-    let (row, row_resp) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::hover());
-    if row_hovered(ui, row, &row_resp) {
-        squircle::paint_squircle_filled(
-            ui.painter(),
-            row.expand2(Vec2::new(6., 0.)),
-            8.0,
-            blend(p.text, p.bg, 0.04),
-        );
-    }
-    let top_y = row.center().y - text_h * 0.5;
-    let label_h = label.size().y;
-    ui.painter()
-        .galley(Pos2::new(row.left(), top_y), label, p.text);
-    ui.painter().galley(
-        Pos2::new(row.left(), top_y + label_h + 3.),
-        caption,
-        p.muted,
-    );
-    let rect = Rect::from_min_size(
-        Pos2::new(row.right() - width, row.center().y - btn_h * 0.5),
-        Vec2::new(width, btn_h),
-    );
-    let response = ui.interact(
-        rect,
-        Id::new("uninstall_ars"),
-        if enabled {
-            Sense::click()
-        } else {
-            Sense::hover()
-        },
-    );
-    let hovered = enabled && response.hovered();
-    squircle::paint_squircle(
-        ui.painter(),
-        rect,
-        11.0,
-        blend(color, p.surface, if hovered { 0.13 } else { 0.035 }),
-        Stroke::new(
-            1.0_f32,
-            color.gamma_multiply(if hovered { 0.75 } else { 0.35 }),
-        ),
-    );
-    let icon_w = 13.;
-    let icon_gap = 6.;
-    let content_w = icon_w + icon_gap + text.size().x;
-    let start_x = rect.center().x - content_w * 0.5;
-    let c = Pos2::new(start_x + icon_w * 0.5, rect.center().y);
-    icons::trash(ui.painter(), c, color);
-    ui.painter().galley(
-        Pos2::new(
-            start_x + icon_w + icon_gap,
-            rect.center().y - text.size().y / 2.,
-        ),
-        text,
-        color,
-    );
-    if hovered {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, "Uninstall Ars")
-    });
-    response
-}
-
 fn select_container(
     settings: &mut Settings,
     anchor: &mut Option<(usize, bool)>,
@@ -2827,7 +2942,7 @@ mod wave2_ui_tests {
                         egui::Popup::close_id(ctx, Id::new("occlusion_test_popup"));
                     }
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        setting_row(ui, "Default season number", p, |ui| {
+                        setting_row_with_info(ui, "Default season number", p, |ui| {
                             let _ = ui.label("1");
                         });
                         toggle(ui, "Compact mode", val, p);
@@ -2936,6 +3051,28 @@ fn container_options(ui: &mut Ui, settings: &mut Settings, p: Palette) {
     });
 }
 
+/// The last folders of a path that is wider than its field, or `None` when all of it fits.
+fn path_tail(painter: &egui::Painter, path: &str, font: &FontId, max_w: f32) -> Option<String> {
+    let fits = |text: &str| {
+        let text = painter.layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE);
+        text.size().x <= max_w
+    };
+    if path.is_empty() || fits(path) {
+        return None;
+    }
+    let mut starts = path.match_indices(['\\', '/']).map(|(at, _)| at);
+    let folder = starts.find_map(|at| {
+        let tail = format!("…{}", &path[at..]);
+        (tail.len() > 4 && fits(&tail)).then_some(tail)
+    });
+    folder.or_else(|| {
+        let mut chars = path.char_indices().map(|(at, _)| at);
+        chars.find_map(|at| {
+            let tail = format!("…{}", &path[at..]);
+            fits(&tail).then_some(tail)
+        })
+    })
+}
 fn container_choice(ui: &mut Ui, label: &str, selected: bool, p: Palette) -> Response {
     let text_width = ui
         .painter()
@@ -2981,9 +3118,6 @@ fn row_divider(ui: &mut Ui, p: Palette) {
         [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
         Stroke::new(1.0_f32, p.line.gamma_multiply(0.36)),
     );
-}
-fn setting_row(ui: &mut Ui, label: &str, p: Palette, right: impl FnOnce(&mut Ui)) {
-    let _ = setting_row_inner(ui, label, false, p, right);
 }
 fn setting_row_with_info(
     ui: &mut Ui,
@@ -3066,66 +3200,31 @@ fn setting_row_inner(
     right(&mut child);
     info_clicked
 }
-fn action_row_with_caption(
-    ui: &mut Ui,
-    label: &str,
-    caption: Option<&str>,
-    right_reserve: f32,
-    p: Palette,
-    right: impl FnOnce(&mut Ui),
-) {
-    let text_w = (ui.available_width() - right_reserve.max(112.) - 18.).max(100.);
-    let title_galley = crate::i18n::tr_wrapped(
-        ui.painter(),
-        ui.ctx(),
-        label,
-        FontId::proportional(13.5),
-        p.text,
-        text_w,
-    );
-    let caption_galley = caption.filter(|c| !c.is_empty()).map(|c| {
-        crate::i18n::tr_wrapped(
-            ui.painter(),
-            ui.ctx(),
-            c,
-            FontId::proportional(11.5),
-            p.muted,
-            text_w,
-        )
-    });
-    let text_h = match &caption_galley {
-        Some(cap) => title_galley.size().y + 3. + cap.size().y,
-        None => title_galley.size().y,
-    };
-    let min_h = if is_compact_ui(ui.ctx()) { 36. } else { 44. };
-    let row_h = (text_h + 10.).max(min_h);
-    let (row, resp) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::hover());
-    if row_hovered(ui, row, &resp) {
-        squircle::paint_squircle_filled(
-            ui.painter(),
-            row.expand2(Vec2::new(6., 0.)),
-            8.0,
-            blend(p.text, p.bg, 0.04),
-        );
-    }
-    let top_y = row.center().y - text_h * 0.5;
-    let title_h = title_galley.size().y;
-    ui.painter()
-        .galley(Pos2::new(row.left(), top_y), title_galley, p.text);
-    if let Some(cap) = caption_galley {
-        ui.painter()
-            .galley(Pos2::new(row.left(), top_y + title_h + 3.), cap, p.muted);
-    }
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(row)
-            .layout(Layout::right_to_left(egui::Align::Center)),
-    );
-    right(&mut child);
-}
 fn toggle(ui: &mut Ui, label: &str, value: &mut bool, p: Palette) {
     let _ = toggle_inner(ui, label, value, false, p);
+}
+fn paint_switch(ui: &Ui, track: Rect, id: Id, on: bool, p: Palette) {
+    let t = ui.ctx().animate_bool_with_time(id, on, 0.12);
+    let off_track = if p.bg.r() < 128 {
+        Color32::from_gray(76)
+    } else {
+        Color32::from_rgb(0xC2, 0xB7, 0xA4)
+    };
+    let knob_off = if p.bg.r() < 128 {
+        p.text
+    } else {
+        Color32::from_rgb(0xFC, 0xFA, 0xF5)
+    };
+    ui.painter()
+        .rect_filled(track, 11, blend(p.accent_control, off_track, t));
+    ui.painter().circle_filled(
+        Pos2::new(
+            egui::lerp((track.left() + 11.)..=(track.right() - 11.), t),
+            track.center().y,
+        ),
+        7.8,
+        blend(p.on_control, knob_off, t),
+    );
 }
 fn toggle_with_caption(ui: &mut Ui, label: &str, caption: &str, value: &mut bool, p: Palette) {
     let max_w = (ui.available_width() - 48.).max(80.);
@@ -3178,31 +3277,11 @@ fn toggle_with_caption(ui: &mut Ui, label: &str, caption: &str, value: &mut bool
         cap_galley,
         cap_color,
     );
-    let t = ui.ctx().animate_bool_with_time(response.id, *value, 0.12);
     let track = Rect::from_center_size(
         Pos2::new(rect.right() - 19., rect.center().y),
         Vec2::new(38., 22.),
     );
-    let off_track = if p.bg.r() < 128 {
-        Color32::from_gray(76)
-    } else {
-        Color32::from_rgb(0xC2, 0xB7, 0xA4)
-    };
-    let knob_off = if p.bg.r() < 128 {
-        p.text
-    } else {
-        Color32::from_rgb(0xFC, 0xFA, 0xF5)
-    };
-    ui.painter()
-        .rect_filled(track, 11, blend(p.accent_control, off_track, t));
-    ui.painter().circle_filled(
-        Pos2::new(
-            egui::lerp((track.left() + 11.)..=(track.right() - 11.), t),
-            track.center().y,
-        ),
-        7.8,
-        blend(p.on_control, knob_off, t),
-    );
+    paint_switch(ui, track, response.id, *value, p);
 }
 fn toggle_with_info(ui: &mut Ui, label: &str, value: &mut bool, p: Palette) -> bool {
     toggle_inner(ui, label, value, true, p)
@@ -3355,10 +3434,6 @@ fn paint_left_font(ui: &Ui, rect: Rect, text: &str, color: Color32, font: FontId
         .with_clip_rect(rect.intersect(ui.clip_rect()))
         .text(rect.left_center(), Align2::LEFT_CENTER, text, font, color);
 }
-fn paint_left(ui: &Ui, rect: Rect, text: &str, color: Color32, size: f32) {
-    paint_left_font(ui, rect, text, color, FontId::proportional(size));
-}
-
 fn format_index(ui: &mut Ui, movie: bool, draft: &mut String, p: Palette) {
     let state_id = Id::new(if movie {
         "movie_index_open"

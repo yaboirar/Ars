@@ -1,6 +1,5 @@
-use super::ffmpeg::{
-    FfmpegBackend, ffmpeg_file_arg, map_proc_err, parse_progress_secs, summarize_stderr,
-};
+use super::compat::{container_for_ext, is_mp4_family};
+use super::ffmpeg::{FfmpegBackend, ProgressReader, ffmpeg_file_arg, job_failed, map_proc_err};
 use super::fs_safe;
 use super::process::run_command_cancelable;
 use super::{JobProgress, MediaError, MediaProbe, StreamKind, TargetContainer, language_display};
@@ -16,14 +15,6 @@ pub enum TrackFilter {
     KeepAll,
     KeepPreferredOnly,
     RemoveAll,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum MetadataStrip {
-    #[default]
-    Keep,
-    CleanTags,
-    StripAll,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,7 +36,7 @@ pub struct TrackEntry {
     pub is_forced: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct BatchTrackRules {
     pub preferred_audio_lang: Option<String>,
     pub audio_filter: TrackFilter,
@@ -54,7 +45,8 @@ pub struct BatchTrackRules {
     pub auto_pair_subs: bool,
     pub strip_subtitle_styling: bool,
     pub subtitle_shift_ms: i64,
-    pub metadata_strip: MetadataStrip,
+    pub remove_tags: bool,
+    pub remove_chapters: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -65,7 +57,8 @@ pub struct TrackEditPlan {
     pub external_subs: Vec<ExternalSub>,
     pub strip_subtitle_styling: bool,
     pub subtitle_shift_ms: i64,
-    pub metadata_strip: MetadataStrip,
+    pub remove_tags: bool,
+    pub remove_chapters: bool,
     pub replace_original: bool,
     pub expected_duration_secs: Option<f64>,
 }
@@ -273,11 +266,7 @@ pub fn apply_batch_rules_with_nearby(
 
     // Audio filter & ordering.
     match rules.audio_filter {
-        TrackFilter::KeepAll => {
-            for t in audio.iter_mut() {
-                t.keep = true;
-            }
-        }
+        TrackFilter::KeepAll => {}
         TrackFilter::RemoveAll => {
             for t in audio.iter_mut() {
                 t.keep = false;
@@ -289,13 +278,10 @@ pub fn apply_batch_rules_with_nearby(
                 let has_match = audio
                     .iter()
                     .any(|t| lang_matches(t.language.as_deref(), pref));
+                // A file without that language keeps what it has.
                 if has_match {
                     for t in audio.iter_mut() {
                         t.keep = lang_matches(t.language.as_deref(), pref);
-                    }
-                } else {
-                    for t in audio.iter_mut() {
-                        t.keep = true;
                     }
                 }
             }
@@ -316,11 +302,7 @@ pub fn apply_batch_rules_with_nearby(
 
     // Subtitle filter & ordering.
     match rules.sub_filter {
-        TrackFilter::KeepAll => {
-            for t in subtitles.iter_mut() {
-                t.keep = true;
-            }
-        }
+        TrackFilter::KeepAll => {}
         TrackFilter::RemoveAll => {
             for t in subtitles.iter_mut() {
                 t.keep = false;
@@ -343,10 +325,6 @@ pub fn apply_batch_rules_with_nearby(
                         t.keep = lang_matches(t.language.as_deref(), pref);
                     }
                     external_subs.retain(|s| lang_matches(s.language.as_deref(), pref));
-                } else {
-                    for t in subtitles.iter_mut() {
-                        t.keep = true;
-                    }
                 }
             }
         }
@@ -434,40 +412,43 @@ pub fn track_label(entry: &TrackEntry, fallback_idx: usize) -> String {
     parts.join(" · ")
 }
 
-fn target_ext_and_muxer(source: &Path) -> (String, &'static str, bool) {
-    let ext = source
+/// The container to write, and whether it matches the name the video already has.
+fn output_container(source: &Path) -> (TargetContainer, bool) {
+    let known = source
         .extension()
         .and_then(|e| e.to_str())
-        .unwrap_or("mkv")
-        .to_ascii_lowercase();
-    let container = match ext.as_str() {
-        "mp4" => TargetContainer::Mp4,
-        "m4v" => TargetContainer::M4v,
-        "mov" => TargetContainer::Mov,
-        "3gp" => TargetContainer::ThreeGp,
-        "webm" => TargetContainer::WebM,
-        "avi" => TargetContainer::Avi,
-        "flv" => TargetContainer::Flv,
-        "wmv" => TargetContainer::Wmv,
-        "ts" => TargetContainer::Ts,
-        "m2ts" => TargetContainer::M2ts,
-        "mpg" | "mpeg" => TargetContainer::Mpg,
-        "ogv" => TargetContainer::Ogv,
-        "mxf" => TargetContainer::Mxf,
-        _ => TargetContainer::Mkv,
-    };
-    let is_mp4_family = matches!(
-        container,
-        TargetContainer::Mp4
-            | TargetContainer::M4v
-            | TargetContainer::Mov
-            | TargetContainer::ThreeGp
-    );
-    (
-        container.ext().to_owned(),
-        container.ffmpeg_muxer(),
-        is_mp4_family,
-    )
+        .and_then(container_for_ext);
+    (known.unwrap_or(TargetContainer::Mkv), known.is_some())
+}
+
+fn holds_text_subtitles(container: TargetContainer) -> bool {
+    is_mp4_family(container) || matches!(container, TargetContainer::Mkv | TargetContainer::WebM)
+}
+
+fn subtitle_codec(container: TargetContainer, codec: &str, plain_text: bool) -> &'static str {
+    match container {
+        c if is_mp4_family(c) => "mov_text",
+        TargetContainer::WebM if codec == "webvtt" && !plain_text => "copy",
+        TargetContainer::WebM => "webvtt",
+        TargetContainer::Mkv
+            if !is_bitmap_subtitle(codec)
+                && (plain_text || matches!(codec, "mov_text" | "text")) =>
+        {
+            "srt"
+        }
+        _ => "copy",
+    }
+}
+
+/// Camera data worth carrying over. Timecode and chapter tracks are skipped because FFmpeg
+/// writes those again by itself, and copying them can make it refuse the whole file.
+fn keeps_data_track(container: TargetContainer, tag: &str) -> bool {
+    match container {
+        TargetContainer::Mp4 | TargetContainer::M4v => tag == "gpmd",
+        TargetContainer::Mov => !matches!(tag, "tmcd" | "text"),
+        TargetContainer::Ts | TargetContainer::M2ts | TargetContainer::Mxf => true,
+        _ => false,
+    }
 }
 
 fn sanitize_language_tag(raw: &str) -> Option<String> {
@@ -488,6 +469,13 @@ fn sanitize_language_tag(raw: &str) -> Option<String> {
     }
     Some(clean)
 }
+
+/// Drops the lines that end before the video starts and cuts the ones that run into it. Without
+/// this, FFmpeg moves everything back until no line is early, which undoes part of the shift.
+const DROP_EARLY_LINES: &str = concat!(
+    "noise=drop=lt(pts+duration\\,0),",
+    "setts=ts=max(PTS\\,0):duration=if(lt(PTS\\,0)\\,PTS+DURATION\\,DURATION)"
+);
 
 fn disposition_flag(is_default: bool, is_forced: bool) -> &'static str {
     match (is_default, is_forced) {
@@ -514,13 +502,22 @@ pub fn apply_tracks(
     fs_safe::check_free_space(parent, fs_safe::required_space_for(source_size))
         .map_err(MediaError::Failed)?;
 
-    let (target_ext, muxer, is_mp4_family) = target_ext_and_muxer(&plan.source);
+    let (container, keeps_name) = output_container(&plan.source);
+    let mp4_family = is_mp4_family(container);
+    if !plan.external_subs.is_empty() && !holds_text_subtitles(container) {
+        return Err(MediaError::Failed(format!(
+            "{} files cannot hold added subtitles. Change the format to MKV or MP4 first.",
+            container.label()
+        )));
+    }
+    let source_probe = backend.probe_with_cancel(&plan.source, cancel)?;
     let temp =
-        fs_safe::create_sibling_temp_path(parent, &target_ext).map_err(MediaError::Failed)?;
-    let final_output = if plan.replace_original {
+        fs_safe::create_sibling_temp_path(parent, container.ext()).map_err(MediaError::Failed)?;
+    // Keep the old name only when the new file really is that type.
+    let final_output = if plan.replace_original && keeps_name {
         plan.source.clone()
     } else {
-        fs_safe::non_colliding_output_path(&plan.source, &target_ext, "edited")
+        fs_safe::non_colliding_output_path(&plan.source, container.ext(), "edited")
             .map_err(MediaError::Failed)?
     };
 
@@ -528,7 +525,7 @@ pub fn apply_tracks(
     let kept_subs: Vec<&TrackEntry> = plan
         .subtitles
         .iter()
-        .filter(|t| t.keep && !(is_mp4_family && is_bitmap_subtitle(&t.codec)))
+        .filter(|t| t.keep && !(mp4_family && is_bitmap_subtitle(&t.codec)))
         .collect();
 
     let mut args = vec![
@@ -541,6 +538,9 @@ pub fn apply_tracks(
         OsString::from("pipe:1"),
         OsString::from("-stats_period"),
         OsString::from("0.2"),
+        // AVI, MPG and VOB leave out some timestamps that MKV insists on.
+        OsString::from("-fflags"),
+        OsString::from("+genpts"),
     ];
     super::ffmpeg::push_input_whitelists(&mut args);
     args.push(OsString::from("-i"));
@@ -600,36 +600,19 @@ pub fn apply_tracks(
     }
 
     // Preserve attachments (fonts) inside MKV so styled subtitles keep rendering.
-    if target_ext == "mkv" {
+    if container == TargetContainer::Mkv {
         args.push(OsString::from("-map"));
         args.push(OsString::from("0:t?"));
     }
-    // Preserve telemetry/timecode data streams (e.g. gpmd, tmcd) unless stripping all metadata.
-    let keep_data_streams = plan.metadata_strip != MetadataStrip::StripAll
-        && matches!(
-            target_ext.as_str(),
-            "mp4" | "mov" | "m4v" | "mkv" | "ts" | "m2ts" | "mxf"
-        );
-    if keep_data_streams {
-        args.push(OsString::from("-map"));
-        args.push(OsString::from("0:d?"));
-    }
 
-    // Metadata stripping rules.
-    match plan.metadata_strip {
-        MetadataStrip::Keep => {}
-        MetadataStrip::CleanTags => {
-            args.push(OsString::from("-map_metadata"));
-            args.push(OsString::from("-1"));
-            args.push(OsString::from("-map_chapters"));
-            args.push(OsString::from("0"));
-        }
-        MetadataStrip::StripAll => {
-            args.push(OsString::from("-map_metadata"));
-            args.push(OsString::from("-1"));
-            args.push(OsString::from("-map_chapters"));
-            args.push(OsString::from("-1"));
-        }
+    if plan.remove_tags {
+        args.push(OsString::from("-map_metadata"));
+        args.push(OsString::from("-1"));
+    }
+    if plan.remove_tags || plan.remove_chapters {
+        let chapters = if plan.remove_chapters { "-1" } else { "0" };
+        args.push(OsString::from("-map_chapters"));
+        args.push(OsString::from(chapters));
     }
 
     // Zero video & audio re-encoding.
@@ -637,52 +620,46 @@ pub fn apply_tracks(
     args.push(OsString::from("copy"));
     args.push(OsString::from("-c:a"));
     args.push(OsString::from("copy"));
-    if target_ext == "mkv" {
+    if container == TargetContainer::Mkv {
         args.push(OsString::from("-c:t"));
         args.push(OsString::from("copy"));
     }
-    if keep_data_streams {
-        args.push(OsString::from("-c:d"));
-        args.push(OsString::from("copy"));
+
+    for (i, s) in kept_subs.iter().enumerate() {
+        let codec = s.codec.to_ascii_lowercase();
+        args.push(OsString::from(format!("-c:s:{i}")));
+        args.push(OsString::from(subtitle_codec(
+            container,
+            &codec,
+            plan.strip_subtitle_styling,
+        )));
+    }
+    for (j, ext_sub) in plan.external_subs.iter().enumerate() {
+        let i = kept_subs.len() + j;
+        let ext = ext_sub
+            .path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        args.push(OsString::from(format!("-c:s:{i}")));
+        args.push(OsString::from(subtitle_codec(
+            container,
+            &ext,
+            plan.strip_subtitle_styling,
+        )));
     }
 
-    let total_subs = kept_subs.len() + plan.external_subs.len();
-    if total_subs > 0 {
-        for (i, s) in kept_subs.iter().enumerate() {
-            let codec = if is_mp4_family {
-                "mov_text"
-            } else if plan.strip_subtitle_styling && !is_bitmap_subtitle(&s.codec) {
-                "srt"
-            } else {
-                "copy"
-            };
-            args.push(OsString::from(format!("-c:s:{i}")));
-            args.push(OsString::from(codec));
-        }
-        for (j, ext_sub) in plan.external_subs.iter().enumerate() {
-            let i = kept_subs.len() + j;
-            let is_srt = ext_sub
-                .path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("srt"));
-            let codec = if is_mp4_family {
-                "mov_text"
-            } else if plan.strip_subtitle_styling && !is_srt {
-                "srt"
-            } else {
-                "copy"
-            };
-            args.push(OsString::from(format!("-c:s:{i}")));
-            args.push(OsString::from(codec));
-        }
+    if plan.subtitle_shift_ms < 0 && kept_subs.len() + plan.external_subs.len() > 0 {
+        args.push(OsString::from("-bsf:s"));
+        args.push(OsString::from(DROP_EARLY_LINES));
     }
 
     // Explicit audio dispositions & optional tag cleanup.
     for (i, a) in kept_audio.iter().enumerate() {
         args.push(OsString::from(format!("-disposition:a:{i}")));
         args.push(OsString::from(disposition_flag(a.is_default, a.is_forced)));
-        if plan.metadata_strip != MetadataStrip::Keep {
+        if plan.remove_tags {
             args.push(OsString::from(format!("-metadata:s:a:{i}")));
             args.push(OsString::from("title="));
             if let Some(lang) = a.language.as_deref().and_then(sanitize_language_tag) {
@@ -696,7 +673,7 @@ pub fn apply_tracks(
     for (i, s) in kept_subs.iter().enumerate() {
         args.push(OsString::from(format!("-disposition:s:{i}")));
         args.push(OsString::from(disposition_flag(s.is_default, s.is_forced)));
-        if plan.metadata_strip != MetadataStrip::Keep {
+        if plan.remove_tags {
             args.push(OsString::from(format!("-metadata:s:s:{i}")));
             args.push(OsString::from("title="));
             if let Some(lang) = s.language.as_deref().and_then(sanitize_language_tag) {
@@ -715,64 +692,89 @@ pub fn apply_tracks(
         }
     }
 
-    if is_mp4_family {
+    if mp4_family {
         args.push(OsString::from("-movflags"));
         args.push(OsString::from("+faststart"));
-        if kept_audio
-            .iter()
-            .any(|a| matches!(a.codec.to_ascii_lowercase().as_str(), "flac" | "opus"))
-        {
+        if kept_audio.iter().any(|a| {
+            matches!(
+                a.codec.to_ascii_lowercase().as_str(),
+                "flac" | "opus" | "truehd"
+            )
+        }) {
             args.push(OsString::from("-strict"));
             args.push(OsString::from("-2"));
         }
     }
 
-    args.push(OsString::from("-f"));
-    args.push(OsString::from(muxer));
-    args.push(ffmpeg_file_arg(&temp));
+    let data_tracks: Vec<u32> = if plan.remove_tags && plan.remove_chapters {
+        Vec::new()
+    } else {
+        source_probe
+            .streams
+            .iter()
+            .filter(|s| s.kind == StreamKind::Data && keeps_data_track(container, &s.codec))
+            .map(|s| s.index)
+            .collect()
+    };
+    let full_args = |with_data: bool| {
+        let mut full = args.clone();
+        if with_data {
+            for index in &data_tracks {
+                full.push(OsString::from("-map"));
+                full.push(OsString::from(format!("0:{index}")));
+            }
+            full.push(OsString::from("-c:d"));
+            full.push(OsString::from("copy"));
+        }
+        full.push(OsString::from("-f"));
+        full.push(OsString::from(container.ffmpeg_muxer()));
+        full.push(ffmpeg_file_arg(&temp));
+        full
+    };
 
     on_progress(JobProgress {
         fraction: Some(0.0),
-        speed: None,
+        secs_left: None,
         status: "Updating tracks…".into(),
     });
 
     let expected = plan.expected_duration_secs;
-    let mut last_speed: Option<String> = None;
+    let mut reader = ProgressReader::new("Saving", expected).or_by_size(source_size);
     let mut cb = |line: &str| {
-        if let Some(spd) = line.strip_prefix("speed=") {
-            let s = spd.trim();
-            if !s.is_empty() && s != "N/A" {
-                last_speed = Some(s.to_owned());
-            }
-        } else if let Some(t) = parse_progress_secs(line) {
-            let frac = expected
-                .filter(|d| *d > 0.1)
-                .map(|d| (t / d).clamp(0.0, 0.99) as f32);
-            on_progress(JobProgress {
-                fraction: frac,
-                speed: last_speed.clone(),
-                status: format!("Saving ({})", super::format_duration(t)),
-            });
+        if let Some(step) = reader.read(line) {
+            on_progress(step);
         }
     };
 
-    let proc_res = run_command_cancelable(&backend.paths.ffmpeg, &args, cancel, Some(&mut cb));
-    let out = match proc_res {
-        Ok(out) => out,
-        Err(e) => {
-            let _ = std::fs::remove_file(engine::extended_path(&temp));
-            return Err(map_proc_err(e));
+    let mut with_data = !data_tracks.is_empty();
+    let out = loop {
+        match run_command_cancelable(
+            &backend.paths.ffmpeg,
+            &full_args(with_data),
+            cancel,
+            Some(&mut cb),
+        ) {
+            // The format refused the camera data before anything was written.
+            Ok(out)
+                if with_data && !out.success && out.stderr.contains("Could not write header") =>
+            {
+                with_data = false;
+            }
+            Ok(out) => break out,
+            Err(e) => {
+                let _ = std::fs::remove_file(engine::extended_path(&temp));
+                return Err(map_proc_err(e));
+            }
         }
     };
     if !out.success {
         let _ = std::fs::remove_file(engine::extended_path(&temp));
-        return Err(MediaError::Failed(summarize_stderr(&out.stderr)));
+        return Err(job_failed(&out.stderr));
     }
 
     on_progress(JobProgress {
         fraction: Some(0.99),
-        speed: last_speed,
+        secs_left: None,
         status: "Verifying output…".into(),
     });
 
@@ -780,11 +782,18 @@ pub fn apply_tracks(
         let _ = std::fs::remove_file(engine::extended_path(&temp));
         return Err(MediaError::Canceled);
     }
+    let source_video = || {
+        source_probe
+            .streams
+            .iter()
+            .filter(|s| s.kind == StreamKind::Video && !s.is_attached_pic)
+    };
     let expected_out = super::ffmpeg::ExpectedOutput {
         duration_secs: expected,
-        min_video: 0,
+        min_video: source_video().count(),
         min_audio: kept_audio.len(),
         min_subtitles: kept_subs.len() + plan.external_subs.len(),
+        raw_video_ok: source_video().any(|s| s.codec == "rawvideo"),
         min_size_if_no_duration: None,
     };
     let mut out_size = 0u64;
@@ -808,23 +817,21 @@ pub fn apply_tracks(
         }
     })?;
 
-    // MP4/MOV cannot hold picture-based subtitles; say so instead of dropping them silently.
+    // Say what was left out instead of dropping it silently.
     let skipped_bitmap = plan
         .subtitles
         .iter()
-        .filter(|t| t.keep && is_mp4_family && is_bitmap_subtitle(&t.codec))
+        .filter(|t| t.keep && mp4_family && is_bitmap_subtitle(&t.codec))
         .count();
-    let trash_warning = if skipped_bitmap > 0 {
-        let note = format!(
-            "Done. {skipped_bitmap} picture subtitle track(s) were left out because this format cannot store them."
-        );
-        Some(match trash_warning {
-            Some(w) => format!("{note} {w}"),
-            None => note,
-        })
-    } else {
-        trash_warning
-    };
+    let mut notes: Vec<&str> = Vec::new();
+    if skipped_bitmap > 0 {
+        notes.push("Picture subtitles were left out. This format cannot store them.");
+    }
+    if !data_tracks.is_empty() && !with_data {
+        notes.push("Extra camera data was left out. This format cannot store it.");
+    }
+    notes.extend(trash_warning.as_deref());
+    let trash_warning = notes.first().map(|note| (*note).to_owned());
 
     Ok(TrackOutcome {
         output_path,
@@ -912,8 +919,8 @@ pub fn extract_subtitles(
 
         on_progress(JobProgress {
             fraction: Some(pos as f32 / targets.len() as f32),
-            speed: None,
-            status: format!("Extracting subtitle {} of {}…", pos + 1, targets.len()),
+            secs_left: None,
+            status: "Extracting…".into(),
         });
 
         let mut args = vec![
@@ -933,6 +940,10 @@ pub fn extract_subtitles(
         args.push(OsString::from(format!("0:{}", entry.stream_index)));
         args.push(OsString::from("-c:s"));
         args.push(OsString::from(sub_codec));
+        if shift_ms < 0 {
+            args.push(OsString::from("-bsf:s"));
+            args.push(OsString::from(DROP_EARLY_LINES));
+        }
         args.push(ffmpeg_file_arg(&temp));
 
         let out =
@@ -942,7 +953,7 @@ pub fn extract_subtitles(
             })?;
         if !out.success {
             let _ = std::fs::remove_file(engine::extended_path(&temp));
-            return Err(MediaError::Failed(summarize_stderr(&out.stderr)));
+            return Err(job_failed(&out.stderr));
         }
         let ok_non_empty = std::fs::symlink_metadata(engine::extended_path(&temp))
             .map(|m| m.len() > 0)
@@ -962,8 +973,8 @@ pub fn extract_subtitles(
 
     on_progress(JobProgress {
         fraction: Some(1.0),
-        speed: None,
-        status: format!("Saved {} subtitle file(s).", saved.len()),
+        secs_left: None,
+        status: "Verifying output…".into(),
     });
     Ok(saved)
 }
@@ -1086,7 +1097,8 @@ mod tests {
                 external_subs: Vec::new(),
                 strip_subtitle_styling: false,
                 subtitle_shift_ms: 0,
-                metadata_strip: MetadataStrip::CleanTags,
+                remove_tags: true,
+                remove_chapters: false,
                 replace_original: false,
                 expected_duration_secs: probe.duration_secs,
             },
@@ -1109,6 +1121,155 @@ mod tests {
         assert_eq!(out_subs.len(), 1);
         assert_eq!(out_subs[0].language.as_deref(), Some("eng"));
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn subtitles_can_be_moved_to_before_the_video_starts() {
+        let Some(paths) = discover_ffmpeg(&engine::data_dir()) else {
+            return;
+        };
+        let backend = FfmpegBackend::new(paths.clone());
+        let root = std::env::temp_dir().join(format!("ars-tracks-early-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let srt = root.join("lines.srt");
+        let line =
+            |n, from, to| format!("{n}\n00:00:0{from},000 --> 00:00:0{to},000\nline {n}\n\n");
+        std::fs::write(&srt, line(1, 1, 2) + &line(2, 2, 4) + &line(3, 5, 6)).unwrap();
+        for ext in ["mkv", "mp4"] {
+            let src = root.join(format!("movie.{ext}"));
+            let mut args: Vec<OsString> = ["-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i"]
+                .map(OsString::from)
+                .into();
+            args.push("testsrc2=duration=8:size=128x72:rate=10".into());
+            args.push("-i".into());
+            args.push(ffmpeg_file_arg(&srt));
+            let text = if ext == "mkv" { "srt" } else { "mov_text" };
+            args.extend(
+                ["-map", "0", "-map", "1", "-c:v", "libx264", "-c:s", text].map(OsString::from),
+            );
+            args.push(ffmpeg_file_arg(&src));
+            run_ff(&paths.ffmpeg, &args);
+            let probe = backend.probe(&src).unwrap();
+            let (audio, subtitles) = tracks_from_probe(&probe);
+            let cancel = AtomicBool::new(false);
+            // Three seconds earlier: the first line is over before the video starts, the second
+            // one is cut, and the third one moves from 5 to 2.
+            let expected = [(0., 1.), (2., 1.)];
+            let plan = TrackEditPlan {
+                source: src.clone(),
+                audio,
+                subtitles: subtitles.clone(),
+                external_subs: Vec::new(),
+                strip_subtitle_styling: false,
+                subtitle_shift_ms: -3000,
+                remove_tags: false,
+                remove_chapters: false,
+                replace_original: false,
+                expected_duration_secs: probe.duration_secs,
+            };
+            let done = apply_tracks(&backend, &plan, &cancel, &mut |_| {}).unwrap();
+            let after = backend.probe(&done.output_path).unwrap();
+            assert!(
+                after.start_time_secs.unwrap() < 0.05,
+                "{ext}: the video moved"
+            );
+            assert!((after.duration_secs.unwrap() - 8.).abs() < 0.2, "{ext}");
+            let saved = extract_subtitles(
+                &backend,
+                &src,
+                &subtitles,
+                false,
+                -3000,
+                &cancel,
+                &mut |_| {},
+            )
+            .unwrap();
+            for file in [done.output_path, saved[0].clone()] {
+                let out = std::process::Command::new(&paths.ffprobe)
+                    .args(["-v", "error", "-select_streams", "s:0", "-show_entries"])
+                    .args(["packet=pts_time,duration_time,size", "-of", "csv=p=0"])
+                    .arg(ffmpeg_file_arg(&file))
+                    .output()
+                    .unwrap();
+                let lines: Vec<(f64, f64)> = String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .filter_map(|l| {
+                        let v: Vec<f64> =
+                            l.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+                        // MP4 fills the time between two lines with empty ones of 2 bytes.
+                        (v.len() == 3 && v[2] > 2.).then(|| (v[0], v[1]))
+                    })
+                    .collect();
+                assert_eq!(lines.len(), 2, "{}: {lines:?}", file.display());
+                for ((from, long), (want_from, want_long)) in lines.iter().zip(expected) {
+                    assert!((from - want_from).abs() < 0.05, "{ext}: {lines:?}");
+                    assert!((long - want_long).abs() < 0.05, "{ext}: {lines:?}");
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn titles_and_chapters_are_removed_independently() {
+        let Some(paths) = discover_ffmpeg(&engine::data_dir()) else {
+            return;
+        };
+        let backend = FfmpegBackend::new(paths.clone());
+        let root = std::env::temp_dir().join(format!("ars-tracks-chap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let meta = root.join("meta.txt");
+        let text = ";FFMETADATA1\ntitle=Old title\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=500\ntitle=One\n";
+        std::fs::write(&meta, text).unwrap();
+        let src = root.join("movie.mkv");
+        let mut args: Vec<OsString> = ["-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i"]
+            .map(OsString::from)
+            .into();
+        args.push("testsrc2=duration=1:size=128x72:rate=10".into());
+        args.push("-i".into());
+        args.push(ffmpeg_file_arg(&meta));
+        args.extend(["-map", "0:v", "-map_metadata", "1", "-c:v", "libx264"].map(OsString::from));
+        args.push(ffmpeg_file_arg(&src));
+        run_ff(&paths.ffmpeg, &args);
+
+        let probe = backend.probe(&src).unwrap();
+        for (tags, chapters) in [(true, false), (false, true), (true, true), (false, false)] {
+            let plan = TrackEditPlan {
+                source: src.clone(),
+                audio: Vec::new(),
+                subtitles: Vec::new(),
+                external_subs: Vec::new(),
+                strip_subtitle_styling: false,
+                subtitle_shift_ms: 0,
+                remove_tags: tags,
+                remove_chapters: chapters,
+                replace_original: false,
+                expected_duration_secs: probe.duration_secs,
+            };
+            let done = apply_tracks(&backend, &plan, &AtomicBool::new(false), &mut |_| {}).unwrap();
+            let show = [
+                "-v",
+                "error",
+                "-show_chapters",
+                "-show_entries",
+                "format_tags=title",
+            ];
+            let out = std::process::Command::new(&paths.ffprobe)
+                .args(show)
+                .arg(ffmpeg_file_arg(&done.output_path))
+                .output()
+                .unwrap();
+            let out = String::from_utf8_lossy(&out.stdout).into_owned();
+            assert_eq!(out.contains("Old title"), !tags, "{tags} {chapters}: {out}");
+            assert_eq!(
+                out.contains("[CHAPTER]"),
+                !chapters,
+                "{tags} {chapters}: {out}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1169,7 +1330,8 @@ mod tests {
                 external_subs: ext,
                 strip_subtitle_styling: false,
                 subtitle_shift_ms: 1000,
-                metadata_strip: MetadataStrip::Keep,
+                remove_tags: false,
+                remove_chapters: false,
                 replace_original: false,
                 expected_duration_secs: probe.duration_secs,
             },
@@ -1226,5 +1388,86 @@ mod tests {
         assert_eq!(sanitize_language_tag("jpn\n-i"), Some("jpn-i".into()));
         assert_eq!(sanitize_language_tag("a\0b"), Some("ab".into()));
         assert_eq!(sanitize_language_tag("___---"), None);
+    }
+
+    #[test]
+    fn edits_phone_clips_and_adds_subtitles_only_where_they_fit() {
+        let Some(paths) = discover_ffmpeg(&engine::data_dir()) else {
+            return;
+        };
+        let backend = FfmpegBackend::new(paths.clone());
+        let root = std::env::temp_dir().join(format!("ars-tracks-fit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let srt = root.join("line.srt");
+        write_sample_srt(&srt, "Added line");
+        let make = |name: &str, codecs: &[&str]| {
+            let out = root.join(name);
+            let mut args: Vec<OsString> = [
+                "-nostdin",
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=160x120:r=25:d=3",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=d=3:sample_rate=48000",
+            ]
+            .map(OsString::from)
+            .to_vec();
+            args.extend(codecs.iter().map(OsString::from));
+            args.push(ffmpeg_file_arg(&out));
+            run_ff(&paths.ffmpeg, &args);
+            out
+        };
+        let edit = |source: PathBuf| {
+            let probe = backend.probe(&source).unwrap();
+            let (audio, subtitles) = tracks_from_probe(&probe);
+            apply_tracks(
+                &backend,
+                &TrackEditPlan {
+                    source,
+                    audio,
+                    subtitles,
+                    external_subs: vec![ExternalSub {
+                        path: srt.clone(),
+                        language: Some("eng".into()),
+                        is_default: true,
+                    }],
+                    strip_subtitle_styling: false,
+                    subtitle_shift_ms: 0,
+                    remove_tags: false,
+                    remove_chapters: false,
+                    replace_original: false,
+                    expected_duration_secs: probe.duration_secs,
+                },
+                &AtomicBool::new(false),
+                &mut |_| {},
+            )
+        };
+
+        let phone = make(
+            "phone.mp4",
+            &["-c:v", "mpeg4", "-c:a", "aac", "-timecode", "01:00:00:00"],
+        );
+        let done = edit(phone).unwrap();
+        assert!(done.trash_warning.is_none(), "{:?}", done.trash_warning);
+        let probe = backend.probe(&done.output_path).unwrap();
+        assert_eq!(probe.count(StreamKind::Subtitle), 1);
+        assert!(probe.streams.iter().any(|s| s.codec == "tmcd"));
+
+        let webm = make("clip.webm", &["-c:v", "libvpx", "-c:a", "libopus"]);
+        let done = edit(webm).unwrap();
+        let probe = backend.probe(&done.output_path).unwrap();
+        assert_eq!(probe.count(StreamKind::Subtitle), 1);
+
+        let avi = make("old.avi", &["-c:v", "mpeg4", "-c:a", "libmp3lame"]);
+        let refused = edit(avi).unwrap_err();
+        assert!(refused.message().contains("AVI files cannot hold"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -72,6 +72,8 @@ jobs:
           $pkg = Join-Path $stage "Ars-v$version-windows"
           New-Item -ItemType Directory -Path (Join-Path $pkg 'licenses') -Force | Out-Null
           Copy-Item 'target\release\ars.exe' (Join-Path $pkg 'Ars.exe')
+          New-Item -ItemType Directory -Path (Join-Path $pkg 'ffmpeg') -Force | Out-Null
+          Copy-Item 'target\ffmpeg\ffmpeg.exe', 'target\ffmpeg\ffprobe.exe', 'target\ffmpeg\LICENSE.txt' (Join-Path $pkg 'ffmpeg')
           Copy-Item 'LICENSE' (Join-Path $pkg 'LICENSE')
           Copy-Item 'README.md' (Join-Path $pkg 'README.md')
           Copy-Item 'docs\licenses\third-party-notices.md' (Join-Path $pkg 'licenses\third-party-notices.md')

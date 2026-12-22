@@ -1,4 +1,11 @@
 use super::*;
+use crate::i18n::tr_message;
+
+/// The visible part of the welcome logo, as a share of its square image.
+const WELCOME_LOGO_INK: Rect = Rect {
+    min: Pos2::new(20. / 320., 8. / 320.),
+    max: Pos2::new(311. / 320., 299. / 320.),
+};
 
 impl App {
     pub(super) fn about_header(&mut self, ui: &mut Ui) {
@@ -462,11 +469,8 @@ impl App {
                 }
                 if let Some(error) = &dialog.error {
                     ui.add_space(6.);
-                    ui.label(
-                        RichText::new(error)
-                            .size(11.5)
-                            .color(Color32::from_rgb(242, 158, 152)),
-                    );
+                    let error = tr_message(ui.ctx(), error);
+                    ui.label(RichText::new(error).size(11.5).color(p.danger));
                 }
                 ui.add_space(16.);
                 let (cancel, ok) = dialog_buttons(ui, p);
@@ -535,7 +539,8 @@ impl App {
                         .color(p.muted),
                 );
                 if let Some(error) = &dialog.error {
-                    ui.label(RichText::new(error).color(Color32::from_rgb(242, 158, 152)));
+                    let error = tr_message(ui.ctx(), error);
+                    ui.label(RichText::new(error).color(p.danger));
                 }
                 ui.add_space(8.);
                 let (cancel, ok) = dialog_buttons(ui, p);
@@ -768,13 +773,16 @@ impl App {
                 for index in range {
                     let row = &self.rows[index];
                     let (rect, _) =
-                        ui.allocate_exact_size(Vec2::new(width - 10., row_height), Sense::hover());
+                        ui.allocate_exact_size(Vec2::new(width, row_height), Sense::hover());
+                    // The row ends at its line but starts at the line above, past the row gap.
+                    let mut band = rect;
+                    band.min.y -= ui.spacing().item_spacing.y - 1.;
                     let response =
-                        ui.interact(rect, Id::new(("file_row", &row.source)), Sense::click());
+                        ui.interact(band, Id::new(("file_row", &row.source)), Sense::click());
                     if row.highlighted {
-                        ui.painter().rect_filled(rect, 0, p.selected);
+                        ui.painter().rect_filled(band, 0, p.button);
                     } else if response.hovered() {
-                        ui.painter().rect_filled(rect, 0, blend(p.text, p.bg, 0.04));
+                        ui.painter().rect_filled(band, 0, blend(p.text, p.bg, 0.04));
                     }
                     ui.painter().line_segment(
                         [rect.left_bottom(), rect.right_bottom()],
@@ -817,7 +825,7 @@ impl App {
                             Some(media_views::ThumbState::Ready(h)) => Some(h),
                             _ => None,
                         };
-                        media_views::paint_thumb(ui, thumb_r, tex, p, 4.0, true);
+                        media_parts::paint_thumb(ui, thumb_r, tex, p, 4.0, true);
                         if allow_thumb
                             && ui.clip_rect().intersects(rect)
                             && !self.media.thumbs.contains_key(&row.source)
@@ -851,18 +859,18 @@ impl App {
                                         Sense::hover(),
                                     );
                                     let pr = Rect::from_center_size(slot.center(), thumb_sz);
-                                    media_views::paint_thumb(ui, pr, Some(h), p, 7.0, true);
+                                    media_parts::paint_thumb(ui, pr, Some(h), p, 7.0, true);
                                 } else {
                                     let (pr, _) = ui.allocate_exact_size(
                                         Vec2::new(card_w, 126.),
                                         Sense::hover(),
                                     );
-                                    media_views::paint_thumb(ui, pr, None, p, 7.0, false);
+                                    media_parts::paint_thumb(ui, pr, None, p, 7.0, false);
                                 }
                             } else {
                                 let (pr, _) =
                                     ui.allocate_exact_size(Vec2::new(card_w, 126.), Sense::hover());
-                                media_views::paint_thumb(ui, pr, None, p, 7.0, false);
+                                media_parts::paint_thumb(ui, pr, None, p, 7.0, false);
                                 if allow_thumb && !self.media.thumbs.contains_key(&row.source) {
                                     thumb_reqs.push(row.source.clone());
                                 }
@@ -1015,12 +1023,13 @@ impl App {
                     let col0_painter = ui.painter().with_clip_rect(col0_clip);
                     let name_font = FontId::proportional(12.);
                     for &(index, rect) in &visible {
-                        col0_painter.text(
+                        media_parts::paint_truncated_text(
+                            &col0_painter,
                             Pos2::new(
                                 rect.left() + offsets[0] + 10. + thumb_shift,
                                 rect.center().y,
                             ),
-                            Align2::LEFT_CENTER,
+                            offsets[1] - offsets[0] - 20. - thumb_shift,
                             &self.rows[index].original,
                             name_font.clone(),
                             p.text,
@@ -1033,12 +1042,20 @@ impl App {
                     .intersect(clip);
                     let col1_painter = ui.painter().with_clip_rect(col1_clip);
                     for &(index, rect) in &visible {
-                        col1_painter.text(
+                        let row = &self.rows[index];
+                        // Without a new name this says why there is none.
+                        let (text, color) = if row.target.is_some() {
+                            (row.output.as_str(), p.text)
+                        } else {
+                            (tr(ui.ctx(), &row.output), p.muted)
+                        };
+                        media_parts::paint_truncated_text(
+                            &col1_painter,
                             Pos2::new(rect.left() + offsets[1] + 10., rect.center().y),
-                            Align2::LEFT_CENTER,
-                            &self.rows[index].output,
+                            offsets[2] - offsets[1] - 20.,
+                            text,
                             name_font.clone(),
-                            p.text,
+                            color,
                         );
                     }
                     if columns.status {
@@ -1077,21 +1094,34 @@ impl App {
         }
     }
     /// Opening title card: the quote alone, large, rising in line by line.
-    /// The lines sink away, then the logo, greeting and quote drop into
-    /// place one after another on springs, with the logo to the left.
+    /// The lines sink away, then the logo and the greeting drop into place on
+    /// springs. Everything is sized from the page, so the composition takes up
+    /// the same share of a small window and a full screen.
     pub(super) fn welcome_ui(&mut self, ui: &mut Ui) {
+        use egui::emath::GuiRounding as _;
         // Title card timing, in seconds.
         const CARD_OUT: f32 = 3.4;
         const PAGE_AT: f32 = 3.95;
         // Spring entrance: when each piece starts, and when everything has settled.
-        const DELAYS: [f32; 3] = [0.15, 0.27, 0.39];
-        const END: f32 = PAGE_AT + 1.4;
+        const DELAYS: [f32; 2] = [0.15, 0.27];
+        const END: f32 = PAGE_AT + 1.3;
         // Allo's cap height as a share of the font size.
         const CAP: f32 = 0.73;
+        // Sizes at the default window, whose page measures 884 by 702.
+        const PAGE: Vec2 = Vec2::new(884., 702.);
+        const QUOTE: f32 = 44.;
+        const TITLE: f32 = 60.;
+        const MARK: f32 = 84.;
+        const GAP: f32 = 24.;
+        // Tracking, as a share of the font size.
+        const QUOTE_TRACK: f32 = -0.01;
+        const TITLE_TRACK: f32 = -0.026;
+
         let p = self.palette();
-        let compact = is_compact_ui(ui.ctx());
-        let area = ui.available_rect_before_wrap();
         let ctx = ui.ctx().clone();
+        // The whole panel, not the padded content box, so centred means centred.
+        let area = ctx.available_rect();
+        let ppp = ctx.pixels_per_point();
 
         // Elapsed time is accumulated with a capped step, so a slow first
         // frame (startup work) or a stalled window can't skip the opening.
@@ -1125,28 +1155,15 @@ impl App {
             1. - (-zeta * w * x).exp() * ((wd * x).cos() + (zeta * w / wd) * (wd * x).sin())
         };
 
-        let semibold = |size: f32| {
-            FontId::new(
-                size,
-                egui::FontFamily::Name(crate::i18n::FAMILY_SEMIBOLD.into()),
-            )
-        };
-        let brand = |size: f32| {
-            FontId::new(
-                size,
-                egui::FontFamily::Name(crate::i18n::FAMILY_BRAND.into()),
-            )
-        };
         let accent = p.accent_ink;
-        let quote_color = blend(p.text, p.muted, 0.35);
         // Words use the placeholder colour so each draw picks its own colour;
         // the quote marks keep the accent.
-        let layout = |text: &str, open: bool, close: bool, font: FontId, track: f32| {
+        let layout = |text: &str, open: bool, close: bool, family: &str, size: f32, track: f32| {
             let mut job = egui::text::LayoutJob::default();
             let fmt = |c: Color32| egui::text::TextFormat {
-                font_id: font.clone(),
+                font_id: FontId::new(size, egui::FontFamily::Name(family.into())),
                 color: c,
-                extra_letter_spacing: track,
+                extra_letter_spacing: track * size,
                 ..Default::default()
             };
             if open {
@@ -1156,7 +1173,7 @@ impl App {
             if close {
                 job.append("\u{201D}", 0.0, fmt(accent));
             }
-            ui.painter().layout_job(job)
+            ctx.fonts_mut(|f| f.layout_job(job))
         };
         // Distance from a galley's top to its first baseline.
         let baseline = |g: &egui::Galley| {
@@ -1165,150 +1182,129 @@ impl App {
                 .and_then(|r| r.row.glyphs.first().map(|gl| r.pos.y + gl.pos.y))
                 .unwrap_or(g.size().y * 0.8)
         };
-        let room = (area.width() - 48.).max(120.);
-        let fit = |base: f32, width: f32, room: f32| {
-            if width > room {
-                (base * room / width).floor()
-            } else {
-                base
-            }
+        // Scale with the page's area, then hold back if the width runs out.
+        let scale = (area.area() / (PAGE.x * PAGE.y)).sqrt().clamp(0.6, 3.5);
+        let room = area.width() * 0.86;
+        let fit = |width: f32| scale * (room / width.max(1.)).min(1.);
+        let center = area.center();
+
+        // Part 2 is measured first so the logo is ready before it is needed.
+        let welcome = tr(&ctx, "Welcome to Ars!");
+        let greeting = |s: f32| {
+            let size = (TITLE * s).floor();
+            let family = crate::i18n::FAMILY_BRAND;
+            (
+                size,
+                layout(welcome, false, false, family, size, TITLE_TRACK),
+            )
         };
-        let cx = area.center().x;
-        // Optical middle: a touch above the geometric centre.
-        let cy = area.center().y - area.height() * 0.03;
-        let segments = [
-            ("Beauty is a waste,", true, false),
-            ("when the beholder", false, false),
-            ("has no taste", false, true),
-        ];
+        let lockup_w = |g: &egui::Galley, s: f32| (MARK + GAP) * s + g.mesh_bounds.width();
+        let mut s = scale;
+        let (mut title_size, mut title) = greeting(s);
+        let width = lockup_w(&title, s);
+        if width > room {
+            s = fit(width);
+            (title_size, title) = greeting(s);
+        }
+        self.prepare_welcome_logo(&ctx, MARK * s);
 
         // Part 1: the quote alone as a title card.
         if t < PAGE_AT {
-            let card_base = if compact { 34. } else { 44. };
-            let widest = segments
-                .iter()
-                .map(|(l, o, c)| {
-                    layout(l, *o, *c, semibold(card_base), -0.01 * card_base)
-                        .size()
-                        .x
+            let segments = [
+                ("Beauty is a waste,", true, false),
+                ("when the beholder", false, false),
+                ("has no taste", false, true),
+            ];
+            let lines = |size: f32| {
+                segments.map(|(l, o, c)| {
+                    layout(l, o, c, crate::i18n::FAMILY_SEMIBOLD, size, QUOTE_TRACK)
                 })
+            };
+            let mut size = (QUOTE * scale).floor();
+            let mut rows = lines(size);
+            let widest = rows
+                .iter()
+                .map(|g| g.mesh_bounds.width())
                 .fold(0., f32::max);
-            let cs = fit(card_base, widest, room);
-            let c_row = (cs * 1.14).round();
-            let first_base = cy - (c_row * 2. + CAP * cs) * 0.5 + CAP * cs;
-            for (i, (l, o, c)) in segments.iter().enumerate() {
-                let g = layout(l, *o, *c, semibold(cs), -0.01 * cs);
-                let base = first_base + c_row * i as f32;
+            if widest > room {
+                size = (QUOTE * fit(widest)).floor();
+                rows = lines(size);
+            }
+            let step = (size * 1.14).round();
+            let first_base = center.y - (step * 2. + CAP * size) * 0.5 + CAP * size;
+            for (i, g) in rows.into_iter().enumerate() {
+                let base = first_base + step * i as f32;
                 // Each line rises out of its own slot, holds, then sinks back.
                 let rise = ease_out(progress(0.15 + 0.18 * i as f32, 0.9), 4);
                 let sink = progress(CARD_OUT + 0.07 * i as f32, 0.4);
-                let drop = ((1. - rise) + sink * sink * sink) * cs * 1.35;
+                let drop = ((1. - rise) + sink * sink * sink) * size * 1.35;
                 let slot = Rect::from_min_max(
-                    Pos2::new(area.left(), base - cs * 1.05),
-                    Pos2::new(area.right(), base + cs * 0.32),
+                    Pos2::new(area.left(), base - size * 1.05),
+                    Pos2::new(area.right(), base + size * 0.32),
                 );
                 let painter = ui.painter().with_clip_rect(slot.intersect(ui.clip_rect()));
-                let pos = Pos2::new(cx - g.size().x * 0.5, base + drop - baseline(&g));
-                painter.galley(pos.round(), g, p.text);
+                let pos = Pos2::new(
+                    center.x - g.mesh_bounds.center().x,
+                    base + drop - baseline(&g),
+                );
+                painter.galley(pos.round_to_pixels(ppp), g, p.text);
             }
             return;
         }
 
-        // Part 2: logo on the left; greeting and quote stacked beside it.
+        // Part 2: the logo and the greeting on one line, centred as a pair by
+        // what is actually visible. The logo lines up with the capitals.
         let t = t - PAGE_AT;
-        let short = area.height() < 400.;
-        let logo_sz: f32 = if short {
-            64.
-        } else if compact {
-            76.
-        } else {
-            92.
-        };
-        let gap: f32 = if compact || short { 22. } else { 28. };
-        let quote_gap: f32 = if compact || short { 15. } else { 20. };
-        let text_room = (room - logo_sz - gap).max(80.);
-        let title_base = if compact { 40. } else { 52. };
-        let welcome = tr(&ctx, "Welcome to Ars!");
-        let title_size = fit(
-            title_base,
-            layout(welcome, false, false, brand(title_base), 0.)
-                .size()
-                .x,
-            text_room,
-        );
-        let title = layout(
-            welcome,
-            false,
-            false,
-            brand(title_size),
-            -0.026 * title_size,
-        );
-        let qs: f32 = if compact { 15. } else { 18. };
-        let q_row = (qs * 1.45).round();
-        let small: Vec<_> = segments
-            .iter()
-            .map(|(text, o, c)| layout(text, *o, *c, semibold(qs), -0.01 * qs))
-            .collect();
-        let space = layout(" ", false, false, semibold(qs), 0.).size().x;
-        let one_line: f32 = small.iter().map(|g| g.size().x).sum::<f32>() + space * 2.;
-        // One line when it fits beside the logo, otherwise split after the comma.
-        let rows: &[&[usize]] = if one_line <= text_room {
-            &[&[0, 1, 2]]
-        } else {
-            &[&[0], &[1, 2]]
-        };
-        let row_w = |row: &[usize]| {
-            row.iter().map(|&i| small[i].size().x).sum::<f32>() + space * (row.len() - 1) as f32
-        };
-        let quote_w = rows.iter().map(|r| row_w(r)).fold(0., f32::max);
-        let text_w = title.size().x.max(quote_w);
-        let left = (cx - (logo_sz + gap + text_w) * 0.5).max(area.left() + 24.);
-        let text_x = (left + logo_sz + gap).round();
-        let text_h = CAP * title_size + quote_gap + CAP * qs + q_row * (rows.len() - 1) as f32;
-        let title_base_y = cy - text_h * 0.5 + CAP * title_size;
-        let first_quote_base = title_base_y + quote_gap + CAP * qs;
-
+        let left = center.x - lockup_w(&title, s) * 0.5;
         // Each piece drops in from slightly above and springs into place.
         let enter = |i: usize| {
-            let s = spring(t - DELAYS[i]);
-            let alpha = ((t - DELAYS[i]) * 6.).clamp(0., 1.);
-            (alpha, (1. - s) * -26.)
+            let x = t - DELAYS[i];
+            ((x * 6.).clamp(0., 1.), (1. - spring(x)) * -26. * s)
         };
 
         let (alpha, dy) = enter(0);
-        if alpha > 0. {
-            let center = Pos2::new(left + logo_sz * 0.5, cy + dy);
-            egui::Image::new((self.welcome_logo.id(), Vec2::splat(logo_sz)))
+        if alpha > 0.
+            && let Some(logo) = &self.welcome_logo
+        {
+            let size = logo.size_vec2() / ppp;
+            let pos = Pos2::new(left, center.y - MARK * s * 0.5 + dy)
+                - WELCOME_LOGO_INK.min.to_vec2() * size.x;
+            egui::Image::new((logo.id(), size))
                 .tint(Color32::from_white_alpha((alpha * 255.) as u8))
-                .paint_at(ui, Rect::from_center_size(center, Vec2::splat(logo_sz)));
+                .paint_at(ui, Rect::from_min_size(pos.round_to_pixels(ppp), size));
         }
 
         let (alpha, dy) = enter(1);
         if alpha > 0. {
             let mut painter = ui.painter().clone();
             painter.multiply_opacity(alpha);
-            let pos = Pos2::new(text_x, title_base_y + dy - baseline(&title));
-            painter.galley(pos.round(), title, p.text);
+            let pos = Pos2::new(
+                left + (MARK + GAP) * s - title.mesh_bounds.left(),
+                center.y + CAP * title_size * 0.5 + dy - baseline(&title),
+            );
+            painter.galley(pos.round_to_pixels(ppp), title, p.text);
         }
-
-        let (alpha, dy) = enter(2);
-        if alpha > 0. {
-            let mut painter = ui.painter().clone();
-            painter.multiply_opacity(alpha);
-            for (r, row) in rows.iter().enumerate() {
-                let mut x = text_x;
-                for &i in row.iter() {
-                    let s = &small[i];
-                    let base = first_quote_base + q_row * r as f32 + dy;
-                    painter.galley(
-                        Pos2::new(x, base - baseline(s)).round(),
-                        s.clone(),
-                        quote_color,
-                    );
-                    x += s.size().x + space;
-                }
-            }
+    }
+    /// Keeps the welcome logo at the exact pixel size it is drawn at, so it
+    /// stays sharp at any window size. `mark` is the visible height in points.
+    fn prepare_welcome_logo(&mut self, ctx: &Context, mark: f32) {
+        let px = (mark * ctx.pixels_per_point() / WELCOME_LOGO_INK.height())
+            .round()
+            .clamp(16., 2048.) as usize;
+        if self
+            .welcome_logo
+            .as_ref()
+            .is_some_and(|l| l.size()[0] == px)
+        {
+            return;
         }
+        let source = image::load_from_memory(include_bytes!("../../assets/welcome-logo.png"))
+            .expect("Embedded welcome logo")
+            .to_rgba8();
+        let scaled = crate::resize_icon_lanczos(&source, px as u32);
+        let image = egui::ColorImage::from_rgba_unmultiplied([px, px], scaled.as_raw());
+        self.welcome_logo =
+            Some(ctx.load_texture("ars-welcome-logo", image, egui::TextureOptions::LINEAR));
     }
     fn language_picker(&mut self, ui: &mut Ui, p: Palette) {
         let compact = is_compact_ui(ui.ctx());
@@ -1523,227 +1519,194 @@ impl App {
     }
     pub(super) fn settings_ui(&mut self, ui: &mut Ui) {
         let p = self.palette();
-        let compact = is_compact_ui(ui.ctx());
-        let btn_h = if compact { 28. } else { 34. };
-        let zoom_h = if compact { 26. } else { 32. };
-        section_heading(ui, "Appearance", p);
-        card(ui, p, |ui| {
-            toggle(ui, "Dark mode", &mut self.settings.dark_mode, p);
-            row_divider(ui, p);
-            toggle(ui, "Compact mode", &mut self.settings.compact_ui, p);
-            row_divider(ui, p);
-            setting_row(ui, "Interface zoom", p, |ui| {
-                ui.spacing_mut().item_spacing.x = 2.;
-                if symbol_button(
-                    ui,
-                    "zoom_in",
-                    "Zoom in",
-                    Vec2::new(30., zoom_h),
-                    p,
-                    icons::plus,
-                )
-                .clicked()
-                {
-                    self.settings.zoom_percent = (self.settings.zoom_percent + 10).min(200);
-                    self.sync_zoom(ui.ctx());
-                }
-                let zoom_label = format!("{}%", (self.effective_zoom * 100.).round());
-                let (zr, zresp) = ui.allocate_exact_size(Vec2::new(54., zoom_h), Sense::click());
-                let zhov = zresp.hovered();
-                if zhov {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    squircle::paint_squircle_filled(
-                        ui.painter(),
-                        zr,
-                        8.0,
-                        blend(p.text, p.bg, 0.08),
-                    );
-                }
-                ui.painter().text(
-                    zr.center(),
-                    Align2::CENTER_CENTER,
-                    &zoom_label,
-                    FontId::new(
-                        13.,
-                        egui::FontFamily::Name(crate::i18n::FAMILY_SEMIBOLD.into()),
-                    ),
-                    p.text,
-                );
-                if zresp.on_hover_text(tr(ui.ctx(), "Reset zoom")).clicked() {
-                    self.settings.zoom_percent = 100;
-                    self.sync_zoom(ui.ctx());
-                }
-                if symbol_button(
-                    ui,
-                    "zoom_out",
-                    "Zoom out",
-                    Vec2::new(30., zoom_h),
-                    p,
-                    icons::minus,
-                )
-                .clicked()
-                {
-                    self.settings.zoom_percent =
-                        self.settings.zoom_percent.saturating_sub(10).max(75);
-                    self.sync_zoom(ui.ctx());
-                }
-            });
-        });
-        section_heading(ui, "Language", p);
-        ui.add_space(4.);
-        card(ui, p, |ui| {
-            self.language_picker(ui, p);
-        });
+        let area = ui.available_rect_before_wrap();
+        let wide = area.width() >= 700.;
+        let left_w = if wide {
+            ((area.width() - 40.) * 0.555).round()
+        } else {
+            area.width()
+        };
+        let column = |ui: &mut Ui, x: f32, y: f32, w: f32| {
+            let size = Vec2::new(w, area.height().max(100.));
+            let mut column = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(Rect::from_min_size(Pos2::new(x, y), size))
+                    .layout(Layout::top_down(egui::Align::Min)),
+            );
+            column.spacing_mut().item_spacing.y = 0.;
+            column.add_space(8.);
+            column
+        };
+        let mut left = column(ui, area.left(), area.top(), left_w);
+        self.appearance_settings(&mut left, p);
         self.apply_preferences(ui.ctx());
+        let (x, y) = if wide {
+            (area.left() + left_w + 40., area.top())
+        } else {
+            (area.left(), left.min_rect().bottom() + 30.)
+        };
+        let mut right = column(ui, x, y, area.right() - x);
+        self.system_settings(&mut right, p);
+        if wide {
+            let x = (area.left() + left_w + 20.).round() + 0.5;
+            let bottom = ui.clip_rect().bottom() - 4.;
+            ui.painter().line_segment(
+                [Pos2::new(x, area.top()), Pos2::new(x, bottom)],
+                Stroke::new(1.0_f32, p.line.gamma_multiply(0.5)),
+            );
+        }
+        let used = left.min_rect().union(right.min_rect());
+        ui.advance_cursor_after_rect(used);
+    }
+
+    /// Dark or light, the language and the size of everything.
+    fn appearance_settings(&mut self, ui: &mut Ui, p: Palette) {
+        let compact = is_compact_ui(ui.ctx());
+        section_heading(ui, "Settings", p);
+        ui.add_space(if compact { 14. } else { 22. });
+        let gap = 22.;
+        let card = Vec2::new(((ui.available_width() - gap) * 0.5).min(150.), 92.);
+        let (cards, _) =
+            ui.allocate_exact_size(Vec2::new(card.x * 2. + gap, card.y + 26.), Sense::hover());
+        for (i, dark) in [true, false].into_iter().enumerate() {
+            let at = cards.min + Vec2::new((card.x + gap) * i as f32, 0.);
+            if theme_card(
+                ui,
+                Rect::from_min_size(at, card),
+                dark,
+                self.settings.dark_mode,
+                p,
+            ) {
+                self.settings.dark_mode = dark;
+            }
+        }
+        ui.add_space(if compact { 10. } else { 18. });
+        let row_h = if compact { 38. } else { 46. };
+
+        let row = settings_row(ui, "Language", row_h, 200., p);
+        let picker = Rect::from_min_max(
+            Pos2::new(
+                row.right() - 190.,
+                row.center().y - if compact { 14. } else { 16. },
+            ),
+            row.right_bottom(),
+        );
+        let mut place = ui.new_child(egui::UiBuilder::new().max_rect(picker));
+        self.language_picker(&mut place, p);
+
+        let row = settings_row(ui, "Text and button size", row_h, 120., p);
+        let mut place = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(row.translate(Vec2::new(6., 0.)))
+                .layout(Layout::right_to_left(egui::Align::Center)),
+        );
+        self.zoom_control(&mut place, p);
+
+        let row = settings_row(ui, "Compact spacing", row_h, 60., p);
+        let resp = ui.interact(row, Id::new("compact_spacing"), Sense::click());
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if resp.clicked() {
+            self.settings.compact_ui = !self.settings.compact_ui;
+        }
+        let track = Rect::from_center_size(
+            Pos2::new(row.right() - 19., row.center().y),
+            Vec2::new(38., 22.),
+        );
+        let on = self.settings.compact_ui;
+        paint_switch(ui, track, resp.id, on, p);
+        resp.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, on, "Compact spacing")
+        });
+    }
+
+    fn zoom_control(&mut self, ui: &mut Ui, p: Palette) {
+        let h = if is_compact_ui(ui.ctx()) { 26. } else { 32. };
+        let size = Vec2::new(28., h);
+        ui.spacing_mut().item_spacing.x = 2.;
+        if symbol_button(ui, "zoom_in", "Zoom in", size, p, icons::plus).clicked() {
+            self.settings.zoom_percent = (self.settings.zoom_percent + 10).min(200);
+            self.sync_zoom(ui.ctx());
+        }
+        let label = format!("{}%", (self.effective_zoom * 100.).round());
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(50., h), Sense::click());
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            let fill = blend(p.text, p.bg, 0.08);
+            squircle::paint_squircle_filled(ui.painter(), rect, 8.0, fill);
+        }
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            &label,
+            button_font(),
+            p.text,
+        );
+        if resp.on_hover_text(tr(ui.ctx(), "Reset zoom")).clicked() {
+            self.settings.zoom_percent = 100;
+            self.sync_zoom(ui.ctx());
+        }
+        if symbol_button(ui, "zoom_out", "Zoom out", size, p, icons::minus).clicked() {
+            self.settings.zoom_percent = self.settings.zoom_percent.saturating_sub(10).max(75);
+            self.sync_zoom(ui.ctx());
+        }
+    }
+
+    /// The right-click menu, repair and uninstall.
+    fn system_settings(&mut self, ui: &mut Ui, p: Palette) {
+        let idle = !self.busy && self.preview.is_none();
         if !cfg!(windows) {
-            section_heading(ui, "Repair Ars", p);
-            ui.add_space(4.);
-            card(ui, p, |ui| {
-                if secondary_button(
-                    ui,
-                    tr(ui.ctx(), "Repair"),
-                    Vec2::new(94., btn_h),
-                    p,
-                    !self.busy && self.preview.is_none(),
-                )
-                .clicked()
-                {
-                    self.repair(ui.ctx());
-                }
-            });
+            section_heading(ui, "Ars", p);
+            ui.add_space(8.);
+            let caption = "Reloads your settings and files.";
+            if system_row(ui, "Repair Ars", Some(caption), "Repair", idle, p) {
+                self.repair(ui.ctx());
+            }
             return;
         }
-        section_heading(ui, "Integration", p);
-        ui.add_space(4.);
-        self.integration.poll(
-            self.uninstaller
-                .as_ref()
-                .and_then(|p| p.parent())
-                .map(PathBuf::from),
-            ui.ctx(),
-        );
-        let enabled = self.uninstaller.is_some()
-            && !self.busy
-            && self.preview.is_none()
-            && !self.integration.pending;
-        let mut uninstall = false;
-        card(ui, p, |ui| {
-            ui.spacing_mut().item_spacing.y = if compact { 12. } else { 18. };
-            let label = if self.integration.pending {
-                "Working..."
-            } else if self.integration.enabled {
-                "Disable"
-            } else {
-                "Enable"
-            };
-            let btn_font = FontId::new(
-                13.,
-                egui::FontFamily::Name(crate::i18n::FAMILY_SEMIBOLD.into()),
-            );
-            let enable_btn_w = (ui
-                .painter()
-                .layout_no_wrap(tr(ui.ctx(), label).into(), btn_font.clone(), p.text)
-                .size()
-                .x
-                + 28.)
-                .max(94.);
-            let repair_btn_w = (ui
-                .painter()
-                .layout_no_wrap(tr(ui.ctx(), "Repair").into(), btn_font.clone(), p.text)
-                .size()
-                .x
-                + 28.)
-                .max(94.);
-            let right_click_caption = if !self.integration.message.is_empty() {
-                Some(self.integration.message.clone())
-            } else if !self.integration.enabled {
-                Some(
-                    "Windows may ask for permission to add Ars to your right-click menu."
-                        .to_owned(),
-                )
-            } else {
-                None
-            };
-            action_row_with_caption(
-                ui,
-                "Top-level right-click menu (Windows Feature)",
-                right_click_caption.as_deref(),
-                enable_btn_w,
-                p,
-                |ui| {
-                    let active = !self.integration.enabled && !self.integration.pending;
-                    let can_click = self.uninstaller.is_some() && !self.integration.pending;
-                    let fill = if active { p.accent_fill } else { p.button };
-                    let border = if active {
-                        blend(p.accent_ink, p.line, 0.55)
-                    } else {
-                        p.line
-                    };
-                    let ink = if active { p.accent_ink } else { p.text };
-                    if squircle::squircle_button(
-                        ui,
-                        tr(ui.ctx(), label),
-                        btn_font,
-                        Vec2::new(enable_btn_w, btn_h),
-                        11.0,
-                        fill,
-                        blend(p.text, fill, 0.08),
-                        blend(p.text, fill, 0.12),
-                        border,
-                        blend(p.accent_ink, border, 0.35),
-                        ink,
-                        can_click,
-                        None,
-                        None,
-                    )
-                    .on_hover_text(tr(
-                        ui.ctx(),
-                        if self.integration.enabled {
-                            "Move back to the classic right-click menu."
-                        } else {
-                            "Show Ars directly in Windows 11's right-click menu."
-                        },
-                    ))
-                    .clicked()
-                        && let Some(root) = self.uninstaller.as_ref().and_then(|p| p.parent())
-                    {
-                        self.integration
-                            .start(root.to_path_buf(), Some(!self.integration.enabled));
-                    }
-                },
-            );
-            action_row_with_caption(
-                ui,
-                "Repair Ars",
-                Some("Reload your settings and files, and fix the Windows right-click menu."),
-                repair_btn_w,
-                p,
-                |ui| {
-                    if secondary_button(
-                        ui,
-                        tr(ui.ctx(), "Repair"),
-                        Vec2::new(repair_btn_w, btn_h),
-                        p,
-                        enabled,
-                    )
-                    .clicked()
-                    {
-                        self.repair(ui.ctx());
-                    }
-                },
-            );
-            uninstall = uninstall_action(ui, p, enabled)
-                .on_hover_text(tr(
-                    ui.ctx(),
-                    if self.uninstaller.is_some() {
-                        "Open the clean uninstaller."
-                    } else {
-                        "Available after installing Ars with setup."
-                    },
-                ))
-                .clicked();
-        });
-        if uninstall && let Some(path) = &self.uninstaller {
+        section_heading(ui, "Windows", p);
+        ui.add_space(8.);
+        let folder = self.uninstaller.as_ref().and_then(|p| p.parent());
+        let folder = folder.map(PathBuf::from);
+        self.integration.poll(folder.clone(), ui.ctx());
+        let pending = self.integration.pending;
+        let on = self.integration.enabled;
+        const NOT_INSTALLED: &str = "Available after installing Ars with setup.";
+
+        let caption = if !self.integration.message.is_empty() {
+            Some(self.integration.message.clone())
+        } else if folder.is_none() {
+            Some(NOT_INSTALLED.to_owned())
+        } else if on {
+            None
+        } else {
+            Some("Shows it at the top. Windows may ask for permission.".to_owned())
+        };
+        let button = if pending {
+            "Working…"
+        } else if on {
+            "Turn off"
+        } else {
+            "Turn on"
+        };
+        let title = "Ars in the right-click menu";
+        let can = folder.is_some() && !pending;
+        if system_row(ui, title, caption.as_deref(), button, can, p)
+            && let Some(folder) = &folder
+        {
+            self.integration.start(folder.clone(), Some(!on));
+        }
+
+        let enabled = folder.is_some() && idle && !pending;
+        let caption = "Fixes the right-click menu and reloads your settings.";
+        if system_row(ui, "Repair Ars", Some(caption), "Repair", enabled, p) {
+            self.repair(ui.ctx());
+        }
+        let caption = "Your videos stay.";
+        if system_row(ui, "Uninstall Ars", Some(caption), "Uninstall", enabled, p)
+            && let Some(path) = &self.uninstaller
+        {
             match uninstall::launch(path, std::process::id()) {
                 Ok(()) => {
                     self.plan_due = None;
@@ -1754,7 +1717,9 @@ impl App {
             }
         }
         if !self.uninstall_error.is_empty() {
-            ui.label(RichText::new(&self.uninstall_error).color(p.muted));
+            ui.add_space(10.);
+            let error = tr_message(ui.ctx(), &self.uninstall_error);
+            ui.label(RichText::new(error).color(p.danger));
         }
     }
     pub(super) fn configuration_ui(&mut self, ui: &mut Ui) {
@@ -1778,11 +1743,9 @@ impl App {
             Vec2::new(ui.available_width(), ns_heading_size + 2.),
             Sense::hover(),
         );
-        let ns_galley = ui.painter().layout_no_wrap(
-            tr(ui.ctx(), "Naming style").into(),
-            ns_heading_font,
-            p.text,
-        );
+        let ns_galley =
+            ui.painter()
+                .layout_no_wrap(tr(ui.ctx(), "Name style").into(), ns_heading_font, p.text);
         ui.painter().galley(
             Pos2::new(ns_row.left(), ns_row.center().y - ns_galley.size().y * 0.5),
             ns_galley,
@@ -1977,9 +1940,14 @@ impl App {
             // Row 2: format TextEdit + inline Apply & Reset
             let row3_h = input_h.max(btn_h);
             let gap3 = 8.;
-            let act_w = 72.;
+            let button_w = |ui: &Ui, label| {
+                let min = Vec2::new(72., 0.);
+                squircle::button_size(ui.painter(), tr(ui.ctx(), label), button_font(), min).x
+            };
+            let apply_w = button_w(ui, "Apply");
+            let reset_w = button_w(ui, "Reset");
             let avail_r3 = ui.available_width();
-            let field_w = (avail_r3 - act_w * 2. - gap3 * 2.).max(120.);
+            let field_w = (avail_r3 - apply_w - reset_w - gap3 * 2.).max(120.);
             let mut apply_clicked = false;
             let mut reset_clicked = false;
             ui.horizontal(|ui| {
@@ -2011,21 +1979,32 @@ impl App {
                     },
                 );
                 apply_clicked = if pending {
-                    primary_button(ui, tr(ui.ctx(), "Apply"), Vec2::new(act_w, row3_h), p, true)
-                        .clicked()
+                    primary_button(
+                        ui,
+                        tr(ui.ctx(), "Apply"),
+                        Vec2::new(apply_w, row3_h),
+                        p,
+                        true,
+                    )
+                    .clicked()
                 } else {
                     secondary_button(
                         ui,
                         tr(ui.ctx(), "Apply"),
-                        Vec2::new(act_w, row3_h),
+                        Vec2::new(apply_w, row3_h),
                         p,
                         false,
                     )
                     .clicked()
                 };
-                reset_clicked =
-                    secondary_button(ui, tr(ui.ctx(), "Reset"), Vec2::new(act_w, row3_h), p, true)
-                        .clicked();
+                reset_clicked = secondary_button(
+                    ui,
+                    tr(ui.ctx(), "Reset"),
+                    Vec2::new(reset_w, row3_h),
+                    p,
+                    true,
+                )
+                .clicked();
             });
 
             // Row 3: one-click inline Preset pills
@@ -2110,12 +2089,14 @@ impl App {
             }
             if !show_movies {
                 if let Some(error) = episode_error {
-                    ui.label(RichText::new(error).color(Color32::from_rgb(242, 158, 152)));
+                    let error = tr_message(ui.ctx(), &error);
+                    ui.label(RichText::new(error).color(p.danger));
                 }
                 format_index(ui, false, &mut self.format_draft, p);
             } else {
                 if let Some(error) = movie_error {
-                    ui.label(RichText::new(error).color(Color32::from_rgb(242, 158, 152)));
+                    let error = tr_message(ui.ctx(), &error);
+                    ui.label(RichText::new(error).color(p.danger));
                 }
                 format_index(ui, true, &mut self.movie_format_draft, p);
             }
@@ -2388,7 +2369,7 @@ impl App {
             );
         });
         ui.add_space(6.);
-        let reset_label = tr(ui.ctx(), "Reset configuration");
+        let reset_label = tr(ui.ctx(), "Reset settings");
         let reset_font = FontId::new(
             13.,
             egui::FontFamily::Name(crate::i18n::FAMILY_SEMIBOLD.into()),
@@ -2430,7 +2411,7 @@ impl App {
         self.dragging_setting = dragging;
         self.apply_preferences(ui.ctx());
     }
-    fn apply_preferences(&mut self, ctx: &Context) {
+    pub(super) fn apply_preferences(&mut self, ctx: &Context) {
         if self.settings != self.last_applied_settings {
             let previous = self.last_applied_settings.clone();
             self.last_applied_settings = self.settings.clone();
@@ -2711,19 +2692,14 @@ impl App {
         });
         if !dropped.is_empty() {
             if self.page == Page::Welcome {
-                self.page = Page::Home;
                 self.home_tool = HomeTool::Rename;
             }
+            // Dropping files on Settings or About used to load them where nobody could see.
+            self.navigate(Page::Home, ctx);
             match self.home_tool {
                 HomeTool::Remux => self.load_files_for_remux(dropped, ctx),
                 HomeTool::Diagnose => self.load_files_for_diagnose(dropped, ctx),
-                HomeTool::Recover => {
-                    if !self.media.is_busy()
-                        && let Some(file) = dropped.into_iter().find(|p| p.is_file())
-                    {
-                        self.set_recover_broken(file, ctx);
-                    }
-                }
+                HomeTool::Recover => self.load_files_for_recover(dropped, ctx),
                 HomeTool::Tracks => self.load_files_for_tracks(dropped, ctx),
                 HomeTool::Rename => self.load_files_for_rename(dropped, ctx),
             }
@@ -2746,6 +2722,7 @@ impl App {
                 self.mark(None)
             }
         }
+        show_scrollbar_while_scrolling(ctx);
         let p = self.palette();
         let compact = self.settings.is_compact_ui();
         ctx.data_mut(|d| d.insert_temp(Id::new("compact_ui"), compact));
@@ -2840,7 +2817,8 @@ impl App {
                         HomeTool::Tracks => self.tracks_ui(&mut child),
                     }
                 } else {
-                    let pad_x = if self.page == Page::Configuration {
+                    let own_layout = matches!(self.page, Page::Configuration | Page::Settings);
+                    let pad_x = if own_layout {
                         0.
                     } else if compact {
                         16.
@@ -2852,22 +2830,27 @@ impl App {
                     } else if self.page == Page::About {
                         self.about_header(&mut child);
                     }
+                    if self.page == Page::Settings {
+                        // The scrollbar goes into the margin, not over the buttons.
+                        let wide = child.max_rect().expand2(Vec2::new(14., 0.));
+                        child = child.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(wide.with_min_x(child.max_rect().left()))
+                                .layout(Layout::top_down(egui::Align::Min)),
+                        );
+                    }
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
                         .show(&mut child, |ui| {
                             let avail = ui.available_width();
-                            let right_pad = if self.page == Page::Configuration {
-                                14.
-                            } else {
-                                pad_x
-                            };
+                            let right_pad = if own_layout { 14. } else { pad_x };
                             let width = (avail - pad_x - right_pad).max(200.).min(avail);
                             let r = Rect::from_min_size(
                                 ui.cursor().min + Vec2::new(pad_x, 0.),
                                 Vec2::new(width, ui.available_height()),
                             );
                             ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| {
-                                let top_sp = if self.page == Page::Configuration {
+                                let top_sp = if own_layout {
                                     0.
                                 } else if compact {
                                     10.
@@ -3159,4 +3142,157 @@ fn dialog_buttons(ui: &mut Ui, p: Palette) -> (bool, bool) {
         },
     );
     (cancel, apply)
+}
+
+/// A scrollbar beside other controls is one more thing to look at, so it only shows up for a
+/// moment after scrolling, and when the mouse is on it.
+fn show_scrollbar_while_scrolling(ctx: &Context) {
+    const SHOWN_FOR: f64 = 0.9;
+    let id = Id::new("last_scroll");
+    let (now, moving) = ctx.input(|i| (i.time, i.smooth_scroll_delta != Vec2::ZERO));
+    if moving {
+        ctx.data_mut(|d| d.insert_temp(id, now));
+    }
+    let last = ctx.data(|d| d.get_temp::<f64>(id));
+    let left = last.map_or(0., |at| SHOWN_FOR - (now - at));
+    let opacity = if left > 0. { 0.4 } else { 0. };
+    if left > 0. {
+        ctx.request_repaint_after(Duration::from_secs_f64(left));
+    }
+    if ctx.style().spacing.scroll.active_handle_opacity != opacity {
+        ctx.style_mut(|s| s.spacing.scroll.active_handle_opacity = opacity);
+    }
+}
+
+/// A label with a control on its right, and a line below. Returns the row for the control, which
+/// takes `reserve` of its width.
+fn settings_row(ui: &mut Ui, label: &str, height: f32, reserve: f32, p: Palette) -> Rect {
+    let width = ui.available_width();
+    let font = FontId::proportional(13.);
+    let max = (width - reserve - 12.).max(80.);
+    let text = crate::i18n::tr_wrapped(ui.painter(), ui.ctx(), label, font, p.text, max);
+    let height = height.max(text.size().y + 14.);
+    let (row, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let y = row.center().y - text.size().y * 0.5;
+    ui.painter().galley(Pos2::new(row.left(), y), text, p.text);
+    row_line(ui, row, p);
+    row
+}
+
+fn row_line(ui: &Ui, row: Rect, p: Palette) {
+    let y = row.bottom().round() - 0.5;
+    ui.painter().line_segment(
+        [Pos2::new(row.left(), y), Pos2::new(row.right(), y)],
+        Stroke::new(1.0_f32, p.line.gamma_multiply(0.45)),
+    );
+}
+
+/// A title with a caption and one button. Returns true when the button was pressed.
+fn system_row(
+    ui: &mut Ui,
+    title: &str,
+    caption: Option<&str>,
+    button: &str,
+    enabled: bool,
+    p: Palette,
+) -> bool {
+    let compact = is_compact_ui(ui.ctx());
+    let width = ui.available_width();
+    let label = tr(ui.ctx(), button).to_owned();
+    let min = Vec2::new(92., if compact { 28. } else { 34. });
+    let size = squircle::button_size(ui.painter(), &label, button_font(), min);
+    let text_w = (width - size.x - 16.).max(90.);
+    let wrapped = |text: &str, font: FontId, color| {
+        crate::i18n::tr_wrapped(ui.painter(), ui.ctx(), text, font, color, text_w)
+    };
+    let title = wrapped(title, button_font(), p.text);
+    let caption = caption.map(|c| wrapped(c, FontId::proportional(12.), p.muted));
+    let text_h = title.size().y + caption.as_ref().map_or(0., |c| c.size().y + 2.);
+    let row_h = (text_h + 14.).max(if compact { 50. } else { 66. });
+    let (row, _) = ui.allocate_exact_size(Vec2::new(width, row_h), Sense::hover());
+    let top = row.center().y - text_h * 0.5;
+    let below = top + title.size().y + 2.;
+    ui.painter()
+        .galley(Pos2::new(row.left(), top), title, p.text);
+    if let Some(caption) = caption {
+        ui.painter()
+            .galley(Pos2::new(row.left(), below), caption, p.muted);
+    }
+    row_line(ui, row, p);
+    let at = Rect::from_min_size(
+        Pos2::new(row.right() - size.x, row.center().y - size.y * 0.5),
+        size,
+    );
+    let mut place = ui.new_child(egui::UiBuilder::new().max_rect(at));
+    secondary_button(&mut place, &label, size, p, enabled).clicked() && enabled
+}
+
+/// A small picture of the app in dark or light. Returns true when it was picked.
+fn theme_card(ui: &mut Ui, card: Rect, dark: bool, dark_now: bool, p: Palette) -> bool {
+    let (page, side, ink) = if dark {
+        (
+            Color32::from_gray(20),
+            Color32::from_gray(32),
+            Color32::from_gray(237),
+        )
+    } else {
+        (
+            Color32::from_rgb(0xEC, 0xE6, 0xDA),
+            Color32::from_rgb(0xDF, 0xD6, 0xC5),
+            Color32::from_rgb(0x23, 0x1F, 0x1A),
+        )
+    };
+    let label = if dark { "Dark" } else { "Light" };
+    let picked = dark == dark_now;
+    let area = card.with_max_y(card.bottom() + 26.);
+    let resp = ui.interact(area, Id::new(("theme_card", dark)), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let painter = ui.painter();
+    painter.rect_filled(card, 7., page);
+    let left = egui::CornerRadius {
+        nw: 7,
+        sw: 7,
+        ne: 0,
+        se: 0,
+    };
+    painter.rect_filled(card.with_max_x(card.left() + 34.), left, side);
+    let line = |x: f32, y: f32, w: f32, h: f32| {
+        Rect::from_min_size(card.min + Vec2::new(x, y), Vec2::new(w, h))
+    };
+    painter.rect_filled(line(44., 12., 50., 6.), 3., blend(ink, page, 0.9));
+    painter.rect_filled(line(44., 28., 52., 7.), 3., blend(ink, page, 0.22));
+    painter.rect_filled(line(44., 42., 42., 7.), 3., blend(ink, page, 0.22));
+    let button = Rect::from_min_size(card.max - Vec2::new(46., 22.), Vec2::new(36., 12.));
+    painter.rect_filled(button, 3., DEFAULT_ACCENT);
+    let (line, width) = if picked {
+        (p.accent_control, 2.0_f32)
+    } else if resp.hovered() {
+        (p.muted, 1.)
+    } else {
+        (p.line, 1.)
+    };
+    painter.rect_stroke(
+        card,
+        7.,
+        Stroke::new(width, line),
+        egui::StrokeKind::Outside,
+    );
+    let (font, color) = if picked {
+        (button_font(), p.text)
+    } else {
+        (FontId::proportional(13.), p.muted)
+    };
+    painter.text(
+        Pos2::new(card.left(), card.bottom() + 17.),
+        Align2::LEFT_CENTER,
+        tr(ui.ctx(), label),
+        font,
+        color,
+    );
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, picked, label)
+    });
+    resp.clicked() && !picked
 }

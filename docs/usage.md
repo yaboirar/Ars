@@ -2,7 +2,7 @@
 
 # How to use Ars
 
-**Five local video tools in one window: clean renaming, lossless format changes, file checks, recovery, and track editing.**
+**Rename, convert, fix, and recover your videos, and change their audio and subtitles.**
 
 [Home](../README.md) · [Download](https://github.com/yaboirar/Ars/releases/latest) · [Report a problem](https://github.com/yaboirar/Ars/issues)
 
@@ -16,23 +16,23 @@ Each fresh launch opens on a **Welcome screen**. Pick any tool in the left sideb
 
 | Sidebar item | What it's for |
 | :--- | :--- |
-| **Rename Videos** | Contains two tabs: **Files** (pick a folder, preview, filter, and rename) and **Naming rules** (episode/movie patterns, presets, Find & Replace, and detection options) |
-| **Change Format** | Remux videos to another container (such as MKV or MP4) without re-encoding |
-| **Diagnose & Fix** | Check videos for container or playback problems with Quick scan or cancelable Deep scan, and fix supported issues |
-| **Recover Video** | Rebuild truncated or header-damaged MP4/MKV files (with optional reference video support) |
-| **Audio & Subtitles** | Reorder tracks, set defaults, drop unwanted tracks, shift subtitle timing, strip subtitle styling/metadata, and add or extract subtitle files |
-| **Settings** | Dark/warm light mode, compact mode, interface zoom, language, Windows top-level right-click menu, repair, or uninstall |
-| **About** | App info and plain-language FAQ |
+| **Rename Videos** | Clean up filenames. **Files** is where you pick and rename videos. **Naming rules** is where you choose how the new names look |
+| **Change Format** | Turn a video into another type, such as MKV to MP4, with no loss of quality |
+| **Diagnose & Fix** | Find out why a video won't play properly, and repair it when possible |
+| **Recover Video** | Rescue MP4 and MKV videos that were cut off or won't open |
+| **Audio & Subtitles** | Remove or reorder audio and subtitles, choose which language plays first, fix subtitle timing, and add or save subtitle files |
+| **Settings** | Dark or light mode, compact view, zoom, language, the Windows right-click menu, repair, and uninstall |
+| **About** | App info and answers to common questions |
 
-Click the info (`i`) icon next to an option in **Rename Videos → Naming rules** to jump straight to its plain-English explanation on the **About** page.
+Click the info (`i`) icon next to an option in **Rename Videos → Naming rules** to read what it does on the **About** page.
 
 ---
 
 ## Your first rename
 
-1. On Windows, run **Ars-Setup-0.0.1.exe** (or unzip the portable download and open **Ars.exe**). On Linux, install the `.deb` or unzip the archive and run **ars**.
+1. On Windows, run **Ars-Setup-0.0.1.exe** (or unzip the no-install download and open **Ars.exe**). On Linux, install the `.deb` or unzip the archive and run **ars**.
 2. Click **Rename Videos**, then click **Browse**, paste a folder path, or drag and drop a folder into the window.
-3. Check the **Show name** box at the top right. Edit it if you want, or click its refresh icon to bring back the name guessed from your folder.
+3. Check the **Show name** box. Edit it if you want, or click its refresh icon to bring back the name guessed from your folder. **Name style** next to it changes how the new names look.
 4. Look over the **New filename** column and make sure only the files you want renamed are checked.
 5. Click **Rename**. Changed your mind? Click **Undo last batch** to put the old names right back.
 
@@ -40,16 +40,15 @@ Only the filenames change. Your actual videos, audio, and subtitles are never to
 
 ---
 
-## Media tools & FFmpeg
+## The video tools
 
-**Change Format**, **Diagnose & Fix**, **Recover Video**, and **Audio & Subtitles** all run locally on your machine:
+**Change Format**, **Diagnose & Fix**, and **Audio & Subtitles** share one list of videos, so you only add them once. Each file has a checkbox, and the button works on the checked files.
 
-- **FFmpeg setup:** If `ffmpeg` and `ffprobe` are already on your system `PATH`, Ars uses them directly. Otherwise, Ars prompts once on first use to download a build into its local `tools` folder and verifies its SHA-256 checksum before extracting.
-- **Change Format:** Picks compatible target containers and flags incompatibilities before running. Streams are copied without re-encoding.
-- **Diagnose & Fix:** Runs a fast header/container check or a full cancelable **Deep scan** to catch playback, timestamp, or truncated-stream issues and remux/repair supported problems.
-- **Recover Video:** Scans damaged MP4 and MKV files to rebuild playable outputs. For MP4 files missing header metadata, you can supply a healthy **reference video** from the same camera or encoder.
-- **Audio & Subtitles:** Choose preferred audio and subtitle languages, keep or drop tracks, adjust **Subtitle timing** earlier or later, enable **Plain text subtitles** to strip custom fonts/styling, edit **Extra file info** (titles, tags, chapters), match or add external subtitle files in the same folder, or **Extract subtitles** to disk.
-- **Replace original:** Disabled by default so every tool writes a separate output file next to your source. When turned on, Ars writes to a temporary file first, verifies streams and duration against the source, and moves the original to your Recycle Bin (Windows) or Trash (Linux). If sending to the Recycle Bin / Trash is unavailable, Ars leaves the original safely on disk and keeps a warning instead of permanently deleting it.
+- **Change Format:** Pick a format and click **Convert**. The picture and sound are kept exactly as they are, so it takes seconds and nothing gets worse. Files already in that format are skipped. Some formats can't hold every kind of video. When that happens, Ars tells you why before it starts.
+- **Diagnose & Fix:** Ars does a quick check when you add a video. A **Deep Scan** goes through the whole video to find hidden damage. It takes longer, and you can cancel it at any time. If something can be repaired, click **Fix**.
+- **Recover Video:** Drop in the broken video and Ars rebuilds what it can. Some need a good video from the same camera to copy from. Ars looks for one in the same folder, and only shows **Add video** if there is none.
+- **Audio & Subtitles:** Untick what you don't want, and choose which audio and subtitles play by default. You can also make subtitles appear earlier or later, turn fancy subtitles into plain text, add a subtitle file, or save the subtitles as separate files. **All files** does the same to every checked video.
+- **Replace original:** This is off, so every tool saves a new file next to the old one. If you turn it on, Ars checks that the new file is complete, then moves the old one to the Recycle Bin (Windows) or Trash (Linux). If that isn't possible, the old file stays where it is and Ars tells you.
 
 ---
 
@@ -62,9 +61,9 @@ Highlight one or more videos in a folder, right-click, and pick **Ars** to open 
 
 ### Putting it on the main Windows 11 right-click menu
 
-Open **Settings** inside Ars and click **Enable** next to **Top-level right-click menu (Windows Feature)**. Windows may ask for administrator permission to approve the menu add-on. If you cancel, the option stays under **Show more options**.
+Open **Settings** inside Ars and click **Turn on** next to **Ars in the right-click menu**. Windows may ask for your permission. If you cancel, the option stays under **Show more options**.
 
-*(The portable ZIP doesn't add the right-click menu. Use the installer if you want it.)*
+*(The no-install ZIP doesn't add the right-click menu. Use the installer if you want it.)*
 
 ---
 
@@ -157,10 +156,13 @@ Right-click any file (or several highlighted files):
 | Status | Meaning |
 | :--- | :--- |
 | **Ready** | Ready to rename |
+| **Season guessed** | No season was found, so Ars uses your **Default season number** |
 | **Title changed** | Only the show title is changing |
+| **Movie** | Ready to rename with the movie style |
 | **No change** | Already has the clean name |
 | **Done** | Already renamed |
-| **Skipped** | Missing an episode number or title (right-click to fill it in) |
+| **Needs input** | The show name is empty or can't be used |
+| **Skipped** | Missing an episode number or title, or the season isn't clear (right-click to fill it in) |
 | **Name conflict** | Another file would get the exact same name |
 
 ---
@@ -174,7 +176,7 @@ Right-click any file (or several highlighted files):
 <details>
 <summary><strong>Where settings are saved & font details</strong></summary>
 
-Your settings, custom marks, downloaded FFmpeg tools (if fetched by Ars), and undo history are saved locally in `%LOCALAPPDATA%\Ars` on Windows and in `${XDG_DATA_HOME:-$HOME/.local/share}/ars` on Linux. Don't share those files publicly because they list your local folder paths.
+Your settings, custom marks, and undo history are saved locally in `%LOCALAPPDATA%\Ars` on Windows and in `${XDG_DATA_HOME:-$HOME/.local/share}/ars` on Linux. Don't share those files publicly because they list your local folder paths.
 
 Ars uses the bundled **Allo** font for English and Latin languages, and automatically loads your system font for Hindi, Japanese, Korean, Chinese, and Arabic when you switch languages in **Settings**.
 

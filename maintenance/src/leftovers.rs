@@ -168,11 +168,18 @@ fn program_leftovers(root: &Path, count: &mut usize) -> Result<(), String> {
             Err(e) => return Err(e.to_string()),
         }
     }
-    if is_real_dir(&integration) {
-        for name in ["Ars.identity.msix", "icon.png"] {
-            remove_file(&integration.join(name), count)?;
+    let ffmpeg = root.join("ffmpeg");
+    for (folder, names) in [
+        (&integration, &["Ars.identity.msix", "icon.png"][..]),
+        (&ffmpeg, &["ffmpeg.exe", "ffprobe.exe", "LICENSE.txt"][..]),
+    ] {
+        if !is_real_dir(folder) {
+            continue;
         }
-        match fs::remove_dir(&integration) {
+        for name in names {
+            remove_file(&folder.join(name), count)?;
+        }
+        match fs::remove_dir(folder) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {}
             Err(e) => return Err(e.to_string()),
@@ -345,9 +352,14 @@ mod tests {
         )
         .unwrap();
         fs::write(root.join("docs/licenses/Keep.txt"), b"unrelated").unwrap();
+        fs::create_dir_all(root.join("ffmpeg")).unwrap();
+        for name in ["ffmpeg.exe", "ffprobe.exe", "LICENSE.txt"] {
+            fs::write(root.join("ffmpeg").join(name), b"tool").unwrap();
+        }
         let mut count = 0;
         program_leftovers(&root, &mut count).unwrap();
-        assert_eq!(count, 8);
+        assert_eq!(count, 11);
+        assert!(!root.join("ffmpeg").exists());
         assert!(!screenshots.join("linux.webp").exists());
         assert!(!root.join("docs/licenses/dependency-licenses.md").exists());
         assert!(!root.join("docs/changelog.md").exists());

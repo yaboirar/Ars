@@ -21,6 +21,24 @@ pub const MOVIE_PRESETS: &[(&str, &str)] = &[
     ("Simple", "[Title]"),
 ];
 
+/// A made-up file name in the given style, for the list of styles.
+pub fn style_example(format: &str, movie: bool, name: &str, title: &str) -> String {
+    let original = format!("{name} - 02");
+    let rules = StyleRules::default();
+    let stem = if movie {
+        MovieFormat::parse_with_rules(format, &rules)
+            .map(|f| f.render_with_meta(name, &original, &MediaMeta::sample_movie()))
+    } else {
+        let meta = MediaMeta {
+            group: "Group".into(),
+            ..MediaMeta::sample_episode()
+        };
+        Format::parse_with_rules(format, &rules)
+            .map(|f| f.render_with_meta(name, title, &original, 1, 2, &meta))
+    };
+    stem.map_or_else(|_| String::new(), |stem| format!("{stem}.mkv"))
+}
+
 pub const EPISODE_TAGS: &[(&str, &str)] = &[
     ("[Show]", "Show or anime name"),
     ("[S01E01]", "Season and episode (S01E09)"),
@@ -123,10 +141,17 @@ pub struct MediaMeta {
     pub part: String,
     pub group: String,
     pub counter: u32,
+    /// The last episode of a file that holds several, as in S01E01-E02.
+    pub last_episode: Option<u32>,
 }
 
 impl MediaMeta {
     pub fn extract(stem: &str, counter: u32) -> Self {
+        static SEVERAL_RE: LazyLock<Regex> = LazyLock::new(|| {
+            re(
+                r"(?i)(?:^|[^a-z0-9])S\d{1,3}[ ._-]*E(\d{1,4})(?:[ ._]*-?[ ._]*E\d{1,4})*[ ._]*-?[ ._]*E(\d{1,4})(?:\D|$)",
+            )
+        });
         static YEAR_RE: LazyLock<Regex> =
             LazyLock::new(|| re(r"(?:^|[\s._\-\(\[])((?:19|20)\d{2})(?:$|[\s._\-\)\]])"));
         static QUALITY_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -309,6 +334,11 @@ impl MediaMeta {
                 .to_owned()
         };
 
+        let last_episode = SEVERAL_RE.captures(stem).and_then(|c| {
+            let number = |i| c.get(i)?.as_str().parse::<u32>().ok();
+            number(2).filter(|last| number(1).is_some_and(|first| *last > first))
+        });
+
         Self {
             year,
             quality,
@@ -318,6 +348,7 @@ impl MediaMeta {
             part,
             group,
             counter,
+            last_episode,
         }
     }
 
@@ -331,6 +362,7 @@ impl MediaMeta {
             part: String::new(),
             group: "SubsPlease".into(),
             counter: 9,
+            last_episode: None,
         }
     }
 
@@ -344,6 +376,7 @@ impl MediaMeta {
             part: "Part 1".into(),
             group: "SubsPlease".into(),
             counter: 1,
+            last_episode: None,
         }
     }
 }
@@ -500,7 +533,7 @@ fn consume_literal<'a>(
                     *pending_literal_close -= 1;
                     end = idx + ch.len_utf8();
                 } else {
-                    return Err("Open each index with [.".into());
+                    return Err("Every ] needs a [ before it.".into());
                 }
             }
             _ => end = idx + ch.len_utf8(),
@@ -773,10 +806,10 @@ impl MovieFormat {
 
     pub fn parse_with_rules(pattern: &str, rules: &StyleRules) -> Result<Self, String> {
         if pattern.len() > 512 {
-            return Err("Keep the format under 512 characters.".into());
+            return Err("This style is too long.".into());
         }
         if has_invalid_filename_char(pattern) {
-            return Err("The format contains a character Windows cannot use in a filename.".into());
+            return Err("This style has a character that file names can't have.".into());
         }
         let mut parts = Vec::new();
         let mut remaining = pattern;
@@ -794,7 +827,7 @@ impl MovieFormat {
                 continue;
             }
             if let Some(tail) = remaining.strip_prefix('[') {
-                let end = tail.find(']').ok_or("Close each index with ].")?;
+                let end = tail.find(']').ok_or("Every [ needs a ] after it.")?;
                 let token = &tail[..end];
                 if let Some(idx) = rules.find_tag(token) {
                     if matches!(
@@ -826,9 +859,7 @@ impl MovieFormat {
                         "Num" | "FixNum" => {}
                         "Space" => parts.push(MoviePart::Text(" ".into())),
                         _ => {
-                            return Err(format!(
-                                "Unknown tag '[{token}]'. Check the tag name or define it under \"tags\" in your style file."
-                            ));
+                            return Err(format!("There is no tag called [{token}]."));
                         }
                     }
                 }
@@ -840,7 +871,7 @@ impl MovieFormat {
             }
         }
         if pending_literal_close > 0 {
-            return Err("Close each index with ].".into());
+            return Err("Every [ needs a ] after it.".into());
         }
         if !has_name {
             return Err("Include [Title] or [Original] so each movie keeps its title.".into());
@@ -1059,10 +1090,10 @@ impl Format {
 
     pub fn parse_with_rules(pattern: &str, rules: &StyleRules) -> Result<Self, String> {
         if pattern.len() > 512 {
-            return Err("Keep the format under 512 characters.".into());
+            return Err("This style is too long.".into());
         }
         if has_invalid_filename_char(pattern) {
-            return Err("The format contains a character Windows cannot use in a filename.".into());
+            return Err("This style has a character that file names can't have.".into());
         }
         let mut parts = Vec::new();
         let mut remaining = pattern;
@@ -1080,7 +1111,7 @@ impl Format {
                 continue;
             }
             if let Some(tail) = remaining.strip_prefix('[') {
-                let end = tail.find(']').ok_or("Close each index with ].")?;
+                let end = tail.find(']').ok_or("Every [ needs a ] after it.")?;
                 let token = &tail[..end];
                 if let Some(idx) = rules.find_tag(token) {
                     parts.push(Part::Custom(idx));
@@ -1109,8 +1140,8 @@ impl Format {
                         "Num" => padded = Some(2),
                         "FixNum" => padded = Some(1),
                         "SeaNum" | "EpsNum" => {
-                            let width =
-                                padded.ok_or("Choose [Num] or [FixNum] before a number index.")?;
+                            let width = padded
+                                .ok_or_else(|| format!("There is no tag called [{token}]."))?;
                             parts.push(if token == "SeaNum" {
                                 Part::Season("", width)
                             } else {
@@ -1118,9 +1149,7 @@ impl Format {
                             });
                         }
                         _ => {
-                            return Err(format!(
-                                "Unknown tag '[{token}]'. Check the tag name or define it under \"tags\" in your style file."
-                            ));
+                            return Err(format!("There is no tag called [{token}]."));
                         }
                     }
                 }
@@ -1132,7 +1161,7 @@ impl Format {
             }
         }
         if pending_literal_close > 0 {
-            return Err("Close each index with ].".into());
+            return Err("Every [ needs a ] after it.".into());
         }
         if !parts.iter().any(|p| match p {
             Part::Episode(..) | Part::EpisodeName | Part::OriginalName | Part::Counter(..) => true,
@@ -1188,7 +1217,7 @@ impl Format {
             .filter(|p| matches!(p, Part::SeriesName | Part::EpisodeName | Part::OriginalName))
             .count();
         if wildcards > 8 {
-            return Err("Keep variable name indexes to at most 8 per format.".into());
+            return Err("This style uses names too often.".into());
         }
 
         let (expression, season_groups, episode_groups, title_group, anchored) =
@@ -1198,8 +1227,7 @@ impl Format {
         } else {
             format!("(?:^| ){}$", expression.trim())
         };
-        let matcher =
-            Regex::new(&pattern_re).map_err(|_| "This format is too complex.".to_owned())?;
+        let matcher = Regex::new(&pattern_re).map_err(|_| "This style is too long.".to_owned())?;
         Ok(Self {
             parts,
             matcher,
@@ -1359,10 +1387,10 @@ impl Format {
                     };
                     output.push_str(label);
                     let width = usize::from(*width);
-                    if width > 1 {
-                        let _ = write!(output, "{value:0width$}");
-                    } else {
-                        let _ = write!(output, "{value}");
+                    let _ = write!(output, "{value:0width$}");
+                    let last = meta.last_episode.filter(|last| *last > episode);
+                    if let Some(last) = last.filter(|_| matches!(part, Part::Episode(..))) {
+                        let _ = write!(output, "-{label}{last:0width$}");
                     }
                 }
                 Part::Custom(idx) => {

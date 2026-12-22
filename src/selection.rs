@@ -61,6 +61,11 @@ pub fn is_regular_file(path: &Path) -> bool {
         }
     })
 }
+/// A real file the user picked. Unlike [`is_regular_file`], this accepts OneDrive files, which
+/// Windows marks as reparse points. Shortcuts to other places are still refused.
+pub fn is_picked_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
+}
 pub fn supported(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
         crate::containers::VIDEO_CONTAINERS
@@ -89,16 +94,19 @@ pub fn directory() -> PathBuf {
         })
         .join("ars/Selections")
 }
+const TOO_MANY: &str = "Choose 1 to 10,000 videos.";
+const GONE: &str = "One of these files is gone or is not a video.";
+const LOST: &str = "Something went wrong. Choose the videos again.";
 #[allow(dead_code)] // Shared with the Explorer DLL; exercised by the app's parser tests.
 pub fn write_request(dir: &Path, id: &str, files: &[PathBuf]) -> Result<PathBuf, String> {
     if files.is_empty()
         || files.len() > MAX_FILES
         || files.iter().any(|p| !p.is_absolute() || !supported(p))
     {
-        return Err("Select supported video files (up to 10,000 per batch).".into());
+        return Err(TOO_MANY.into());
     }
     if id.is_empty() || !id.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-') {
-        return Err("Invalid selection identifier.".into());
+        return Err(LOST.into());
     }
     let bytes = serde_json::to_vec(&Request {
         version: 1,
@@ -106,7 +114,7 @@ pub fn write_request(dir: &Path, id: &str, files: &[PathBuf]) -> Result<PathBuf,
     })
     .map_err(|e| e.to_string())?;
     if bytes.len() as u64 > MAX_BYTES {
-        return Err("Selection is too large.".into());
+        return Err(TOO_MANY.into());
     }
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = dir.join(format!("{id}.json"));
@@ -130,44 +138,44 @@ pub fn read_request(path: &Path, dir: &Path) -> Result<Vec<PathBuf>, String> {
         || path.extension().and_then(|e| e.to_str()) != Some("json")
         || fs::symlink_metadata(path).map_or(true, |m| m.file_type().is_symlink())
     {
-        return Err("Invalid Explorer selection file.".into());
+        return Err(LOST.into());
     }
-    let file = fs::File::open(path).map_err(|e| e.to_string())?;
-    if file.metadata().map_err(|e| e.to_string())?.len() > MAX_BYTES {
-        return Err("Selection is too large.".into());
+    let file = fs::File::open(path).map_err(|_| LOST)?;
+    if file.metadata().map_err(|_| LOST)?.len() > MAX_BYTES {
+        return Err(TOO_MANY.into());
     }
     let mut bytes = Vec::new();
     file.take(MAX_BYTES + 1)
         .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > MAX_BYTES {
-        return Err("Selection is too large.".into());
-    }
-    let request: Request = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-    if request.version != 1 || request.files.is_empty() || request.files.len() > MAX_FILES {
-        return Err("Invalid Explorer selection.".into());
-    }
-    let files = validate(request.files)?;
+        .map_err(|_| LOST)?;
+    // Used once, whether or not the list turns out to be valid.
     let _ = fs::remove_file(path);
-    Ok(files)
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(TOO_MANY.into());
+    }
+    let request: Request = serde_json::from_slice(&bytes).map_err(|_| LOST)?;
+    if request.version != 1 || request.files.is_empty() || request.files.len() > MAX_FILES {
+        return Err(LOST.into());
+    }
+    validate(request.files)
 }
 pub fn validate(files: Vec<PathBuf>) -> Result<Vec<PathBuf>, String> {
     if files.is_empty() || files.len() > MAX_FILES {
-        return Err("Select 1 to 10,000 video files.".into());
+        return Err(TOO_MANY.into());
     }
     let mut seen = HashSet::with_capacity(files.len());
     let mut parent_cache: HashMap<PathBuf, PathBuf> = HashMap::new();
     let mut result = Vec::with_capacity(files.len());
     for path in files {
-        if !path.is_absolute() || !supported(&path) || !is_regular_file(&path) {
-            return Err("The selection contains a missing or unsupported video file.".into());
+        if !path.is_absolute() || !supported(&path) || !is_picked_file(&path) {
+            return Err(GONE.into());
         }
-        let parent = path.parent().ok_or("Invalid file path.")?;
-        let file_name = path.file_name().ok_or("Invalid filename.")?;
+        let parent = path.parent().ok_or(GONE)?;
+        let file_name = path.file_name().ok_or(GONE)?;
         let canonical_parent = match parent_cache.get(parent) {
             Some(cached) => cached,
             None => {
-                let resolved = parent.canonicalize().map_err(|e| e.to_string())?;
+                let resolved = parent.canonicalize().map_err(|_| GONE)?;
                 parent_cache.entry(parent.to_path_buf()).or_insert(resolved)
             }
         };
@@ -209,6 +217,12 @@ mod tests {
         );
         assert!(!request.exists());
         assert!(video.is_file());
+        let gone = root.join("gone.mkv");
+        fs::write(&gone, b"video").unwrap();
+        let stale = write_request(&requests, "dead", std::slice::from_ref(&gone)).unwrap();
+        fs::remove_file(&gone).unwrap();
+        assert!(read_request(&stale, &requests).is_err());
+        assert!(!stale.exists());
         assert!(write_request(&requests, "../escape", std::slice::from_ref(&video)).is_err());
         let outside = root.join("unrelated.json");
         fs::write(&outside, b"{}").unwrap();

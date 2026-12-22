@@ -12,6 +12,9 @@ pub mod tracks;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
+/// Shown when FFmpeg cannot make sense of a file at all.
+pub const CANNOT_OPEN: &str = "This video is damaged and can't be opened.";
+
 #[derive(Clone, Debug)]
 pub struct ThumbnailImage {
     pub width: u32,
@@ -72,6 +75,33 @@ impl MediaProbe {
             .next()
             .unwrap_or("VIDEO")
             .to_uppercase()
+    }
+
+    /// The name says one kind of video, but the file is really another.
+    pub fn has_wrong_extension(&self) -> bool {
+        let Some(ext) = self.path.extension().and_then(|e| e.to_str()) else {
+            return false;
+        };
+        // Not checked for the other names: a disc or an old recording can hold several kinds.
+        let expected = match ext.to_ascii_lowercase().as_str() {
+            "mp4" | "m4v" | "mov" | "3gp" | "3g2" | "f4v" => "mp4",
+            "mkv" | "webm" => "matroska",
+            "avi" | "divx" => "avi",
+            "flv" => "flv",
+            "wmv" | "asf" => "asf",
+            "ts" | "m2ts" | "mts" => "mpegts",
+            "ogv" | "ogm" => "ogg",
+            "mxf" => "mxf",
+            _ => return false,
+        };
+        let format = self.format_name.to_ascii_lowercase();
+        !format.is_empty() && !format.split(',').any(|name| name == expected)
+    }
+
+    /// Converting this file to `target` would only make a second copy of it.
+    pub fn is_already(&self, target: TargetContainer) -> bool {
+        let ext = self.path.extension().and_then(|e| e.to_str());
+        ext.and_then(compat::container_for_ext) == Some(target) && !self.has_wrong_extension()
     }
 
     pub fn row_meta(&self) -> String {
@@ -349,11 +379,18 @@ pub struct ScanReport {
     pub issues: Vec<ScanIssue>,
     #[allow(dead_code)]
     pub decode_error_count: usize,
-    pub sample_errors: Vec<String>,
 }
 
 impl ScanReport {
+    /// Something is wrong, and Fix can put it right.
     pub fn has_fixable_issues(&self) -> bool {
+        self.issues
+            .iter()
+            .any(|i| i.fixable && i.severity != IssueSeverity::Info)
+    }
+
+    /// Fix has something to do, even if it is only an improvement.
+    pub fn can_be_fixed(&self) -> bool {
         self.issues.iter().any(|i| i.fixable)
     }
 
@@ -389,7 +426,7 @@ pub struct FixOutcome {
 #[derive(Clone, Debug)]
 pub struct JobProgress {
     pub fraction: Option<f32>,
-    pub speed: Option<String>,
+    pub secs_left: Option<f64>,
     pub status: String,
 }
 

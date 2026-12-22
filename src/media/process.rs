@@ -6,6 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// The error of a program that was stopped because it took too long.
+pub const TIMED_OUT: &str = "Operation timed out.";
+
 const MAX_STDERR_BYTES: usize = 256 * 1024;
 const MAX_STDOUT_BYTES: usize = 16 * 1024 * 1024;
 
@@ -79,6 +82,28 @@ impl Drop for JobGuard {
             windows_sys::Win32::Foundation::CloseHandle(self.0);
         }
     }
+}
+
+/// A program that comes with Windows, by its full path. Asked for by name only, Windows would
+/// first look beside Ars, which can be a downloads folder holding a planted file.
+#[cfg(windows)]
+pub fn windows_program(name: &str) -> std::path::PathBuf {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::{
+        GetSystemDirectoryW, GetSystemWindowsDirectoryW,
+    };
+    let folder = |get: unsafe extern "system" fn(*mut u16, u32) -> u32| {
+        let mut text = [0u16; 512];
+        let len = unsafe { get(text.as_mut_ptr(), text.len() as u32) } as usize;
+        let text = text.get(..len).filter(|t| !t.is_empty())?;
+        Some(std::path::PathBuf::from(OsString::from_wide(text)))
+    };
+    [GetSystemDirectoryW, GetSystemWindowsDirectoryW]
+        .into_iter()
+        .filter_map(folder)
+        .map(|dir| dir.join(name))
+        .find(|file| file.is_file())
+        .unwrap_or_else(|| name.into())
 }
 
 fn append_tail(buf: &mut Vec<u8>, chunk: &[u8]) {
@@ -319,7 +344,7 @@ pub fn run_command_cancelable_ex(
         return Err(ProcessError::Canceled);
     }
     if timed_out {
-        return Err(ProcessError::Io("Operation timed out.".into()));
+        return Err(ProcessError::Io(TIMED_OUT.into()));
     }
     let st = status.map_err(|e| ProcessError::Io(e.to_string()))?;
     Ok(ProcessOutput {
@@ -328,4 +353,17 @@ pub fn run_command_cancelable_ex(
         stdout_lines,
         stderr: stderr_str,
     })
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::windows_program;
+
+    #[test]
+    fn windows_programs_are_never_looked_up_by_name_only() {
+        for name in ["curl.exe", "tar.exe", "explorer.exe"] {
+            let path = windows_program(name);
+            assert!(path.is_absolute() && path.is_file(), "{}", path.display());
+        }
+    }
 }

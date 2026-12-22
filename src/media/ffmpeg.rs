@@ -4,8 +4,8 @@ use super::install::FfmpegPaths;
 use super::process::{ProcessError, run_command_cancelable, run_command_cancelable_ex};
 use super::{
     FixOutcome, FixRequest, IssueSeverity, JobProgress, MediaBackend, MediaError, MediaProbe,
-    RemuxOutcome, RemuxRequest, ScanIssue, ScanMode, ScanReport, StreamAction, StreamInfo,
-    StreamKind, TargetContainer, ThumbnailImage, format_duration,
+    RemuxOutcome, RemuxPlan, RemuxRequest, ScanIssue, ScanMode, ScanReport, StreamAction,
+    StreamInfo, StreamKind, TargetContainer, ThumbnailImage, format_duration,
 };
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -31,7 +31,91 @@ pub(super) struct ExpectedOutput {
     pub min_video: usize,
     pub min_audio: usize,
     pub min_subtitles: usize,
+    /// Uncompressed video is only expected when the original had it. Otherwise it means
+    /// FFmpeg wrote a track the format cannot describe, and the file will not play.
+    pub raw_video_ok: bool,
     pub min_size_if_no_duration: Option<u64>,
+}
+
+/// Track selection and codec options shared by Change Format and Fix.
+fn push_plan_args(args: &mut Vec<OsString>, plan: &RemuxPlan) {
+    args.push(OsString::from("-map"));
+    args.push(OsString::from("0"));
+    for (stream, action) in &plan.stream_actions {
+        if *action == StreamAction::Drop {
+            args.push(OsString::from("-map"));
+            args.push(OsString::from(format!("-0:{}?", stream.index)));
+        }
+    }
+    args.push(OsString::from("-c"));
+    args.push(OsString::from("copy"));
+
+    let mut video = 0usize;
+    let mut subtitles = 0usize;
+    let mut needs_strict = false;
+    for (stream, action) in &plan.stream_actions {
+        if *action == StreamAction::Drop {
+            continue;
+        }
+        let codec = stream.codec.to_ascii_lowercase();
+        match stream.kind {
+            StreamKind::Video => {
+                // MKV and MP4 store H.264 in a form AVI cannot read back.
+                if plan.target == TargetContainer::Avi && codec == "h264" {
+                    args.push(OsString::from(format!("-bsf:v:{video}")));
+                    args.push(OsString::from("h264_mp4toannexb"));
+                }
+                video += 1;
+            }
+            StreamKind::Audio => {
+                needs_strict |= matches!(codec.as_str(), "flac" | "opus" | "truehd");
+            }
+            StreamKind::Subtitle => {
+                if let StreamAction::ConvertSubtitle(to) = action {
+                    args.push(OsString::from(format!("-c:s:{subtitles}")));
+                    args.push(OsString::from(*to));
+                }
+                subtitles += 1;
+            }
+            _ => {}
+        }
+    }
+    if compat::is_mp4_family(plan.target) {
+        args.push(OsString::from("-movflags"));
+        args.push(OsString::from("+faststart"));
+        if needs_strict {
+            args.push(OsString::from("-strict"));
+            args.push(OsString::from("-2"));
+        }
+    }
+    args.push(OsString::from("-f"));
+    args.push(OsString::from(plan.target.ffmpeg_muxer()));
+}
+
+fn expected_output(plan: &RemuxPlan, duration_secs: Option<f64>) -> ExpectedOutput {
+    let mut expected = ExpectedOutput {
+        duration_secs,
+        min_video: 0,
+        min_audio: 0,
+        min_subtitles: 0,
+        raw_video_ok: false,
+        min_size_if_no_duration: None,
+    };
+    for (stream, action) in &plan.stream_actions {
+        if *action == StreamAction::Drop {
+            continue;
+        }
+        match stream.kind {
+            StreamKind::Video if !stream.is_attached_pic => {
+                expected.min_video += 1;
+                expected.raw_video_ok |= stream.codec.eq_ignore_ascii_case("rawvideo");
+            }
+            StreamKind::Audio => expected.min_audio += 1,
+            StreamKind::Subtitle => expected.min_subtitles += 1,
+            _ => {}
+        }
+    }
+    expected
 }
 
 fn has_fatal_read_error(stderr: &str) -> bool {
@@ -135,6 +219,8 @@ struct RawStream {
     #[serde(default)]
     codec_name: String,
     #[serde(default)]
+    codec_tag_string: String,
+    #[serde(default)]
     width: Option<u32>,
     #[serde(default)]
     height: Option<u32>,
@@ -162,6 +248,62 @@ pub(super) fn parse_progress_secs(line: &str) -> Option<f64> {
     None
 }
 
+/// Follows FFmpeg's progress lines and works out how far along a job is.
+pub(super) struct ProgressReader {
+    doing: &'static str,
+    total_secs: Option<f64>,
+    /// How big the finished file will be, for videos that do not say how long they are.
+    total_bytes: Option<u64>,
+    /// How many seconds of video FFmpeg gets through per second.
+    speed: Option<f64>,
+}
+
+impl ProgressReader {
+    pub(super) fn new(doing: &'static str, total_secs: Option<f64>) -> Self {
+        Self {
+            doing,
+            total_secs: total_secs.filter(|d| *d > 0.1),
+            total_bytes: None,
+            speed: None,
+        }
+    }
+
+    /// Goes by how much is written when the video does not say how long it is. Nothing is
+    /// compressed again, so the new file ends up about as big as the old one.
+    pub(super) fn or_by_size(mut self, bytes: u64) -> Self {
+        self.total_bytes = Some(bytes).filter(|b| *b > 0 && self.total_secs.is_none());
+        self
+    }
+
+    /// Gives an update for each line that says how much is finished.
+    pub(super) fn read(&mut self, line: &str) -> Option<JobProgress> {
+        if let Some(value) = line.strip_prefix("speed=") {
+            let speed = value.trim().trim_end_matches('x').trim().parse().ok();
+            self.speed = speed
+                .filter(|s: &f64| s.is_finite() && *s > 0.)
+                .or(self.speed);
+            return None;
+        }
+        if let Some(total) = self.total_bytes {
+            let written: u64 = line.strip_prefix("total_size=")?.trim().parse().ok()?;
+            return Some(JobProgress {
+                fraction: Some((written as f64 / total as f64).clamp(0., 0.99) as f32),
+                secs_left: None,
+                status: self.doing.to_owned(),
+            });
+        }
+        let done = parse_progress_secs(line)?;
+        Some(JobProgress {
+            fraction: self.total_secs.map(|d| (done / d).clamp(0.0, 0.99) as f32),
+            secs_left: self
+                .total_secs
+                .zip(self.speed)
+                .map(|(total, speed)| (total - done).max(0.) / speed),
+            status: format!("{} ({})", self.doing, format_duration(done)),
+        })
+    }
+}
+
 pub(super) fn map_proc_err(err: ProcessError) -> MediaError {
     match err {
         ProcessError::Canceled => MediaError::Canceled,
@@ -169,7 +311,7 @@ pub(super) fn map_proc_err(err: ProcessError) -> MediaError {
     }
 }
 
-pub(super) fn summarize_stderr(stderr: &str) -> String {
+fn summarize_stderr(stderr: &str) -> String {
     stderr
         .lines()
         .rev()
@@ -179,18 +321,39 @@ pub(super) fn summarize_stderr(stderr: &str) -> String {
         .to_owned()
 }
 
-fn classify_decode_error(line: &str) -> (bool, String) {
-    let lower = line.to_ascii_lowercase();
-    if lower.contains("timestamp")
-        || lower.contains("non-monotonous dts")
-        || lower.contains("pts")
-        || lower.contains("moov")
-        || lower.contains("seek")
-    {
-        (true, line.trim().to_owned())
+/// Why a job stopped, in words that do not need FFmpeg knowledge.
+pub(super) fn job_failed(stderr: &str) -> MediaError {
+    let lower = stderr.to_ascii_lowercase();
+    MediaError::Failed(if lower.contains("no space left") {
+        "There is not enough free space on this drive.".into()
+    } else if lower.contains("permission denied") {
+        "Ars isn't allowed to save in this folder.".into()
     } else {
-        (false, line.trim().to_owned())
+        format!(
+            "This video could not be processed. ({})",
+            summarize_stderr(stderr)
+        )
+    })
+}
+
+/// Why a file did not open, in words that do not need FFmpeg knowledge.
+fn cannot_open_message(stderr: &str) -> &'static str {
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("no such file") {
+        "This file was moved or deleted."
+    } else if lower.contains("permission denied") {
+        "Ars isn't allowed to open this file."
+    } else {
+        super::CANNOT_OPEN
     }
+}
+
+/// Whether a line of the deep scan is about timing, which a new container puts right.
+fn is_timing_error(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    ["timestamp", "non-monotonous dts", "pts", "moov", "seek"]
+        .iter()
+        .any(|word| lower.contains(word))
 }
 
 pub struct FfmpegBackend {
@@ -210,15 +373,22 @@ impl FfmpegBackend {
         if probe.streams.is_empty() {
             return Err("Output contains no streams.".into());
         }
+        // A track FFmpeg cannot name is a track no player can open.
+        let named = |s: &StreamInfo| !s.codec.is_empty() && s.codec != "unknown";
         let got_video = probe
             .streams
             .iter()
-            .filter(|s| s.kind == StreamKind::Video && !s.is_attached_pic)
+            .filter(|s| {
+                s.kind == StreamKind::Video
+                    && !s.is_attached_pic
+                    && named(s)
+                    && (expected.raw_video_ok || s.codec != "rawvideo")
+            })
             .count();
         let got_audio = probe
             .streams
             .iter()
-            .filter(|s| s.kind == StreamKind::Audio)
+            .filter(|s| s.kind == StreamKind::Audio && named(s))
             .count();
         let got_subs = probe
             .streams
@@ -305,12 +475,16 @@ impl FfmpegBackend {
             None,
             None,
         )
-        .map_err(map_proc_err)?;
+        .map_err(|e| match e {
+            ProcessError::Io(m) if m == super::process::TIMED_OUT => {
+                MediaError::Failed("This file took too long to open.".into())
+            }
+            e => map_proc_err(e),
+        })?;
         if !out.success {
-            return Err(MediaError::Failed(format!(
-                "Could not read media info: {}",
-                summarize_stderr(&out.stderr)
-            )));
+            return Err(MediaError::Failed(
+                cannot_open_message(&out.stderr).to_owned(),
+            ));
         }
         let json = out.stdout_lines.join("\n");
         let raw: RawProbe = serde_json::from_str(&json)
@@ -333,10 +507,17 @@ impl FfmpegBackend {
                     _ => StreamKind::Unknown,
                 };
                 let disp = s.disposition;
+                // For data tracks the tag says what they are (`gpmd`, `tmcd`, `text`).
+                let has_tag = s.codec_tag_string.len() == 4 && !s.codec_tag_string.contains('[');
+                let codec = if kind == StreamKind::Data && has_tag {
+                    s.codec_tag_string
+                } else {
+                    s.codec_name
+                };
                 StreamInfo {
                     index: s.index,
                     kind,
-                    codec: s.codec_name,
+                    codec,
                     language: tag_ci(&s.tags, "language"),
                     title: tag_ci(&s.tags, "title").or_else(|| tag_ci(&s.tags, "filename")),
                     width: s.width,
@@ -349,26 +530,30 @@ impl FfmpegBackend {
             })
             .collect();
 
+        let seconds = |text: Option<&str>| text.and_then(|t| t.parse::<f64>().ok());
+        let format_name = format
+            .as_ref()
+            .map(|f| f.format_name.clone())
+            .unwrap_or_default();
+        let start_time_secs = seconds(format.as_ref().and_then(|f| f.start_time.as_deref()));
+        // MKV and WMV count from zero, also when the video itself only starts later.
+        let blank = start_time_secs
+            .filter(|_| format_name.contains("matroska") || format_name == "asf")
+            .map_or(0., |start| start.max(0.));
+        let duration_secs = seconds(format.as_ref().and_then(|f| f.duration.as_deref()))
+            .map(|d| if d > blank { d - blank } else { d });
+
         Ok(MediaProbe {
             path: path.to_path_buf(),
-            format_name: format
-                .as_ref()
-                .map(|f| f.format_name.clone())
-                .unwrap_or_default(),
-            duration_secs: format
-                .as_ref()
-                .and_then(|f| f.duration.as_deref())
-                .and_then(|d| d.parse::<f64>().ok()),
+            format_name,
+            duration_secs,
             size_bytes: format
                 .as_ref()
                 .and_then(|f| f.size.as_deref())
                 .and_then(|s| s.parse::<u64>().ok())
                 .filter(|&sz| sz > 0)
                 .unwrap_or(disk_size),
-            start_time_secs: format
-                .as_ref()
-                .and_then(|f| f.start_time.as_deref())
-                .and_then(|s| s.parse::<f64>().ok()),
+            start_time_secs,
             streams,
             mp4_faststart: check_mp4_faststart(path),
         })
@@ -393,7 +578,7 @@ impl MediaBackend for FfmpegBackend {
     ) -> Result<RemuxOutcome, MediaError> {
         if req.plan.blocked {
             return Err(MediaError::Failed(
-                "This file cannot be remuxed to the selected container without re-encoding.".into(),
+                "This video cannot be stored in the chosen format.".into(),
             ));
         }
         let parent = req
@@ -419,106 +604,27 @@ impl MediaBackend for FfmpegBackend {
             OsString::from("pipe:1"),
             OsString::from("-stats_period"),
             OsString::from("0.2"),
+            // AVI, MPG and VOB leave out some timestamps that MKV insists on.
+            OsString::from("-fflags"),
+            OsString::from("+genpts"),
         ];
         push_input_whitelists(&mut args);
         args.push(OsString::from("-i"));
         args.push(ffmpeg_file_arg(&req.source));
-        args.push(OsString::from("-map"));
-        args.push(OsString::from("0"));
-
-        let mut has_convert_sub: Option<&'static str> = None;
-        let mut has_experimental_mp4_audio = false;
-        let mut drop_attachments = false;
-        let mut drop_data = false;
-
-        for (stream, action) in &req.plan.stream_actions {
-            match action {
-                StreamAction::Drop => {
-                    if stream.kind == StreamKind::Attachment {
-                        drop_attachments = true;
-                    } else if stream.kind == StreamKind::Data {
-                        drop_data = true;
-                    } else {
-                        args.push(OsString::from("-map"));
-                        args.push(OsString::from(format!("-0:{}", stream.index)));
-                    }
-                }
-                StreamAction::ConvertSubtitle(codec) => {
-                    has_convert_sub = Some(*codec);
-                }
-                StreamAction::Copy => {
-                    let lc = stream.codec.to_ascii_lowercase();
-                    if stream.kind == StreamKind::Audio
-                        && matches!(
-                            req.plan.target,
-                            TargetContainer::Mp4
-                                | TargetContainer::Mov
-                                | TargetContainer::M4v
-                                | TargetContainer::ThreeGp
-                        )
-                        && matches!(lc.as_str(), "flac" | "opus")
-                    {
-                        has_experimental_mp4_audio = true;
-                    }
-                }
-            }
-        }
-        if drop_attachments {
-            args.push(OsString::from("-map"));
-            args.push(OsString::from("-0:t?"));
-        }
-        if drop_data {
-            args.push(OsString::from("-map"));
-            args.push(OsString::from("-0:d?"));
-        }
-
-        args.push(OsString::from("-c"));
-        args.push(OsString::from("copy"));
-        if let Some(sub_codec) = has_convert_sub {
-            args.push(OsString::from("-c:s"));
-            args.push(OsString::from(sub_codec));
-        }
-        if matches!(
-            req.plan.target,
-            TargetContainer::Mp4
-                | TargetContainer::Mov
-                | TargetContainer::M4v
-                | TargetContainer::ThreeGp
-        ) {
-            args.push(OsString::from("-movflags"));
-            args.push(OsString::from("+faststart"));
-            if has_experimental_mp4_audio {
-                args.push(OsString::from("-strict"));
-                args.push(OsString::from("-2"));
-            }
-        }
-        args.push(OsString::from("-f"));
-        args.push(OsString::from(req.plan.target.ffmpeg_muxer()));
+        push_plan_args(&mut args, &req.plan);
         args.push(ffmpeg_file_arg(&temp));
 
         on_progress(JobProgress {
             fraction: Some(0.0),
-            speed: None,
-            status: "Remuxing…".into(),
+            secs_left: None,
+            status: "Converting…".into(),
         });
 
         let expected = req.expected_duration_secs;
-        let mut last_speed: Option<String> = None;
+        let mut reader = ProgressReader::new("Converting", expected).or_by_size(source_size);
         let mut cb = |line: &str| {
-            if let Some(spd) = line.strip_prefix("speed=") {
-                let s = spd.trim();
-                if !s.is_empty() && s != "N/A" {
-                    last_speed = Some(s.to_owned());
-                }
-            } else if let Some(t) = parse_progress_secs(line) {
-                let frac = expected
-                    .filter(|d| *d > 0.1)
-                    .map(|d| (t / d).clamp(0.0, 0.99) as f32);
-                on_progress(JobProgress {
-                    fraction: frac,
-                    speed: last_speed.clone(),
-                    status: format!("Remuxing ({})", format_duration(t)),
-                });
+            if let Some(step) = reader.read(line) {
+                on_progress(step);
             }
         };
 
@@ -532,35 +638,16 @@ impl MediaBackend for FfmpegBackend {
         };
         if !out.success {
             let _ = std::fs::remove_file(crate::engine::extended_path(&temp));
-            return Err(MediaError::Failed(summarize_stderr(&out.stderr)));
+            return Err(job_failed(&out.stderr));
         }
 
         on_progress(JobProgress {
             fraction: Some(0.99),
-            speed: last_speed,
+            secs_left: None,
             status: "Verifying output…".into(),
         });
 
-        let mut exp_video = 0usize;
-        let mut exp_audio = 0usize;
-        let mut exp_subs = 0usize;
-        for (stream, action) in &req.plan.stream_actions {
-            if *action != StreamAction::Drop {
-                match stream.kind {
-                    StreamKind::Video if !stream.is_attached_pic => exp_video += 1,
-                    StreamKind::Audio => exp_audio += 1,
-                    StreamKind::Subtitle => exp_subs += 1,
-                    _ => {}
-                }
-            }
-        }
-        let expected_out = ExpectedOutput {
-            duration_secs: expected,
-            min_video: exp_video,
-            min_audio: exp_audio,
-            min_subtitles: exp_subs,
-            min_size_if_no_duration: None,
-        };
+        let expected_out = expected_output(&req.plan, expected);
         if cancel.load(Ordering::Relaxed) {
             let _ = std::fs::remove_file(crate::engine::extended_path(&temp));
             return Err(MediaError::Canceled);
@@ -604,7 +691,7 @@ impl MediaBackend for FfmpegBackend {
     ) -> Result<ScanReport, MediaError> {
         on_progress(JobProgress {
             fraction: None,
-            speed: None,
+            secs_left: None,
             status: "Reading file info…".into(),
         });
         let probe = self.probe_with_cancel(path, cancel)?;
@@ -628,32 +715,32 @@ impl MediaBackend for FfmpegBackend {
             });
         }
         if probe.mp4_faststart == Some(false) {
+            // Phones and cameras save every video like this. It plays fine from a drive and only
+            // makes a website wait for the whole file, so it is not a problem to report.
             issues.push(ScanIssue {
-                severity: IssueSeverity::Warning,
+                severity: IssueSeverity::Info,
                 message:
-                    "Jumping ahead in this video may lag or pause. Fix makes it skip smoothly."
+                    "This video starts slowly when watched online. Fix makes it start right away."
                         .into(),
                 fixable: true,
                 timestamp_secs: None,
             });
         }
+        // TS and MPG count from any time they like, also in healthy files.
         if let Some(st) = probe.start_time_secs
-            && (st < -0.5 || st > 1.0)
+            && st > 1.0
+            && !probe.format_name.contains("mpeg")
         {
             issues.push(ScanIssue {
                 severity: IssueSeverity::Warning,
-                message: "The picture and sound are out of sync. Fix lines them back up.".into(),
+                message: "This video starts with a blank moment. Fix removes it.".into(),
                 fixable: true,
                 timestamp_secs: Some(st),
             });
         }
         if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
             let ext_l = ext.to_ascii_lowercase();
-            let fmt_l = probe.format_name.to_ascii_lowercase();
-            let mismatch = (ext_l == "mp4" && fmt_l.contains("matroska"))
-                || (ext_l == "mkv" && fmt_l.contains("mov,mp4"))
-                || (ext_l == "avi" && (fmt_l.contains("matroska") || fmt_l.contains("mov,mp4")));
-            if mismatch {
+            if probe.has_wrong_extension() {
                 issues.push(ScanIssue {
                     severity: IssueSeverity::Warning,
                     message: format!("This file ends in .{ext_l}, but the video inside is a different type. Fix saves it properly."),
@@ -682,7 +769,6 @@ impl MediaBackend for FfmpegBackend {
         }
 
         let mut decode_error_count = 0usize;
-        let mut sample_errors = Vec::new();
 
         if mode == ScanMode::Deep {
             let mut args = vec![
@@ -701,39 +787,23 @@ impl MediaBackend for FfmpegBackend {
             args.push(OsString::from("null"));
             args.push(OsString::from("-"));
             let expected = probe.duration_secs;
-            let mut last_speed: Option<String> = None;
+            let mut reader = ProgressReader::new("Deep scanning", expected);
             let mut cb = |line: &str| {
-                if let Some(spd) = line.strip_prefix("speed=") {
-                    let s = spd.trim();
-                    if !s.is_empty() && s != "N/A" {
-                        last_speed = Some(s.to_owned());
-                    }
-                } else if let Some(t) = parse_progress_secs(line) {
-                    let frac = expected
-                        .filter(|d| *d > 0.1)
-                        .map(|d| (t / d).clamp(0.0, 0.99) as f32);
-                    on_progress(JobProgress {
-                        fraction: frac,
-                        speed: last_speed.clone(),
-                        status: format!("Deep scanning ({})", format_duration(t)),
-                    });
+                if let Some(step) = reader.read(line) {
+                    on_progress(step);
                 }
             };
-            let mut fixable_ts = 0usize;
-            let mut corrupt_frames = 0usize;
+            let mut timing_errors = false;
+            let mut broken_spots = false;
             let mut err_cb = |line: &str| {
                 if line.trim().is_empty() {
                     return;
                 }
                 decode_error_count += 1;
-                let (is_fixable, text) = classify_decode_error(line);
-                if is_fixable {
-                    fixable_ts += 1;
+                if is_timing_error(line) {
+                    timing_errors = true;
                 } else {
-                    corrupt_frames += 1;
-                }
-                if sample_errors.len() < 8 {
-                    sample_errors.push(text);
+                    broken_spots = true;
                 }
             };
             let out = run_command_cancelable_ex(
@@ -745,32 +815,23 @@ impl MediaBackend for FfmpegBackend {
                 Some(&mut err_cb),
             )
             .map_err(map_proc_err)?;
-            if fixable_ts > 0 {
-                let message = if fixable_ts == 1 {
-                    "Found 1 playback glitch that makes the video freeze or jump. Fix can clean it up.".into()
-                } else {
-                    format!(
-                        "Found {fixable_ts} playback glitches that make the video freeze or jump. Fix can clean them up."
-                    )
-                };
+            // FFmpeg often says several things about one place, so the number of lines is not the
+            // number of places.
+            if timing_errors {
                 issues.push(ScanIssue {
                     severity: IssueSeverity::Warning,
-                    message,
+                    message: "Found playback glitches that make the video freeze or jump. Fix can clean them up."
+                        .into(),
                     fixable: true,
                     timestamp_secs: None,
                 });
             }
-            if corrupt_frames > 0 {
-                let message = if corrupt_frames == 1 {
-                    "Found 1 broken spot in the video that cannot be saved. That moment may look glitchy.".into()
-                } else {
-                    format!(
-                        "Found {corrupt_frames} broken spots in the video that cannot be saved. Those moments may look glitchy."
-                    )
-                };
+            if broken_spots {
                 issues.push(ScanIssue {
                     severity: IssueSeverity::Error,
-                    message,
+                    message:
+                        "Found broken spots that cannot be saved. Those moments may look glitchy."
+                            .into(),
                     fixable: false,
                     timestamp_secs: None,
                 });
@@ -778,10 +839,7 @@ impl MediaBackend for FfmpegBackend {
             if !out.success && decode_error_count == 0 {
                 issues.push(ScanIssue {
                     severity: IssueSeverity::Error,
-                    message: format!(
-                        "Deep scan stopped with an error: {}",
-                        summarize_stderr(&out.stderr)
-                    ),
+                    message: "The deep scan could not read the whole video.".into(),
                     fixable: false,
                     timestamp_secs: None,
                 });
@@ -793,7 +851,6 @@ impl MediaBackend for FfmpegBackend {
             probe,
             issues,
             decode_error_count,
-            sample_errors,
         })
     }
 
@@ -804,28 +861,21 @@ impl MediaBackend for FfmpegBackend {
         on_progress: &mut dyn FnMut(JobProgress),
     ) -> Result<FixOutcome, MediaError> {
         let probe = self.probe_with_cancel(&req.source, cancel)?;
-        let ext = req
+        let known = req
             .source
             .extension()
             .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase())
-            .unwrap_or_else(|| "mkv".into());
-        let target = match ext.as_str() {
-            "mp4" => TargetContainer::Mp4,
-            "m4v" => TargetContainer::M4v,
-            "mov" => TargetContainer::Mov,
-            "webm" => TargetContainer::WebM,
-            "avi" => TargetContainer::Avi,
-            "flv" => TargetContainer::Flv,
-            "wmv" => TargetContainer::Wmv,
-            "ts" | "mts" => TargetContainer::Ts,
-            "m2ts" => TargetContainer::M2ts,
-            "mpg" | "mpeg" => TargetContainer::Mpg,
-            "ogv" => TargetContainer::Ogv,
-            "3gp" => TargetContainer::ThreeGp,
-            "mxf" => TargetContainer::Mxf,
-            _ => TargetContainer::Mkv,
-        };
+            .and_then(compat::container_for_ext);
+        let mut target = known.unwrap_or(TargetContainer::Mkv);
+        let mut plan = compat::plan_remux(&probe, target, &req.source, req.replace_original);
+        // A file that is not what its name says can hold what that format cannot. MKV can.
+        if plan.blocked && target != TargetContainer::Mkv {
+            target = TargetContainer::Mkv;
+            plan = compat::plan_remux(&probe, target, &req.source, req.replace_original);
+        }
+        if plan.blocked {
+            return Err(MediaError::Failed("This video cannot be fixed.".into()));
+        }
         let parent = req
             .source
             .parent()
@@ -836,7 +886,9 @@ impl MediaBackend for FfmpegBackend {
         fs_safe::check_free_space(parent, fs_safe::required_space_for(source_size))
             .map_err(MediaError::Failed)?;
 
-        let final_target = if req.replace_original {
+        // Keep the old name only when the new file really is that type. Otherwise MKV content
+        // would end up in a file that still says .vob or .rmvb.
+        let final_target = if req.replace_original && known == Some(target) {
             req.source.clone()
         } else {
             fs_safe::non_colliding_output_path(&req.source, target.ext(), "fixed")
@@ -845,13 +897,6 @@ impl MediaBackend for FfmpegBackend {
         let temp =
             fs_safe::create_sibling_temp_path(parent, target.ext()).map_err(MediaError::Failed)?;
 
-        let plan = compat::plan_remux(&probe, target, &req.source, req.replace_original);
-        if plan.blocked {
-            let _ = std::fs::remove_file(crate::engine::extended_path(&temp));
-            return Err(MediaError::Failed(
-                "This file cannot be fixed without re-encoding.".into(),
-            ));
-        }
         let mut args = vec![
             OsString::from("-nostdin"),
             OsString::from("-y"),
@@ -869,81 +914,14 @@ impl MediaBackend for FfmpegBackend {
         push_input_whitelists(&mut args);
         args.push(OsString::from("-i"));
         args.push(ffmpeg_file_arg(&req.source));
-        args.push(OsString::from("-map"));
-        args.push(OsString::from("0"));
-        let mut has_convert_sub: Option<&'static str> = None;
-        let mut drop_attachments = false;
-        let mut drop_data = false;
-        for (s, a) in &plan.stream_actions {
-            match a {
-                StreamAction::Drop => {
-                    if s.kind == StreamKind::Attachment {
-                        drop_attachments = true;
-                    } else if s.kind == StreamKind::Data {
-                        drop_data = true;
-                    } else {
-                        args.push(OsString::from("-map"));
-                        args.push(OsString::from(format!("-0:{}", s.index)));
-                    }
-                }
-                StreamAction::ConvertSubtitle(codec) => {
-                    has_convert_sub = Some(*codec);
-                }
-                StreamAction::Copy => {}
-            }
-        }
-        if drop_attachments {
-            args.push(OsString::from("-map"));
-            args.push(OsString::from("-0:t?"));
-        }
-        if drop_data {
-            args.push(OsString::from("-map"));
-            args.push(OsString::from("-0:d?"));
-        }
-        args.push(OsString::from("-c"));
-        args.push(OsString::from("copy"));
-        if let Some(sub_codec) = has_convert_sub {
-            args.push(OsString::from("-c:s"));
-            args.push(OsString::from(sub_codec));
-        }
-        if matches!(
-            target,
-            TargetContainer::Mp4
-                | TargetContainer::Mov
-                | TargetContainer::M4v
-                | TargetContainer::ThreeGp
-        ) {
-            args.push(OsString::from("-movflags"));
-            args.push(OsString::from("+faststart"));
-            if probe.streams.iter().any(|s| {
-                s.kind == StreamKind::Audio
-                    && matches!(s.codec.to_ascii_lowercase().as_str(), "flac" | "opus")
-            }) {
-                args.push(OsString::from("-strict"));
-                args.push(OsString::from("-2"));
-            }
-        }
-        args.push(OsString::from("-f"));
-        args.push(OsString::from(target.ffmpeg_muxer()));
+        push_plan_args(&mut args, &plan);
         args.push(ffmpeg_file_arg(&temp));
 
         let expected = req.expected_duration_secs.or(probe.duration_secs);
-        let mut last_speed: Option<String> = None;
+        let mut reader = ProgressReader::new("Fixing", expected).or_by_size(source_size);
         let mut cb = |line: &str| {
-            if let Some(spd) = line.strip_prefix("speed=") {
-                let s = spd.trim();
-                if !s.is_empty() && s != "N/A" {
-                    last_speed = Some(s.to_owned());
-                }
-            } else if let Some(t) = parse_progress_secs(line) {
-                let frac = expected
-                    .filter(|d| *d > 0.1)
-                    .map(|d| (t / d).clamp(0.0, 0.99) as f32);
-                on_progress(JobProgress {
-                    fraction: frac,
-                    speed: last_speed.clone(),
-                    status: format!("Fixing container ({})", format_duration(t)),
-                });
+            if let Some(step) = reader.read(line) {
+                on_progress(step);
             }
         };
 
@@ -956,31 +934,14 @@ impl MediaBackend for FfmpegBackend {
         };
         if !out.success || has_fatal_read_error(&out.stderr) {
             let _ = std::fs::remove_file(crate::engine::extended_path(&temp));
-            return Err(MediaError::Failed(summarize_stderr(&out.stderr)));
+            return Err(job_failed(&out.stderr));
         }
         if cancel.load(Ordering::Relaxed) {
             let _ = std::fs::remove_file(crate::engine::extended_path(&temp));
             return Err(MediaError::Canceled);
         }
 
-        let mut exp_video = 0usize;
-        let mut exp_audio = 0usize;
-        let mut exp_subs = 0usize;
-        for (stream, action) in &plan.stream_actions {
-            if *action != StreamAction::Drop {
-                match stream.kind {
-                    StreamKind::Video if !stream.is_attached_pic => exp_video += 1,
-                    StreamKind::Audio => exp_audio += 1,
-                    StreamKind::Subtitle => exp_subs += 1,
-                    _ => {}
-                }
-            }
-        }
         let expected_out = ExpectedOutput {
-            duration_secs: expected,
-            min_video: exp_video,
-            min_audio: exp_audio,
-            min_subtitles: exp_subs,
             min_size_if_no_duration: if req.replace_original
                 && expected.is_none()
                 && source_size > 128 * 1024
@@ -989,6 +950,7 @@ impl MediaBackend for FfmpegBackend {
             } else {
                 None
             },
+            ..expected_output(&plan, expected)
         };
 
         let mut out_size = 0u64;
@@ -1378,6 +1340,14 @@ fn run_ffmpeg_thumb(ffmpeg: &Path, path: &Path, seek_secs: f64, scale_w: u32) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreadable_files_get_plain_words_without_the_path() {
+        let damaged = "file:C:\\Videos\\a.mp4: Invalid data found when processing input";
+        assert_eq!(cannot_open_message(damaged), super::super::CANNOT_OPEN);
+        let gone = "file:C:\\Videos\\a.mp4: No such file or directory";
+        assert_eq!(cannot_open_message(gone), "This file was moved or deleted.");
+    }
     use crate::media::install::discover_ffmpeg;
     use std::path::PathBuf;
 
@@ -1579,7 +1549,11 @@ mod tests {
         let bad_scan = backend
             .scan(&bad_mp4, ScanMode::Quick, &cancel, &mut |_| {})
             .unwrap();
-        assert!(bad_scan.has_fixable_issues());
+        assert!(bad_scan.can_be_fixed());
+        assert!(
+            !bad_scan.has_fixable_issues(),
+            "every phone saves videos like this"
+        );
         let fixed = backend
             .fix(
                 &FixRequest {
@@ -1695,6 +1669,7 @@ mod tests {
             min_video: 1,
             min_audio: 1,
             min_subtitles: 0,
+            raw_video_ok: false,
             min_size_if_no_duration: None,
         };
         assert!(FfmpegBackend::check_probe_against_expected(&base, 1_000_000, &ok_exp).is_ok());
@@ -1787,6 +1762,278 @@ mod tests {
             !frames.is_empty(),
             "10-bit MKV preview frames should decode"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn run_ff(paths: &FfmpegPaths, dir: &Path, args: &[&str]) {
+        let status = std::process::Command::new(&paths.ffmpeg)
+            .current_dir(dir)
+            .args(["-nostdin", "-y", "-v", "error"])
+            .args(args)
+            .status()
+            .expect("ffmpeg should run");
+        assert!(status.success(), "ffmpeg failed: {args:?}");
+    }
+
+    const PICTURE: [&str; 4] = ["-f", "lavfi", "-i", "testsrc2=s=160x120:r=25:d=4"];
+    const SOUND: [&str; 4] = ["-f", "lavfi", "-i", "sine=d=4:sample_rate=48000"];
+
+    fn convert(
+        backend: &FfmpegBackend,
+        source: &Path,
+        target: TargetContainer,
+    ) -> Result<MediaProbe, String> {
+        let probe = backend.probe(source).unwrap();
+        let plan = compat::plan_remux(&probe, target, source, false);
+        assert!(!plan.blocked, "{:?}", plan.advisories);
+        let out = backend
+            .remux(
+                &RemuxRequest {
+                    source: source.to_path_buf(),
+                    plan,
+                    replace_original: false,
+                    expected_duration_secs: probe.duration_secs,
+                },
+                &AtomicBool::new(false),
+                &mut |_| {},
+            )
+            .map_err(|e| e.message().to_owned())?;
+        Ok(backend.probe(&out.output_path).unwrap())
+    }
+
+    #[test]
+    fn real_ffmpeg_converts_everyday_files_that_used_to_fail() {
+        let Some(paths) = discover_ffmpeg(&crate::engine::data_dir()) else {
+            return;
+        };
+        let backend = FfmpegBackend::new(paths.clone());
+        let root = std::env::temp_dir().join(format!("ars-everyday-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let ff = |args: &[&str]| run_ff(&paths, &root, args);
+        let av = |rest: &[&str]| {
+            let mut args = Vec::new();
+            args.extend(PICTURE);
+            args.extend(SOUND);
+            args.extend(rest);
+            ff(&args);
+        };
+
+        // MP4 with subtitles and a timecode track, as phones and cameras write it, to MKV.
+        std::fs::write(
+            root.join("s.srt"),
+            "1\n00:00:00,500 --> 00:00:02,000\nHello\n",
+        )
+        .unwrap();
+        av(&["-c:v", "mpeg4", "-c:a", "aac", "base.mp4"]);
+        ff(&[
+            "-i",
+            "base.mp4",
+            "-i",
+            "s.srt",
+            "-map",
+            "0",
+            "-map",
+            "1",
+            "-c",
+            "copy",
+            "-c:s",
+            "mov_text",
+            "-timecode",
+            "01:00:00:00",
+            "phone.mp4",
+        ]);
+        let phone = backend.probe(&root.join("phone.mp4")).unwrap();
+        assert!(phone.streams.iter().any(|s| s.codec == "tmcd"));
+        let mkv = convert(&backend, &phone.path, TargetContainer::Mkv).unwrap();
+        assert_eq!(mkv.count(StreamKind::Subtitle), 1);
+
+        // AVI and MPG with B-frames leave out timestamps that MKV needs.
+        av(&["-c:v", "mpeg4", "-bf", "2", "-c:a", "libmp3lame", "old.avi"]);
+        convert(&backend, &root.join("old.avi"), TargetContainer::Mkv).unwrap();
+        av(&["-c:v", "mpeg2video", "-bf", "2", "-c:a", "mp2", "dvd.mpg"]);
+        convert(&backend, &root.join("dvd.mpg"), TargetContainer::Mkv).unwrap();
+
+        // H.264 out of MKV needs rewriting before AVI can hold it.
+        av(&[
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "web.mkv",
+        ]);
+        let avi = convert(&backend, &root.join("web.mkv"), TargetContainer::Avi).unwrap();
+        assert_eq!(avi.streams[0].codec, "h264");
+
+        // A format Ars does not write keeps its content honest: MKV inside, .mkv outside.
+        av(&["-c:v", "mpeg2video", "-c:a", "ac3", "-f", "vob", "disc.vob"]);
+        let fixed = backend
+            .fix(
+                &FixRequest {
+                    source: root.join("disc.vob"),
+                    replace_original: false,
+                    expected_duration_secs: None,
+                },
+                &AtomicBool::new(false),
+                &mut |_| {},
+            )
+            .unwrap();
+        assert_eq!(fixed.output_path, root.join("disc.mkv"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn real_ffmpeg_unplayable_output_never_passes_the_check() {
+        let Some(paths) = discover_ffmpeg(&crate::engine::data_dir()) else {
+            return;
+        };
+        let backend = FfmpegBackend::new(paths.clone());
+        let root = std::env::temp_dir().join(format!("ars-unplayable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut args = Vec::new();
+        args.extend(PICTURE);
+        args.extend([
+            "-c:v",
+            "libx265",
+            "-x265-params",
+            "log-level=none",
+            "in.mkv",
+        ]);
+        run_ff(&paths, &root, &args);
+        // FFmpeg reports success here, and the length and track count both look right.
+        run_ff(&paths, &root, &["-i", "in.mkv", "-c", "copy", "out.avi"]);
+        let source = backend.probe(&root.join("in.mkv")).unwrap();
+        let plan = compat::plan_remux(&source, TargetContainer::Mkv, &source.path, false);
+        let expected = expected_output(&plan, source.duration_secs);
+        let checked =
+            backend.verify_output(&root.join("out.avi"), &expected, &AtomicBool::new(false));
+        assert!(checked.is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn progress_gives_the_time_left() {
+        let mut reader = ProgressReader::new("Converting", Some(600.));
+        assert!(reader.read("speed=N/A").is_none());
+        let first = reader.read("out_time_us=60000000").unwrap();
+        assert_eq!(first.secs_left, None);
+        assert_eq!(first.fraction, Some(0.1));
+        // FFmpeg writes high speeds in this form.
+        assert!(reader.read("speed=1.5e+01x").is_none());
+        let next = reader.read("out_time_us=300000000").unwrap();
+        assert_eq!(next.secs_left, Some(20.));
+        assert!(next.status.starts_with("Converting ("));
+        assert!(reader.read("speed=0x").is_none());
+        assert!(reader.read("out_time_us=300000000").unwrap().secs_left == Some(20.));
+        let mut unknown = ProgressReader::new("Converting", None);
+        unknown.read("speed=2x");
+        assert_eq!(unknown.read("out_time_us=1000000").unwrap().secs_left, None);
+        // Without a length, how much is written says how far it is.
+        let mut by_size = ProgressReader::new("Converting", None).or_by_size(1000);
+        assert_eq!(by_size.read("total_size=250").unwrap().fraction, Some(0.25));
+        assert!(by_size.read("total_size=N/A").is_none());
+        assert!(by_size.read("out_time_us=1000000").is_none());
+        let mut both = ProgressReader::new("Converting", Some(10.)).or_by_size(1000);
+        assert!(both.read("total_size=250").is_none());
+        assert_eq!(
+            both.read("out_time_us=1000000").unwrap().fraction,
+            Some(0.1)
+        );
+    }
+
+    #[test]
+    fn real_ffmpeg_healthy_files_are_never_reported_and_fixed_ones_stay_fixed() {
+        let Some(paths) = discover_ffmpeg(&crate::engine::data_dir()) else {
+            return;
+        };
+        let backend = FfmpegBackend::new(paths.clone());
+        let root = std::env::temp_dir().join(format!("ars-healthy-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let cancel = AtomicBool::new(false);
+        let make = |name: &str, options: &[&str]| {
+            let source = [
+                "-nostdin",
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=duration=3:size=320x180:rate=25",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=duration=3:sample_rate=48000",
+            ];
+            let mut args: Vec<OsString> =
+                source.iter().chain(options).map(OsString::from).collect();
+            let file = root.join(name);
+            args.push(ffmpeg_file_arg(&file));
+            let out = run_command_cancelable(&paths.ffmpeg, &args, &cancel, None).unwrap();
+            assert!(out.success, "{name}: {}", out.stderr);
+            file
+        };
+        let scan = |file: &Path| {
+            backend
+                .scan(file, ScanMode::Quick, &cancel, &mut |_| {})
+                .unwrap()
+        };
+        let h264 = ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac"];
+        let mpeg2 = ["-c:v", "mpeg2video", "-c:a", "mp2"];
+        for (name, options) in [
+            ("a.mkv", &h264[..]),
+            ("a.mp4", &h264[..]),
+            ("a.mov", &h264[..]),
+            ("a.flv", &h264[..]),
+            ("a.ts", &h264[..]),
+            ("a.m2ts", &h264[..]),
+            ("a.mpg", &mpeg2[..]),
+            ("a.avi", &["-c:v", "mpeg4", "-c:a", "mp3"][..]),
+            ("a.wmv", &["-c:v", "wmv2", "-c:a", "wmav2"][..]),
+        ] {
+            let report = scan(&make(name, options));
+            assert!(!report.has_fixable_issues(), "{name}: {:?}", report.issues);
+        }
+
+        let fix = |file: &Path| {
+            let request = FixRequest {
+                source: file.to_path_buf(),
+                replace_original: false,
+                expected_duration_secs: None,
+            };
+            backend
+                .fix(&request, &cancel, &mut |_| {})
+                .unwrap()
+                .output_path
+        };
+        let copied = |from: &str, to: &str, options: &[&str]| {
+            let mut args: Vec<OsString> = ["-nostdin", "-y", "-v", "error", "-i"]
+                .map(OsString::from)
+                .into();
+            args.push(ffmpeg_file_arg(&root.join(from)));
+            args.extend(["-c", "copy"].iter().chain(options).map(OsString::from));
+            args.push(ffmpeg_file_arg(&root.join(to)));
+            let out = run_command_cancelable(&paths.ffmpeg, &args, &cancel, None).unwrap();
+            assert!(out.success, "{to}: {}", out.stderr);
+            root.join(to)
+        };
+        let late = copied("a.mkv", "late.mkv", &["-output_ts_offset", "5"]);
+        let report = scan(&late);
+        assert!(report.has_fixable_issues(), "{:?}", report.issues);
+        assert!(!scan(&fix(&late)).has_fixable_issues());
+
+        // A download that only calls itself an MP4.
+        let named = copied("a.ts", "named.mp4", &["-f", "mpegts"]);
+        assert!(scan(&named).has_fixable_issues());
+        assert!(!scan(&fix(&named)).has_fixable_issues());
+
+        // AVI cannot hold what is really inside, so it is saved as what it is.
+        make(
+            "vp9.webm",
+            &["-c:v", "libvpx-vp9", "-cpu-used", "8", "-c:a", "libopus"],
+        );
+        let wrong = copied("vp9.webm", "wrong.avi", &["-f", "matroska"]);
+        let fixed = fix(&wrong);
+        assert_eq!(fixed.extension().unwrap(), "mkv");
+        assert!(!scan(&fixed).has_fixable_issues());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

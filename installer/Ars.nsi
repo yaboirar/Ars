@@ -2,6 +2,12 @@ Unicode true
 RequestExecutionLevel user
 ManifestDPIAware true
 SetCompressor /SOLID lzma
+; ffmpeg.exe and ffprobe.exe are about 100 MB each and mostly the same inside. They only shrink
+; together when the compressor can look back over a whole one.
+!ifndef DICT_MB
+!define DICT_MB 128
+!endif
+SetCompressorDictSize ${DICT_MB}
 !ifdef RELEASE_CERT
 !uninstfinalize '"${SIGN_POWERSHELL}" -NoProfile -NonInteractive -File "${SIGN_SCRIPT}" -CertificateThumbprint "${RELEASE_CERT}" -SignTool "${SIGN_TOOL}" -Files "%1"' = 0
 !endif
@@ -103,6 +109,10 @@ Section "Ars" Core
   File "..\LICENSE"
   File "..\README.md"
   File "NSIS-LICENSE.txt"
+  SetOutPath "$INSTDIR\ffmpeg"
+  File "${FFMPEG_DIR}\ffmpeg.exe"
+  File "${FFMPEG_DIR}\ffprobe.exe"
+  File "${FFMPEG_DIR}\LICENSE.txt"
   SetOutPath "$INSTDIR\docs"
   File "..\docs\*.md"
   SetOutPath "$INSTDIR\docs\licenses"

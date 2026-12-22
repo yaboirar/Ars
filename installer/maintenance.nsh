@@ -318,6 +318,16 @@ Function ${PREFIX}RemoveProgramFiles
       RMDir "$2\docs"
     ${EndIf}
   ${EndIf}
+  System::Call 'kernel32::GetFileAttributesW(t "$2\ffmpeg") i.r4'
+  ${If} $4 != -1
+    IntOp $5 $4 & 0x400
+    ${If} $5 == 0
+      Delete "$2\ffmpeg\ffmpeg.exe"
+      Delete "$2\ffmpeg\ffprobe.exe"
+      Delete "$2\ffmpeg\LICENSE.txt"
+      RMDir "$2\ffmpeg"
+    ${EndIf}
+  ${EndIf}
   System::Call 'kernel32::GetFileAttributesW(t "$2\Ars.Integration") i.r4'
   ${If} $4 != -1
     IntOp $5 $4 & 0x400
@@ -353,6 +363,9 @@ Function ${PREFIX}RemoveProgramFiles
   ${OrIf} ${FileExists} "$2\docs\licenses\third-party-notices.md"
   ${OrIf} ${FileExists} "$2\docs\licenses\dependency-licenses.md"
   ${OrIf} ${FileExists} "$2\docs\licenses\Allo-OFL.txt"
+  ${OrIf} ${FileExists} "$2\ffmpeg\ffmpeg.exe"
+  ${OrIf} ${FileExists} "$2\ffmpeg\ffprobe.exe"
+  ${OrIf} ${FileExists} "$2\ffmpeg\LICENSE.txt"
   ${OrIf} ${FileExists} "$2\Ars.Integration\Ars.identity.msix"
   ${OrIf} ${FileExists} "$2\Ars.Integration\icon.png"
     files_locked:

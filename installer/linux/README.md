@@ -1,6 +1,6 @@
 # Ars for Linux
 
-Extract the archive and open `ars`. Ars includes five local tools: Rename Videos, Change Format (lossless remuxing), Diagnose & Fix, Recover Video, and Audio & Subtitles. Rename changes only filenames; media tools write to a temporary file first and keep originals untouched unless you turn on Replace original. FFmpeg is used from your system if installed, or downloaded on first use with checksum verification (requires `curl` and `xz-utils`).
+Unpack the download and open `ars`. It has five tools: Rename Videos, Change Format, Diagnose & Fix, Recover Video, and Audio & Subtitles. Your original videos are kept unless you turn on **Replace original**.
 
 To add Ars to your app menu, open a terminal in this folder and run:
 
@@ -8,15 +8,19 @@ To add Ars to your app menu, open a terminal in this folder and run:
 sh install.sh
 ```
 
-Choose a different location with `sh install.sh /absolute/install/path`. No administrator permission is needed. A custom location may need its `share` folder added to `XDG_DATA_DIRS` for the app menu to find it.
+You don't need administrator permission. To install somewhere else, use `sh install.sh /full/path/to/folder`. If Ars then doesn't show up in your app menu, add that folder's `share` folder to `XDG_DATA_DIRS`.
 
-Compatible file managers can open selected videos using **Open With > Ars**. You can also run `./ars --files /path/to/video.mkv`.
+You can also right-click videos in most file managers and choose **Open With > Ars**, or run `./ars --files /path/to/video.mkv`.
 
-This x86-64 build requires glibc 2.39 or newer. On Ubuntu 24.04 with X11, install missing runtime libraries with `sudo apt install libxkbcommon-x11-0 libwayland-client0 libegl1 libgl1`. A graphical desktop is required. The default drawing mode does not require a graphics card.
+Ars needs a 64-bit Intel or AMD computer with a desktop, on Ubuntu 24.04 or newer, or another Linux with glibc 2.39 or newer. If it doesn't open, install the parts it may be missing:
 
-For Japanese, Korean, or Chinese text, install `fonts-noto-cjk`. For Hindi text, install `fonts-noto-core`. The `.deb` recommends these automatically. Arabic and Russian can use `fonts-dejavu-core`. Ars loads the extra font only when you choose its language.
+```sh
+sudo apt install libxkbcommon-x11-0 libwayland-client0 libegl1 libgl1
+```
 
-Run `sh uninstall.sh` with the same install location to remove the installed files. Settings and undo history are kept in `${XDG_DATA_HOME:-$HOME/.local/share}/ars`.
+For Japanese, Korean, or Chinese text, install `fonts-noto-cjk`. For Hindi text, install `fonts-noto-core`. For Arabic or Russian, install `fonts-dejavu-core`. The `.deb` normally installs these for you.
+
+To remove Ars, run `sh uninstall.sh`. If you installed it somewhere else, add that same folder at the end. Your settings and undo history stay in `${XDG_DATA_HOME:-$HOME/.local/share}/ars`.
 
 Source, help, and updates: https://github.com/yaboirar/Ars
 

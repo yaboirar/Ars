@@ -49,7 +49,9 @@ fn pair_in_dir(dir: &Path, source: FfmpegSource) -> Option<FfmpegPaths> {
 
 fn find_on_path(name: &str) -> Option<PathBuf> {
     let paths = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&paths) {
+    // An empty or relative entry means "whatever folder Ars was started from", which could be
+    // a downloads folder holding a planted ffmpeg.exe.
+    for dir in std::env::split_paths(&paths).filter(|d| d.is_absolute()) {
         let candidate = dir.join(name);
         if candidate.is_file() {
             return Some(candidate);
@@ -58,11 +60,24 @@ fn find_on_path(name: &str) -> Option<PathBuf> {
     None
 }
 
-/// Checks (1) app executable folder, (2) `<data_dir>/tools/ffmpeg/`, (3) `PATH`.
+/// Where the FFmpeg that comes with Ars can be: beside the app, or in `lib` after a Linux install.
+fn bundled_dirs(app_dir: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![app_dir.join("ffmpeg"), app_dir.to_path_buf()];
+    if cfg!(not(windows))
+        && let Some(prefix) = app_dir.parent()
+    {
+        dirs.push(prefix.join("lib/ars/ffmpeg"));
+    }
+    dirs
+}
+
+/// Checks (1) the FFmpeg that comes with Ars, (2) `<data_dir>/tools/ffmpeg/`, (3) `PATH`.
 pub fn discover_ffmpeg(data_dir: &Path) -> Option<FfmpegPaths> {
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
-        && let Some(found) = pair_in_dir(dir, FfmpegSource::AppFolder)
+        && let Some(found) = bundled_dirs(dir)
+            .iter()
+            .find_map(|dir| pair_in_dir(dir, FfmpegSource::AppFolder))
     {
         return Some(found);
     }
@@ -188,25 +203,25 @@ fn platform_spec() -> Result<DownloadSpec, String> {
     Err("Automatic FFmpeg download is not supported on this platform.".into())
 }
 
-fn curl_bin() -> &'static str {
+fn curl_bin() -> PathBuf {
     #[cfg(windows)]
     {
-        "curl.exe"
+        super::process::windows_program("curl.exe")
     }
     #[cfg(not(windows))]
     {
-        "curl"
+        "curl".into()
     }
 }
 
-fn tar_bin() -> &'static str {
+fn tar_bin() -> PathBuf {
     #[cfg(windows)]
     {
-        "tar.exe"
+        super::process::windows_program("tar.exe")
     }
     #[cfg(not(windows))]
     {
-        "tar"
+        "tar".into()
     }
 }
 
@@ -283,7 +298,7 @@ pub fn download_ffmpeg(
         } else if let Some(cs_url) = spec.checksums_url {
             on_status("Fetching FFmpeg checksum…");
             let out = run_command_cancelable(
-                Path::new(curl_bin()),
+                &curl_bin(),
                 &[
                     OsString::from("-fsSL"),
                     OsString::from("--proto"),
@@ -319,7 +334,7 @@ pub fn download_ffmpeg(
 
         on_status("Downloading FFmpeg…");
         let dl = run_command_cancelable(
-            Path::new(curl_bin()),
+            &curl_bin(),
             &[
                 OsString::from("-fsSL"),
                 OsString::from("--proto"),
@@ -359,7 +374,7 @@ pub fn download_ffmpeg(
 
         on_status("Extracting FFmpeg…");
         let listing = run_command_cancelable(
-            Path::new(tar_bin()),
+            &tar_bin(),
             &[OsString::from("-tf"), archive.as_os_str().to_os_string()],
             cancel,
             None,
@@ -400,11 +415,9 @@ pub fn download_ffmpeg(
             extract_dir.as_os_str().to_os_string(),
         ];
         let ex =
-            run_command_cancelable(Path::new(tar_bin()), &tar_args, cancel, None).map_err(|e| {
-                match e {
-                    ProcessError::Canceled => "Canceled.".to_owned(),
-                    ProcessError::Io(m) => m,
-                }
+            run_command_cancelable(&tar_bin(), &tar_args, cancel, None).map_err(|e| match e {
+                ProcessError::Canceled => "Canceled.".to_owned(),
+                ProcessError::Io(m) => m,
             })?;
         if !ex.success {
             return Err(format!(
