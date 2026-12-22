@@ -46,7 +46,7 @@ Measured on Windows with the release build (`target\release\ars.exe`, CPU pixel-
 
 - `cargo fmt --all --check`: passed
 - `cargo clippy --workspace --all-targets --locked -- -D warnings`: passed (0 warnings)
-- `cargo test --workspace --locked` (22 December 2026), once with FFmpeg 9.1, the version Ars ships, and once with FFmpeg 8.0: **180 passed, 0 failed, 1 ignored** each (`ars`: 169 passed / 1 ignored helper; `ars-maintenance`: 10 passed; `ars-shell`: 1 passed). Tests that need FFmpeg are skipped when it is not installed.
+- `cargo test --workspace --locked` (22 December 2026), once with FFmpeg 9.1, the version Ars ships, and once with FFmpeg 8.0: **182 passed, 0 failed, 1 ignored** each (`ars`: 171 passed / 1 ignored helper; `ars-maintenance`: 10 passed; `ars-shell`: 1 passed). Tests that need FFmpeg are skipped when it is not installed.
 
 ---
 

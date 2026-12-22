@@ -10,7 +10,7 @@ Plain-English notes for every release.
 
 ---
 
-## 0.0.1 - 2026-12-21
+## 0.0.1 - 2026-12-22
 
 The first release of **Ars**, an app for Windows and Linux that takes care of your video files. It has five tools in one window:
 
