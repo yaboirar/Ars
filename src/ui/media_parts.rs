@@ -18,7 +18,7 @@ pub(super) fn heading(size: f32) -> FontId {
     )
 }
 
-fn click_if(enabled: bool) -> Sense {
+pub(super) fn click_if(enabled: bool) -> Sense {
     if enabled {
         Sense::click()
     } else {
@@ -55,7 +55,7 @@ pub(super) const SHORT_LIST_H: f32 = 112.;
 /// Splits the page into the list and the panel. In a short window the list keeps one row, unless
 /// it is empty and needs its room for the drop area.
 pub(super) fn split_media_panes(
-    ui: &mut Ui,
+    ui: &Ui,
     id_salt: &str,
     avail: Vec2,
     origin: Pos2,
@@ -320,6 +320,20 @@ fn list_header(ui: &mut Ui, pane: Rect, spec: &ListSpec, out: &mut ListEvents, p
 
 /// The area shown before any file is added. Returns true when it was clicked.
 fn empty_drop_area(ui: &mut Ui, area: Rect, spec: &ListSpec, p: Palette) -> bool {
+    let id = Id::new((spec.id, "empty_drop"));
+    drop_area(ui, area, id, spec.icon, spec.empty, !spec.busy, p)
+}
+
+/// A frame to drop files into. Returns true when it was clicked.
+pub(super) fn drop_area(
+    ui: &Ui,
+    area: Rect,
+    id: Id,
+    icon: impl FnOnce(&egui::Painter, Pos2, Color32),
+    text: &str,
+    enabled: bool,
+    p: Palette,
+) -> bool {
     squircle::paint_squircle(
         ui.painter(),
         area,
@@ -327,8 +341,8 @@ fn empty_drop_area(ui: &mut Ui, area: Rect, spec: &ListSpec, p: Palette) -> bool
         Color32::TRANSPARENT,
         Stroke::new(1.0_f32, p.line.gamma_multiply(0.35)),
     );
-    let resp = ui.interact(area, Id::new((spec.id, "empty_drop")), click_if(!spec.busy));
-    let hov = !spec.busy && resp.hovered();
+    let resp = ui.interact(area, id, click_if(enabled));
+    let hov = enabled && resp.hovered();
     if hov {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         squircle::paint_squircle_filled(
@@ -339,7 +353,7 @@ fn empty_drop_area(ui: &mut Ui, area: Rect, spec: &ListSpec, p: Palette) -> bool
         );
     }
     let c = area.center();
-    (spec.icon)(
+    icon(
         ui.painter(),
         Pos2::new(c.x, c.y - 20.),
         if hov { p.accent_ink } else { p.muted },
@@ -347,7 +361,7 @@ fn empty_drop_area(ui: &mut Ui, area: Rect, spec: &ListSpec, p: Palette) -> bool
     ui.painter().text(
         Pos2::new(c.x, c.y + 6.),
         Align2::CENTER_CENTER,
-        tr(ui.ctx(), spec.empty),
+        tr(ui.ctx(), text),
         semibold(13.5),
         p.text,
     );
@@ -358,7 +372,7 @@ fn empty_drop_area(ui: &mut Ui, area: Rect, spec: &ListSpec, p: Palette) -> bool
         FontId::proportional(12.),
         p.muted,
     );
-    !spec.busy && resp.clicked()
+    enabled && resp.clicked()
 }
 
 fn list_rows<'a>(
@@ -566,7 +580,7 @@ fn list_row(
 }
 
 /// The last row of the list. Returns true when it was clicked.
-fn add_row(ui: &mut Ui, rect: Rect, spec: &ListSpec, p: Palette) -> bool {
+fn add_row(ui: &Ui, rect: Rect, spec: &ListSpec, p: Palette) -> bool {
     let resp = ui.interact(rect, Id::new((spec.id, "add_more")), click_if(!spec.busy));
     let hov = !spec.busy && resp.hovered();
     if hov {
@@ -1079,7 +1093,13 @@ fn quiet_button(ui: &mut Ui, rect: Rect, label: &str, p: Palette) -> bool {
     secondary_button(&mut place, text, rect.size(), p, true).clicked()
 }
 
-fn progress_line(painter: &egui::Painter, rect: Rect, frac: f32, track: Color32, p: Palette) {
+pub(super) fn progress_line(
+    painter: &egui::Painter,
+    rect: Rect,
+    frac: f32,
+    track: Color32,
+    p: Palette,
+) {
     let round = rect.height() * 0.5;
     painter.rect_filled(rect, round, track);
     let w = rect.width() * frac.clamp(0.0, 1.0);
@@ -1145,7 +1165,7 @@ pub(super) fn time_left(ctx: &Context, secs: f64) -> String {
 
 /// The "Replace original" switch on the left of a one-line bottom bar. Returns where the
 /// button beside it starts.
-fn short_replace_switch(ui: &mut Ui, bar: Rect, value: &mut bool, p: Palette) -> f32 {
+fn short_replace_switch(ui: &Ui, bar: Rect, value: &mut bool, p: Palette) -> f32 {
     let label = ui.painter().layout(
         tr(ui.ctx(), REPLACE.0).to_owned(),
         FontId::proportional(12.5),
@@ -1232,7 +1252,7 @@ pub(super) fn section_title(ui: &mut Ui, text: &str, p: Palette) -> Rect {
 
 /// Text that can be clicked, ending at `right`. Returns whether it was, and where it is.
 pub(super) fn text_link(
-    ui: &mut Ui,
+    ui: &Ui,
     id: Id,
     right: Pos2,
     label: &str,
@@ -1406,7 +1426,7 @@ fn under_mouse(ui: &Ui, rect: Rect) -> bool {
 
 #[allow(clippy::too_many_arguments)]
 fn default_word(
-    ui: &mut Ui,
+    ui: &Ui,
     id: impl std::hash::Hash,
     at: Pos2,
     row: Rect,
@@ -1447,7 +1467,7 @@ fn default_word(
 
 #[allow(clippy::too_many_arguments)]
 fn track_name(
-    ui: &mut Ui,
+    ui: &Ui,
     id: impl std::hash::Hash,
     row: Rect,
     indent: f32,
@@ -1801,7 +1821,7 @@ pub(super) fn menu_item(ui: &mut Ui, label: &str, selected: bool, p: Palette) ->
     resp.clicked()
 }
 
-fn one_line(
+pub(super) fn one_line(
     painter: &egui::Painter,
     text: &str,
     font: FontId,
@@ -1871,6 +1891,79 @@ pub(super) fn inspector_empty_state(
     ui.painter().galley(pos, galley, p.muted);
 }
 
+/// "2 / 7" between two arrows. Returns true for the next one and false for the one before.
+pub(super) fn stepper(
+    ui: &Ui,
+    rect: Rect,
+    ids: [&str; 2],
+    g: Arc<egui::Galley>,
+    [can_prev, can_next]: [bool; 2],
+    p: Palette,
+) -> Option<bool> {
+    squircle::paint_squircle(
+        ui.painter(),
+        rect,
+        6.5,
+        p.surface,
+        Stroke::new(1.0_f32, p.line.gamma_multiply(0.65)),
+    );
+    let (cy, h) = (rect.center().y, rect.height());
+    let prev_r = Rect::from_min_size(rect.min, Vec2::new(22., h));
+    let next_r = Rect::from_min_size(Pos2::new(rect.right() - 22., rect.top()), Vec2::new(22., h));
+    let prev_resp = ui.interact(
+        prev_r,
+        Id::new(ids[0]),
+        if can_prev {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    let next_resp = ui.interact(
+        next_r,
+        Id::new(ids[1]),
+        if can_next {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    if (can_prev && prev_resp.hovered()) || (can_next && next_resp.hovered()) {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    icons::chevron_left(
+        ui.painter(),
+        prev_r.center(),
+        if !can_prev {
+            p.muted.gamma_multiply(0.3)
+        } else if prev_resp.hovered() {
+            p.text
+        } else {
+            p.muted
+        },
+    );
+    icons::chevron_right(
+        ui.painter(),
+        next_r.center(),
+        if !can_next {
+            p.muted.gamma_multiply(0.3)
+        } else if next_resp.hovered() {
+            p.text
+        } else {
+            p.muted
+        },
+    );
+    ui.painter().galley(
+        Pos2::new(rect.center().x - g.size().x * 0.5, cy - g.size().y * 0.5),
+        g,
+        p.text,
+    );
+    if can_prev && prev_resp.clicked() {
+        return Some(false);
+    }
+    (can_next && next_resp.clicked()).then_some(true)
+}
+
 pub(super) fn panel_divider(ui: &mut Ui, p: Palette) {
     let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.), Sense::hover());
     let y = r.center().y.round() + 0.5;
@@ -1880,7 +1973,7 @@ pub(super) fn panel_divider(ui: &mut Ui, p: Palette) {
     );
 }
 
-fn ghost_action(
+pub(super) fn ghost_action(
     ui: &mut Ui,
     id: &impl std::hash::Hash,
     label: &str,

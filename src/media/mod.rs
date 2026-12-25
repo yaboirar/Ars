@@ -1,13 +1,20 @@
 pub mod aac_parse;
 mod aac_tables;
+pub mod audio_out;
 pub mod compat;
+pub mod compress;
 pub mod ffmpeg;
 pub mod fs_safe;
 pub mod install;
+pub mod playback;
+pub mod player;
 pub mod process;
 pub mod recover;
+pub mod sandbox;
 pub mod sha256;
+pub mod subs;
 pub mod tracks;
+pub mod trim;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -42,9 +49,20 @@ pub struct StreamInfo {
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub channels: Option<u32>,
+    pub fps: Option<(u32, u32)>,
+    pub pix_fmt: Option<String>,
+    pub sample_rate: Option<u32>,
+    pub bit_rate: Option<u64>,
     pub is_attached_pic: bool,
     pub is_default: bool,
     pub is_forced: bool,
+}
+
+impl StreamInfo {
+    pub fn fps_f64(&self) -> Option<f64> {
+        let (n, d) = self.fps?;
+        (d > 0 && n > 0).then(|| f64::from(n) / f64::from(d))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -229,24 +247,6 @@ pub enum TargetContainer {
 }
 
 impl TargetContainer {
-    #[allow(dead_code)]
-    pub const ALL: [Self; 14] = [
-        Self::Mkv,
-        Self::Mp4,
-        Self::Mov,
-        Self::M4v,
-        Self::WebM,
-        Self::Avi,
-        Self::Flv,
-        Self::Wmv,
-        Self::Ts,
-        Self::M2ts,
-        Self::Mpg,
-        Self::Ogv,
-        Self::ThreeGp,
-        Self::Mxf,
-    ];
-
     pub fn ext(self) -> &'static str {
         match self {
             Self::Mkv => "mkv",
@@ -340,11 +340,10 @@ pub struct RemuxRequest {
     pub expected_duration_secs: Option<f64>,
 }
 
+/// A finished file, and what became of the one it replaces.
 #[derive(Clone, Debug)]
-pub struct RemuxOutcome {
+pub struct SavedFile {
     pub output_path: PathBuf,
-    #[allow(dead_code)]
-    pub output_size_bytes: u64,
     pub original_trashed: bool,
     pub trash_warning: Option<String>,
 }
@@ -367,18 +366,13 @@ pub struct ScanIssue {
     pub severity: IssueSeverity,
     pub message: String,
     pub fixable: bool,
-    #[allow(dead_code)]
-    pub timestamp_secs: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
 pub struct ScanReport {
-    #[allow(dead_code)]
     pub mode: ScanMode,
     pub probe: MediaProbe,
     pub issues: Vec<ScanIssue>,
-    #[allow(dead_code)]
-    pub decode_error_count: usize,
 }
 
 impl ScanReport {
@@ -415,15 +409,6 @@ pub struct FixRequest {
 }
 
 #[derive(Clone, Debug)]
-pub struct FixOutcome {
-    pub output_path: PathBuf,
-    #[allow(dead_code)]
-    pub output_size_bytes: u64,
-    pub original_trashed: bool,
-    pub trash_warning: Option<String>,
-}
-
-#[derive(Clone, Debug)]
 pub struct JobProgress {
     pub fraction: Option<f32>,
     pub secs_left: Option<f64>,
@@ -454,9 +439,6 @@ impl std::fmt::Display for MediaError {
 /// All media operations sit behind this trait so a pure-Rust backend (e.g. OxideAV)
 /// can be plugged in later without rewriting the UI or job orchestration.
 pub trait MediaBackend: Send + Sync {
-    #[allow(dead_code)]
-    fn name(&self) -> &'static str;
-
     fn probe(&self, path: &Path) -> Result<MediaProbe, MediaError>;
 
     fn remux(
@@ -464,7 +446,7 @@ pub trait MediaBackend: Send + Sync {
         req: &RemuxRequest,
         cancel: &AtomicBool,
         on_progress: &mut dyn FnMut(JobProgress),
-    ) -> Result<RemuxOutcome, MediaError>;
+    ) -> Result<SavedFile, MediaError>;
 
     fn scan(
         &self,
@@ -479,7 +461,7 @@ pub trait MediaBackend: Send + Sync {
         req: &FixRequest,
         cancel: &AtomicBool,
         on_progress: &mut dyn FnMut(JobProgress),
-    ) -> Result<FixOutcome, MediaError>;
+    ) -> Result<SavedFile, MediaError>;
 }
 
 pub fn format_bytes(bytes: u64) -> String {

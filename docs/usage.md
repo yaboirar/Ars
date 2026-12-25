@@ -30,7 +30,7 @@ Click the info (`i`) icon next to an option in **Rename Videos → Naming rules*
 
 ## Your first rename
 
-1. On Windows, run **Ars-Setup-0.0.1.exe** (or unzip the no-install download and open **Ars.exe**). On Linux, install the `.deb` or unzip the archive and run **ars**.
+1. On Windows, run **Ars-Setup-0.0.2.exe** (or unzip the no-install download and open **Ars.exe**). On Linux, install the `.deb` or unzip the archive and run **ars**.
 2. Click **Rename Videos**, then click **Browse**, paste a folder path, or drag and drop a folder into the window.
 3. Check the **Show name** box. Edit it if you want, or click its refresh icon to bring back the name guessed from your folder. **Name style** next to it changes how the new names look.
 4. Look over the **New filename** column and make sure only the files you want renamed are checked.

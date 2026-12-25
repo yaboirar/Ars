@@ -74,9 +74,10 @@ Depends: libc6 (>= 2.39), libgcc-s1, libxkbcommon0, libxkbcommon-x11-0, libx11-6
 Recommends: xdg-desktop-portal, fonts-dejavu-core, fonts-noto-cjk, fonts-noto-core
 Homepage: https://github.com/yaboirar/Ars
 Description: Local desktop video file manager
- Five local tools in one window: batch rename episodes and movies, change
- video formats without re-encoding, diagnose and fix playback problems,
- recover damaged videos, and manage audio and subtitle tracks.
+ A video player and seven local tools: batch rename episodes and movies,
+ change video formats without re-encoding, compress, trim, and join videos,
+ diagnose and fix playback problems, recover damaged videos, and manage
+ audio and subtitle tracks.
 EOF
     dpkg-deb --root-owner-group --build "$deb" "dist/Ars-${version}-linux-$(dpkg --print-architecture).deb"
 fi

@@ -81,7 +81,7 @@ The launcher also makes Ars available through compatible file managers' **Open W
 
 ## Build the installer
 
-The Linux packaging script also creates a `.deb` when `dpkg-deb` is available. Install the downloaded file with `sudo apt install ./Ars-0.0.1-linux-amd64.deb`; remove it with `sudo apt remove ars`. Package-managed app files are removed; your saved settings and undo history are kept. The package uses standard system folders. Use the portable installer if you prefer a custom location.
+The Linux packaging script also creates a `.deb` when `dpkg-deb` is available. Install the downloaded file with `sudo apt install ./Ars-0.0.2-linux-amd64.deb`; remove it with `sudo apt remove ars`. Package-managed app files are removed; your saved settings and undo history are kept. The package uses standard system folders. Use the portable installer if you prefer a custom location.
 
 Install [NSIS](https://nsis.sourceforge.io/Download), put `makensis.exe` on PATH, and run:
 
@@ -91,14 +91,14 @@ Install [NSIS](https://nsis.sourceforge.io/Download), put `makensis.exe` on PATH
 
 The installer appears in `dist/`. Its version comes from `Cargo.toml`; registered video types come from `src/containers.rs`. Building does not install the app.
 
-The installer includes FFmpeg. `installer/ffmpeg.ps1` downloads the version pinned in `src/media/install.rs` once into `target\ffmpeg` and checks its checksum.
+The installer includes FFmpeg. `installer/ffmpeg.ps1` downloads the version pinned at its top once into `target\ffmpeg` and checks its checksum. The tools and the player share it.
 
 | Option | Use |
 | :--- | :--- |
 | `-TargetDir` | Choose the Cargo output directory |
 | `-OutputDir` | Choose where the installer is written |
 | `-SkipBuild` | Package binaries already built |
-| `-FfmpegDir` | Use `ffmpeg.exe` and `ffprobe.exe` from this folder instead of downloading them |
+| `-FfmpegDir` | Use a shared build of FFmpeg 9.1 from this folder instead of downloading it |
 | `-ModernPackage` | Include the signed Windows 11 menu identity |
 | `-ReleaseCertificateThumbprint` | Sign using a verified publisher certificate |
 | `-SignTool` | Supply the Windows SDK signing tool path |

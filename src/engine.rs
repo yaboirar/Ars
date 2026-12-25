@@ -1,3 +1,4 @@
+use crate::naming::ReplaceRule;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -15,29 +16,6 @@ fn default_true() -> bool {
 
 fn default_home_zoom() -> u32 {
     100
-}
-
-#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug, Default)]
-#[serde(default, rename_all = "PascalCase")]
-pub struct FindReplaceRule {
-    pub find: String,
-    pub replace: String,
-}
-
-pub fn rules_from_find_replace(rules: &[FindReplaceRule]) -> crate::naming::StyleRules {
-    let replace = rules
-        .iter()
-        .filter(|r| !r.find.is_empty())
-        .map(|r| crate::naming::ReplaceRule {
-            find: r.find.clone(),
-            with: r.replace.clone(),
-            regex: None,
-        })
-        .collect();
-    crate::naming::StyleRules {
-        tags: Vec::new(),
-        replace,
-    }
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
@@ -63,7 +41,7 @@ pub struct Settings {
     pub filename_format_version: u8,
     pub movie_format: String,
     #[serde(default)]
-    pub replace_rules: Vec<FindReplaceRule>,
+    pub replace_rules: Vec<ReplaceRule>,
     pub subfolders: bool,
     pub filter_extensions: Vec<String>,
     pub home_filter_options: Vec<String>,
@@ -123,9 +101,6 @@ impl Default for Settings {
     }
 }
 impl Settings {
-    pub fn style_rules(&self) -> crate::naming::StyleRules {
-        rules_from_find_replace(&self.replace_rules)
-    }
     pub fn is_compact_ui(&self) -> bool {
         self.compact_ui
     }
@@ -259,8 +234,7 @@ impl Settings {
 #[cfg(windows)]
 pub fn data_dir() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
+        .map_or_else(std::env::temp_dir, PathBuf::from)
         .join("Ars")
 }
 #[cfg(target_os = "linux")]
@@ -317,7 +291,7 @@ fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
                 Ok(()) => return Ok(()),
                 Err(e) => {
                     let retryable = e.kind() == std::io::ErrorKind::PermissionDenied
-                        || matches!(e.raw_os_error(), Some(5) | Some(32));
+                        || matches!(e.raw_os_error(), Some(5 | 32));
                     if !retryable || attempt == 5 {
                         return Err(e);
                     }
@@ -558,8 +532,7 @@ pub fn marked_media_kind(path: &Path, markers: &MediaMarkers) -> MediaKind {
     }
     markers
         .get(&media_marker_key(path))
-        .map(|mark| mark.kind)
-        .unwrap_or_else(|| media_kind(path))
+        .map_or_else(|| media_kind(path), |mark| mark.kind)
 }
 pub fn load_media_markers(path: &Path) -> MediaMarkers {
     read_bounded(path, 16 * 1024 * 1024)
@@ -1011,8 +984,8 @@ pub fn plan_with_snapshot(
     } else {
         None
     };
-    let rules = settings.style_rules();
-    let number_format = crate::naming::Format::parse_with_rules(&settings.number_format, &rules)?;
+    let rules = &settings.replace_rules;
+    let number_format = crate::naming::Format::parse_with_rules(&settings.number_format, rules)?;
     if let Some(error) = name_error
         && number_format.uses_series_name()
         && !files
@@ -1021,8 +994,7 @@ pub fn plan_with_snapshot(
     {
         return Err(error.into());
     }
-    let movie_format =
-        crate::naming::MovieFormat::parse_with_rules(&settings.movie_format, &rules)?;
+    let movie_format = crate::naming::MovieFormat::parse_with_rules(&settings.movie_format, rules)?;
     let mut siblings: HashMap<PathBuf, BTreeSet<u32>> = HashMap::new();
     // Parse each filename once and reuse its result for sibling inference and output.
     let detected: Vec<_> = files
@@ -1036,7 +1008,7 @@ pub fn plan_with_snapshot(
             } else {
                 markers.get(&media_marker_key(p))
             };
-            if let Some((season, episode)) = manual.and_then(|m| m.numbering()) {
+            if let Some((season, episode)) = manual.and_then(MediaOverride::numbering) {
                 return (Some(season), Some(episode), true);
             }
             let n = p.file_stem().unwrap_or_default().to_string_lossy();
@@ -1913,7 +1885,7 @@ mod tests {
         let found = real_folder(&link);
         assert_eq!(
             key(&found),
-            key(&fs::canonicalize(&real).map_or(real.clone(), |p| {
+            key(&fs::canonicalize(&real).map_or(real, |p| {
                 PathBuf::from(p.to_string_lossy().trim_start_matches(r"\\?\"))
             }))
         );
@@ -1992,7 +1964,7 @@ mod tests {
             target: root.join("new.mkv"),
         };
         fs::write(&c.target, b"legacy").unwrap();
-        fs::write(&history, serde_json::to_vec(&vec![c.clone()]).unwrap()).unwrap();
+        fs::write(&history, serde_json::to_vec(&vec![c]).unwrap()).unwrap();
         assert_eq!(undo(&history).unwrap(), 1);
         let settings = root.join("settings.json");
         Settings::default().save(&settings).unwrap();
@@ -2003,11 +1975,11 @@ mod tests {
         s.save(&settings).unwrap();
         assert!(!Settings::load(&settings).dark_mode);
         assert!(
-            fs::read_dir(&root).unwrap().all(|e| !e
+            fs::read_dir(&root).unwrap().all(|e| e
                 .unwrap()
                 .path()
                 .extension()
-                .is_some_and(|e| e == "tmp"))
+                .is_none_or(|e| e != "tmp"))
         );
         fs::write(&settings, vec![b' '; 65537]).unwrap();
         assert_eq!(Settings::load(&settings), Settings::default());
@@ -2171,7 +2143,7 @@ mod tests {
             first_episode: 9,
             ..Default::default()
         };
-        let files = vec![ep1.clone(), movie.clone(), movie2.clone(), ep2.clone()];
+        let files = vec![ep1, movie.clone(), movie2, ep2];
         let rows = plan(&root, "Series", &files, &settings).unwrap();
         assert_eq!(rows[0].output, "Series S01E09.mp4");
         assert_eq!(rows[1].output, "Example.MKV");
@@ -2737,7 +2709,7 @@ mod tests {
         assert_eq!(
             fs::read_dir(&root)
                 .unwrap()
-                .filter_map(|e| e.ok())
+                .filter_map(std::result::Result::ok)
                 .find(|e| e.file_name().to_string_lossy().ends_with(".mkv"))
                 .unwrap()
                 .file_name()
@@ -2748,7 +2720,7 @@ mod tests {
         assert_eq!(
             fs::read_dir(&root)
                 .unwrap()
-                .filter_map(|e| e.ok())
+                .filter_map(std::result::Result::ok)
                 .find(|e| e.file_name().to_string_lossy().ends_with(".mkv"))
                 .unwrap()
                 .file_name()
@@ -2965,11 +2937,11 @@ mod tests {
         let mv = root.join("Spirited Away Uncensored (2001) [1080p].mkv");
         let settings = Settings {
             replace_rules: vec![
-                FindReplaceRule {
+                ReplaceRule {
                     find: " Uncensored".into(),
                     replace: String::new(),
                 },
-                FindReplaceRule {
+                ReplaceRule {
                     find: " ".into(),
                     replace: ".".into(),
                 },
@@ -2998,20 +2970,17 @@ mod tests {
             modified: 42,
             stable_index: true,
         };
-        let b_diff_idx = Identity {
-            index: 200,
-            ..a.clone()
-        };
+        let b_diff_idx = Identity { index: 200, ..a };
         assert!(!a.matches(&b_diff_idx));
 
         let fat_a = Identity {
             stable_index: false,
-            ..a.clone()
+            ..a
         };
         let fat_b = Identity {
             index: 200,
             stable_index: false,
-            ..a.clone()
+            ..a
         };
         assert!(fat_a.matches(&fat_b));
         assert!(!fat_a.matches(&Identity { size: 501, ..fat_b }));

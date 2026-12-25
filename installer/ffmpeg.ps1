@@ -1,22 +1,18 @@
-# Puts the FFmpeg that ships inside the Windows downloads into $Destination: ffmpeg.exe, ffprobe.exe
-# and its license. The address and checksum are the ones the app itself uses, so there is only one
-# place to update them: src/media/install.rs.
+# Puts the FFmpeg that ships inside the Windows downloads into $Destination: the two programs, the
+# libraries that they and the player share, and the license. To update it, change these two lines.
+# The last build of each month stays online for two years, the others only for two weeks.
 param([Parameter(Mandatory)][string]$Destination)
+$url = 'https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-25-12-42/ffmpeg-n9.1-60-g6e8d120833-win64-gpl-shared-9.1.zip'
+$hash = '44a9442aef1c470442d1fbf93a0ed764ad72365a49dfa2994f9b4637dc59f9cc'
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-$repo = Split-Path -Parent $PSScriptRoot
-$source = Get-Content -LiteralPath (Join-Path $repo 'src\media\install.rs') -Raw
-$pinned = [regex]::Match($source, 'url: "(?<url>https://[^"]+\.zip)",\s*archive_name: "(?<name>[^"]+)",\s*pinned_sha256: Some\("(?<hash>[0-9a-f]{64})"\)')
-if (-not $pinned.Success) { throw 'No pinned FFmpeg download found in src/media/install.rs.' }
-$hash = $pinned.Groups['hash'].Value
 $Destination = [IO.Path]::GetFullPath($Destination)
 $stamp = Join-Path $Destination 'source.sha256'
-$files = @('ffmpeg.exe', 'ffprobe.exe', 'LICENSE.txt', 'source.sha256') | ForEach-Object { Join-Path $Destination $_ }
-if (-not ($files | Where-Object { -not (Test-Path -LiteralPath $_) }) -and (Get-Content -LiteralPath $stamp -Raw).Trim() -eq $hash) { return }
+if ((Test-Path -LiteralPath $stamp) -and (Get-Content -LiteralPath $stamp -Raw).Trim() -eq $hash) { return }
 
 New-Item -ItemType Directory -Path $Destination -Force | Out-Null
-$archive = Join-Path $Destination $pinned.Groups['name'].Value
-Invoke-WebRequest -Uri $pinned.Groups['url'].Value -OutFile $archive -UseBasicParsing
+$archive = Join-Path $Destination ($url -split '/')[-1]
+if (-not (Test-Path -LiteralPath $archive)) { Invoke-WebRequest -Uri $url -OutFile $archive -UseBasicParsing }
 if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $hash) {
     Remove-Item -LiteralPath $archive -Force
     throw 'The FFmpeg download does not match its checksum.'
@@ -24,12 +20,11 @@ if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $hash) {
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $zip = [IO.Compression.ZipFile]::OpenRead($archive)
 try {
-    $wanted = @{ 'bin/ffmpeg.exe' = 'ffmpeg.exe'; 'bin/ffprobe.exe' = 'ffprobe.exe'; 'LICENSE' = 'LICENSE.txt' }
-    foreach ($part in $wanted.Keys) {
-        # Everything in the archive sits in one folder named after the version.
-        $entry = $zip.Entries | Where-Object { $_.FullName -match "^[^/]+/$([regex]::Escape($part))$" } | Select-Object -First 1
-        if (-not $entry) { throw "The FFmpeg download has no $part." }
-        [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $Destination $wanted[$part]), $true)
+    # Everything in the archive sits in one folder named after the version.
+    $wanted = $zip.Entries | Where-Object { $_.FullName -match '^[^/]+/(bin/(ffmpeg\.exe|ffprobe\.exe|[^/]+\.dll)|LICENSE\.txt)$' }
+    if (@($wanted).Count -ne 10) { throw 'The FFmpeg download does not have the expected parts.' }
+    foreach ($entry in $wanted) {
+        [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $Destination $entry.Name), $true)
     }
 } finally { $zip.Dispose() }
 Remove-Item -LiteralPath $archive -Force

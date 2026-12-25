@@ -121,6 +121,7 @@ fn program_leftovers(root: &Path, count: &mut usize) -> Result<(), String> {
             "settings.png",
             "configuration.png",
             "naming-rules.png",
+            "player.png",
             "explorer-menu.png",
             "home.jpg",
             "linux.webp",
@@ -144,6 +145,7 @@ fn program_leftovers(root: &Path, count: &mut usize) -> Result<(), String> {
             "signing.md",
             "contributing.md",
             "changelog.md",
+            "compress-and-trim-join.md",
         ] {
             remove_file(&docs.join(name), count)?;
         }
@@ -153,6 +155,8 @@ fn program_leftovers(root: &Path, count: &mut usize) -> Result<(), String> {
                 "third-party-notices.md",
                 "dependency-licenses.md",
                 "Allo-OFL.txt",
+                "FFmpeg-LGPLv3.txt",
+                "FFmpeg-GPLv3.txt",
             ] {
                 remove_file(&licenses.join(name), count)?;
             }
@@ -169,9 +173,36 @@ fn program_leftovers(root: &Path, count: &mut usize) -> Result<(), String> {
         }
     }
     let ffmpeg = root.join("ffmpeg");
+    // Where the player had its own copy once.
+    let ffmpeg_lgpl = root.join("ffmpeg-lgpl");
     for (folder, names) in [
         (&integration, &["Ars.identity.msix", "icon.png"][..]),
-        (&ffmpeg, &["ffmpeg.exe", "ffprobe.exe", "LICENSE.txt"][..]),
+        (
+            &ffmpeg,
+            &[
+                "ffmpeg.exe",
+                "ffprobe.exe",
+                "avcodec-63.dll",
+                "avdevice-63.dll",
+                "avfilter-12.dll",
+                "avformat-63.dll",
+                "avutil-61.dll",
+                "swresample-7.dll",
+                "swscale-10.dll",
+                "LICENSE.txt",
+            ][..],
+        ),
+        (
+            &ffmpeg_lgpl,
+            &[
+                "avcodec-63.dll",
+                "avformat-63.dll",
+                "avutil-61.dll",
+                "swresample-7.dll",
+                "COPYING.LGPLv3.txt",
+                "COPYING.GPLv3.txt",
+            ][..],
+        ),
     ] {
         if !is_real_dir(folder) {
             continue;
@@ -268,11 +299,103 @@ pub fn clean() -> Result<(), String> {
             }
         }
     }
+    count += clean_ufh_shc(&executables)?;
     println!("Removed {count} verified leftover items.");
     Ok(())
 }
+fn parse_multi_sz(units: &[u16]) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in units.split(|u| *u == 0) {
+        if part.is_empty() {
+            continue;
+        }
+        out.push(String::from_utf16_lossy(part));
+    }
+    out
+}
+fn is_ars_shc_entry(strings: &[String], menu_dir: Option<&str>, exes: &[String]) -> bool {
+    let norm = |s: &str| s.trim().replace('/', "\\").to_ascii_lowercase();
+    let matches_menu = menu_dir.is_some_and(|dir| {
+        strings.first().is_some_and(|first| {
+            let f = norm(first);
+            f.starts_with(dir)
+        })
+    });
+    let matches_exe = strings.iter().skip(1).any(|item| {
+        let low = norm(item);
+        exes.contains(&low)
+    });
+    matches_menu || matches_exe
+}
+fn clean_ufh_shc(executables: &[PathBuf]) -> Result<usize, String> {
+    let Some(key) = open(r"Software\Microsoft\Windows\CurrentVersion\UFH\SHC", true)? else {
+        return Ok(0);
+    };
+    let menu_dir = std::env::var_os("APPDATA").map(|d| {
+        let mut p = PathBuf::from(d);
+        p.push("Microsoft");
+        p.push("Windows");
+        p.push("Start Menu");
+        p.push("Programs");
+        p.push("Ars");
+        let mut s = p.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+        if !s.ends_with('\\') {
+            s.push('\\');
+        }
+        s
+    });
+    let exes: Vec<String> = executables
+        .iter()
+        .map(|p| p.to_string_lossy().replace('/', "\\").to_ascii_lowercase())
+        .collect();
+    let mut to_delete: Vec<Vec<u16>> = Vec::new();
+    each_value(key.0, |name, kind, data| {
+        if kind == REG_MULTI_SZ
+            && is_ars_shc_entry(&parse_multi_sz(data), menu_dir.as_deref(), &exes)
+        {
+            to_delete.push(name.iter().copied().chain(Some(0)).collect());
+        }
+    })
+    .map_err(|e| format!("Cannot read Windows Start Menu history cache: {e}"))?;
+    let mut removed = 0;
+    for val_name in to_delete {
+        let status = unsafe { RegDeleteValueW(key.0, val_name.as_ptr()) };
+        if status == 0 {
+            removed += 1;
+        } else if status != ERROR_FILE_NOT_FOUND {
+            return Err(format!(
+                "Could not remove an Ars Start Menu history entry: Windows error {status}"
+            ));
+        }
+    }
+    Ok(removed)
+}
 fn discover_cached_executables(key: &Key) -> Result<Vec<PathBuf>, String> {
     let mut result = Vec::new();
+    each_value(key.0, |name, kind, data| {
+        let text = String::from_utf16_lossy(data)
+            .trim_end_matches('\0')
+            .to_ascii_lowercase();
+        let is_ours = ["ars", "ars player", "ars video manager", "ars installer"].contains(&&*text);
+        let suffix = ".friendlyappname";
+        let label = String::from_utf16_lossy(name).to_ascii_lowercase();
+        if kind != REG_SZ || !is_ours || !label.ends_with(suffix) {
+            return;
+        }
+        let path = PathBuf::from(OsString::from_wide(&name[..name.len() - suffix.len()]));
+        if path.is_absolute()
+            && path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+        {
+            result.push(path);
+        }
+    })
+    .map_err(|e| format!("Cannot finish app-cache scan: {e}"))?;
+    Ok(result)
+}
+/// Looks at the name, the kind and the text of every value of a registry key.
+fn each_value(key: HKEY, mut look: impl FnMut(&[u16], u32, &[u16])) -> Result<(), String> {
     let mut name = vec![0u16; 32768];
     let mut data = vec![0u16; 32768];
     for index in 0..65536 {
@@ -281,7 +404,7 @@ fn discover_cached_executables(key: &Key) -> Result<Vec<PathBuf>, String> {
         let mut kind = 0;
         let status = unsafe {
             RegEnumValueW(
-                key.0,
+                key,
                 index,
                 name.as_mut_ptr(),
                 &mut length,
@@ -291,44 +414,57 @@ fn discover_cached_executables(key: &Key) -> Result<Vec<PathBuf>, String> {
                 &mut bytes,
             )
         };
-        if status == ERROR_NO_MORE_ITEMS {
-            return Ok(result);
-        }
-        if status != 0 {
-            return Err(format!(
-                "Cannot finish app-cache scan: Windows error {status}"
-            ));
-        }
-        if kind != REG_SZ {
-            continue;
-        }
-        let units = (bytes as usize / 2).min(data.len());
-        let text = String::from_utf16_lossy(&data[..units])
-            .trim_end_matches('\0')
-            .to_ascii_lowercase();
-        if !["ars", "ars video manager", "ars installer"].contains(&text.as_str()) {
-            continue;
-        }
-        let count = (length as usize).min(name.len());
-        let label = String::from_utf16_lossy(&name[..count]).to_ascii_lowercase();
-        let suffix = ".friendlyappname";
-        if !label.ends_with(suffix) || count < suffix.len() {
-            continue;
-        }
-        let path = PathBuf::from(OsString::from_wide(&name[..count - suffix.len()]));
-        if path.is_absolute()
-            && path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
-        {
-            result.push(path);
+        match status {
+            0 => {
+                let units = (bytes as usize / 2).min(data.len());
+                let length = (length as usize).min(name.len());
+                look(&name[..length], kind, &data[..units]);
+            }
+            ERROR_NO_MORE_ITEMS => return Ok(()),
+            _ => return Err(format!("Windows error {status}")),
         }
     }
-    Err("App-cache scan exceeds the supported entry limit.".into())
+    Err("there are too many entries".into())
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ufh_shc_matcher_targets_only_ars_shortcuts_and_exes() {
+        let menu =
+            Some(r"c:\users\demo\appdata\roaming\microsoft\windows\start menu\programs\ars\");
+        let exes = vec![
+            r"c:\users\demo\appdata\local\programs\ars\ars.exe".to_owned(),
+            r"c:\users\demo\appdata\local\programs\ars\uninstall.exe".to_owned(),
+        ];
+        assert!(is_ars_shc_entry(
+            &[
+                r"C:\Users\demo\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Ars\Ars.lnk"
+                    .into(),
+                r"C:\Users\demo\AppData\Local\Programs\Ars\Ars.exe".into(),
+            ],
+            menu,
+            &exes,
+        ));
+        assert!(is_ars_shc_entry(
+            &[
+                r"C:\Users\demo\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Other\Ars2.lnk"
+                    .into(),
+                r"C:\Users\demo\AppData\Local\Programs\Ars\Uninstall.exe".into(),
+            ],
+            menu,
+            &exes,
+        ));
+        assert!(!is_ars_shc_entry(
+            &[
+                r"C:\Users\demo\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Arsenal\Arsenal.lnk"
+                    .into(),
+                r"C:\Program Files\Arsenal\Arsenal.exe".into(),
+            ],
+            menu,
+            &exes,
+        ));
+    }
     #[test]
     fn old_install_scan_preserves_unrelated_files() {
         let root = std::env::temp_dir().join(format!("ars-leftover-scan-{}", std::process::id()));
@@ -353,12 +489,23 @@ mod tests {
         .unwrap();
         fs::write(root.join("docs/licenses/Keep.txt"), b"unrelated").unwrap();
         fs::create_dir_all(root.join("ffmpeg")).unwrap();
-        for name in ["ffmpeg.exe", "ffprobe.exe", "LICENSE.txt"] {
+        for name in [
+            "ffmpeg.exe",
+            "ffprobe.exe",
+            "avcodec-63.dll",
+            "avdevice-63.dll",
+            "avfilter-12.dll",
+            "avformat-63.dll",
+            "avutil-61.dll",
+            "swresample-7.dll",
+            "swscale-10.dll",
+            "LICENSE.txt",
+        ] {
             fs::write(root.join("ffmpeg").join(name), b"tool").unwrap();
         }
         let mut count = 0;
         program_leftovers(&root, &mut count).unwrap();
-        assert_eq!(count, 11);
+        assert_eq!(count, 18);
         assert!(!root.join("ffmpeg").exists());
         assert!(!screenshots.join("linux.webp").exists());
         assert!(!root.join("docs/licenses/dependency-licenses.md").exists());
@@ -382,9 +529,10 @@ mod tests {
         fs::create_dir_all(&target).unwrap();
         let target_doc = target.join("changelog.md");
         fs::write(&target_doc, b"unrelated").unwrap();
-        let cmd = std::env::var_os("SystemRoot")
-            .map(|r| PathBuf::from(r).join("System32").join("cmd.exe"))
-            .unwrap_or_else(|| PathBuf::from("cmd.exe"));
+        let cmd = std::env::var_os("SystemRoot").map_or_else(
+            || PathBuf::from("cmd.exe"),
+            |r| PathBuf::from(r).join("System32").join("cmd.exe"),
+        );
         let docs_link = root.join("docs");
         let s1 = std::process::Command::new(&cmd)
             .args([

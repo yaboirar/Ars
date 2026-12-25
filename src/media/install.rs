@@ -1,23 +1,14 @@
 use super::process::{ProcessError, run_command_cancelable};
-use super::sha256;
+use super::sha256::Sha256;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FfmpegSource {
-    AppFolder,
-    ManagedDownload,
-    SystemPath,
-}
-
 #[derive(Clone, Debug)]
 pub struct FfmpegPaths {
     pub ffmpeg: PathBuf,
     pub ffprobe: PathBuf,
-    #[allow(dead_code)]
-    pub source: FfmpegSource,
 }
 
 #[cfg(windows)]
@@ -33,15 +24,11 @@ pub fn managed_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("tools").join("ffmpeg")
 }
 
-fn pair_in_dir(dir: &Path, source: FfmpegSource) -> Option<FfmpegPaths> {
+fn pair_in_dir(dir: &Path) -> Option<FfmpegPaths> {
     let ffmpeg = dir.join(FFMPEG_EXE);
     let ffprobe = dir.join(FFPROBE_EXE);
     if ffmpeg.is_file() && ffprobe.is_file() {
-        Some(FfmpegPaths {
-            ffmpeg,
-            ffprobe,
-            source,
-        })
+        Some(FfmpegPaths { ffmpeg, ffprobe })
     } else {
         None
     }
@@ -75,31 +62,29 @@ fn bundled_dirs(app_dir: &Path) -> Vec<PathBuf> {
 pub fn discover_ffmpeg(data_dir: &Path) -> Option<FfmpegPaths> {
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
-        && let Some(found) = bundled_dirs(dir)
-            .iter()
-            .find_map(|dir| pair_in_dir(dir, FfmpegSource::AppFolder))
+        && let Some(found) = bundled_dirs(dir).iter().find_map(|dir| pair_in_dir(dir))
     {
         return Some(found);
     }
-    if let Some(found) = pair_in_dir(&managed_dir(data_dir), FfmpegSource::ManagedDownload) {
+    if let Some(found) = pair_in_dir(&managed_dir(data_dir)) {
         return Some(found);
     }
     let ffmpeg = find_on_path(FFMPEG_EXE)?;
     let ffprobe = find_on_path(FFPROBE_EXE)?;
-    Some(FfmpegPaths {
-        ffmpeg,
-        ffprobe,
-        source: FfmpegSource::SystemPath,
-    })
+    Some(FfmpegPaths { ffmpeg, ffprobe })
+}
+
+fn why(error: ProcessError) -> String {
+    match error {
+        ProcessError::Canceled => "Canceled.".into(),
+        ProcessError::Io(message) => message,
+    }
 }
 
 fn verify_pair_runs(paths: &FfmpegPaths, cancel: &AtomicBool) -> Result<(), String> {
     for bin in [&paths.ffmpeg, &paths.ffprobe] {
         let out = run_command_cancelable(bin, &[OsString::from("-version")], cancel, None)
-            .map_err(|e| match e {
-                ProcessError::Canceled => "Canceled.".into(),
-                ProcessError::Io(m) => m,
-            })?;
+            .map_err(why)?;
         if !out.success {
             return Err(format!(
                 "Downloaded binary failed to run: {}",
@@ -134,6 +119,25 @@ fn find_named_file_recursive(root: &Path, target: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+fn sha256_file(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let mut file = fs::File::open(crate::engine::extended_path(path)).map_err(|e| e.to_string())?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
 }
 
 fn parse_checksum_for(listing: &str, filename: &str) -> Option<String> {
@@ -260,6 +264,27 @@ fn ensure_real_dir(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Removes what a download left behind that crashed or was killed. The player and the tools are
+/// two programs, so the other one may be downloading right now.
+pub fn sweep_stages(data_dir: &Path) {
+    let entries = fs::read_dir(data_dir.join("tools")).into_iter().flatten();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let owner = name.to_str().and_then(|name| name.strip_prefix("stage-"));
+        let is_dead = owner.is_some_and(|pid| {
+            pid.parse()
+                .is_ok_and(|pid| !super::fs_safe::is_pid_alive(pid))
+        });
+        if is_dead
+            && fs::symlink_metadata(&path)
+                .is_ok_and(|m| m.is_dir() && !crate::engine::is_reparse_or_symlink(&path, &m))
+        {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
+
 /// Downloads FFmpeg into `<data_dir>/tools/ffmpeg/`, verifies SHA-256 before extraction,
 /// validates archive member paths, extracts only `ffmpeg` and `ffprobe`, and confirms both run.
 pub fn download_ffmpeg(
@@ -274,19 +299,7 @@ pub fn download_ffmpeg(
     if fs::symlink_metadata(&target_dir).is_ok() {
         ensure_real_dir(&target_dir)?;
     }
-    // Only one app instance runs at a time, so any staging folder left here is from
-    // an earlier download that crashed or was killed.
-    if let Ok(entries) = fs::read_dir(&tools) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if entry.file_name().to_string_lossy().starts_with("stage-")
-                && fs::symlink_metadata(&path)
-                    .is_ok_and(|m| m.is_dir() && !crate::engine::is_reparse_or_symlink(&path, &m))
-            {
-                let _ = fs::remove_dir_all(&path);
-            }
-        }
-    }
+    sweep_stages(data_dir);
     let stage = tools.join(format!("stage-{}", std::process::id()));
     let _ = fs::remove_dir_all(&stage);
     fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
@@ -300,28 +313,26 @@ pub fn download_ffmpeg(
             let out = run_command_cancelable(
                 &curl_bin(),
                 &[
-                    OsString::from("-fsSL"),
-                    OsString::from("--proto"),
-                    OsString::from("=https"),
-                    OsString::from("--proto-redir"),
-                    OsString::from("=https"),
-                    OsString::from("--tlsv1.2"),
-                    OsString::from("--max-filesize"),
-                    OsString::from("1048576"),
-                    OsString::from("--connect-timeout"),
-                    OsString::from("15"),
-                    OsString::from("--max-time"),
-                    OsString::from("30"),
-                    OsString::from("--"),
-                    OsString::from(cs_url),
-                ],
+                    "-fsSL",
+                    "--proto",
+                    "=https",
+                    "--proto-redir",
+                    "=https",
+                    "--tlsv1.2",
+                    "--max-filesize",
+                    "1048576",
+                    "--connect-timeout",
+                    "15",
+                    "--max-time",
+                    "30",
+                    "--",
+                    cs_url,
+                ]
+                .map(OsString::from),
                 cancel,
                 None,
             )
-            .map_err(|e| match e {
-                ProcessError::Canceled => "Canceled.".to_owned(),
-                ProcessError::Io(m) => m,
-            })?;
+            .map_err(why)?;
             if !out.success {
                 return Err(format!("Could not fetch checksum file: {}", out.stderr));
             }
@@ -356,16 +367,13 @@ pub fn download_ffmpeg(
             cancel,
             None,
         )
-        .map_err(|e| match e {
-            ProcessError::Canceled => "Canceled.".to_owned(),
-            ProcessError::Io(m) => m,
-        })?;
+        .map_err(why)?;
         if !dl.success {
             return Err(format!("FFmpeg download failed: {}", dl.stderr.trim()));
         }
 
         on_status("Verifying checksum…");
-        let actual_hash = sha256::sha256_file(&archive)?;
+        let actual_hash = sha256_file(&archive)?;
         if actual_hash != expected_hash {
             return Err(format!(
                 "Checksum mismatch for FFmpeg archive (expected {expected_hash}, got {actual_hash})."
@@ -379,10 +387,7 @@ pub fn download_ffmpeg(
             cancel,
             None,
         )
-        .map_err(|e| match e {
-            ProcessError::Canceled => "Canceled.".to_owned(),
-            ProcessError::Io(m) => m,
-        })?;
+        .map_err(why)?;
         if !listing.success {
             return Err(format!(
                 "Could not inspect FFmpeg archive: {}",
@@ -414,11 +419,7 @@ pub fn download_ffmpeg(
             OsString::from("-C"),
             extract_dir.as_os_str().to_os_string(),
         ];
-        let ex =
-            run_command_cancelable(&tar_bin(), &tar_args, cancel, None).map_err(|e| match e {
-                ProcessError::Canceled => "Canceled.".to_owned(),
-                ProcessError::Io(m) => m,
-            })?;
+        let ex = run_command_cancelable(&tar_bin(), &tar_args, cancel, None).map_err(why)?;
         if !ex.success {
             return Err(format!(
                 "Could not extract FFmpeg archive: {}",
@@ -446,7 +447,6 @@ pub fn download_ffmpeg(
         let staged_paths = FfmpegPaths {
             ffmpeg: ff.clone(),
             ffprobe: fp.clone(),
-            source: FfmpegSource::ManagedDownload,
         };
         on_status("Checking FFmpeg…");
         verify_pair_runs(&staged_paths, cancel)?;
@@ -524,7 +524,6 @@ pub fn download_ffmpeg(
         Ok(FfmpegPaths {
             ffmpeg: final_ff,
             ffprobe: final_fp,
-            source: FfmpegSource::ManagedDownload,
         })
     })();
 
@@ -558,5 +557,37 @@ mod tests {
             Some(hash)
         );
         assert_eq!(parse_checksum_for(&listing, "other.tar.xz"), None);
+    }
+
+    #[test]
+    fn hashes_file_streaming() {
+        let path = std::env::temp_dir().join(format!("ars-sha-test-{}.bin", std::process::id()));
+        std::fs::write(&path, b"abc").unwrap();
+        let got = sha256_file(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            got,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn only_downloads_of_programs_that_are_gone_are_swept() {
+        let data = std::env::temp_dir().join(format!("ars-sweep-{}", std::process::id()));
+        let tools = data.join("tools");
+        // No program has this number: they are multiples of 4 on Windows, and below 2^22 on Linux.
+        let names = [
+            format!("stage-{}", std::process::id()),
+            "stage-4194305".into(),
+            "stage-other".into(),
+            "ffmpeg".into(),
+        ];
+        for name in &names {
+            fs::create_dir_all(tools.join(name)).unwrap();
+        }
+        sweep_stages(&data);
+        let left = names.map(|name| tools.join(name).exists());
+        let _ = fs::remove_dir_all(&data);
+        assert_eq!(left, [true, false, true, true]);
     }
 }

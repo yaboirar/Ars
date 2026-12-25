@@ -1,4 +1,5 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// Not for the tests: without a console, Windows opens a terminal for each program they start.
+#![cfg_attr(not(any(debug_assertions, test)), windows_subsystem = "windows")]
 mod containers;
 mod elevation;
 mod engine;
@@ -16,10 +17,15 @@ mod selection;
 mod software;
 mod ui;
 mod uninstall;
+mod video_layer;
 mod window_drag;
 use eframe::egui::{self, Color32, Context, Modifiers};
 use engine::{Change, Row, Settings};
 const APP_NAME: &str = "Ars";
+/// The player is a window and process of its own, so watching and working never get in each
+/// other's way. Same program, same settings.
+const PLAYER_NAME: &str = "Ars Player";
+static IS_PLAYER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_ACCENT: Color32 = Color32::from_rgb(0xF4, 0xA5, 0x24);
 use std::{
@@ -74,33 +80,84 @@ impl FaqTopic {
 enum StartupSelection {
     Request(PathBuf),
     RemuxRequest(PathBuf),
+    CompressRequest(PathBuf),
+    TrimRequest(PathBuf),
     DiagnoseRequest(PathBuf),
     RecoverRequest(PathBuf),
     TracksRequest(PathBuf),
     Files(#[serde(deserialize_with = "selection::deserialize_bounded_paths")] Vec<PathBuf>),
     RemuxFiles(#[serde(deserialize_with = "selection::deserialize_bounded_paths")] Vec<PathBuf>),
+    CompressFiles(#[serde(deserialize_with = "selection::deserialize_bounded_paths")] Vec<PathBuf>),
+    TrimFiles(#[serde(deserialize_with = "selection::deserialize_bounded_paths")] Vec<PathBuf>),
     DiagnoseFiles(#[serde(deserialize_with = "selection::deserialize_bounded_paths")] Vec<PathBuf>),
     RecoverFiles(#[serde(deserialize_with = "selection::deserialize_bounded_paths")] Vec<PathBuf>),
     TracksFiles(#[serde(deserialize_with = "selection::deserialize_bounded_paths")] Vec<PathBuf>),
+    PlayFiles(#[serde(deserialize_with = "selection::deserialize_bounded_paths")] Vec<PathBuf>),
 }
 impl StartupSelection {
     pub(crate) fn is_valid_ipc(&self) -> bool {
         match self {
             Self::Request(p)
             | Self::RemuxRequest(p)
+            | Self::CompressRequest(p)
+            | Self::TrimRequest(p)
             | Self::DiagnoseRequest(p)
             | Self::RecoverRequest(p)
             | Self::TracksRequest(p) => !p.as_os_str().is_empty(),
             Self::Files(files)
             | Self::RemuxFiles(files)
+            | Self::CompressFiles(files)
+            | Self::TrimFiles(files)
             | Self::DiagnoseFiles(files)
             | Self::RecoverFiles(files)
-            | Self::TracksFiles(files) => !files.is_empty() && files.len() <= selection::MAX_FILES,
+            | Self::TracksFiles(files)
+            | Self::PlayFiles(files) => !files.is_empty() && files.len() <= selection::MAX_FILES,
         }
     }
 }
+/// Whether Ars was started to play something: `ars --play`, or `ars` with a file.
+fn opens_player(args: &[std::ffi::OsString], is_test: bool) -> bool {
+    if is_test {
+        return std::env::var_os("ARS_SMOKE_PLAYER").is_some();
+    }
+    args.get(1).is_some_and(|first| {
+        first == "--play" || (!first.is_empty() && !first.to_string_lossy().starts_with('-'))
+    })
+}
+/// Starts Ars once more, for its other window. The first one that runs already gets the files.
+fn open_other_window(flag: &'static str, files: Vec<PathBuf>) {
+    std::thread::spawn(move || {
+        let Ok(program) = std::env::current_exe() else {
+            return;
+        };
+        let mut command = std::process::Command::new(program);
+        if let Ok(mut child) = command.arg(flag).args(files).spawn() {
+            // Nothing else collects it on Linux.
+            let _ = child.wait();
+        }
+    });
+}
 fn parse_startup_selection(args: &[std::ffi::OsString]) -> Option<StartupSelection> {
-    let flag = args.get(1)?.to_str()?;
+    let first = args.get(1)?;
+    // The files to play may come from anywhere, like "Open with" or a terminal. Another Ars that
+    // is already open does not know the folder they are relative to.
+    let play = |skip: usize| {
+        let files: Vec<PathBuf> = args
+            .iter()
+            .skip(skip)
+            .filter(|s| !s.is_empty())
+            .take(selection::MAX_FILES)
+            .map(|s| std::path::absolute(s).unwrap_or_else(|_| s.into()))
+            .collect();
+        (!files.is_empty()).then_some(StartupSelection::PlayFiles(files))
+    };
+    if first == "--play" {
+        return play(2);
+    }
+    if !first.is_empty() && !first.to_string_lossy().starts_with('-') {
+        return play(1);
+    }
+    let flag = first.to_str()?;
     let req_path = || args.get(2).filter(|s| !s.is_empty()).map(PathBuf::from);
     let trailing_files = || {
         let files: Vec<PathBuf> = args
@@ -114,11 +171,15 @@ fn parse_startup_selection(args: &[std::ffi::OsString]) -> Option<StartupSelecti
     match flag {
         "--selection" => Some(StartupSelection::Request(req_path()?)),
         "--remux-selection" => Some(StartupSelection::RemuxRequest(req_path()?)),
+        "--compress-selection" => Some(StartupSelection::CompressRequest(req_path()?)),
+        "--trim-selection" => Some(StartupSelection::TrimRequest(req_path()?)),
         "--diagnose-selection" => Some(StartupSelection::DiagnoseRequest(req_path()?)),
         "--recover-selection" => Some(StartupSelection::RecoverRequest(req_path()?)),
         "--tracks-selection" => Some(StartupSelection::TracksRequest(req_path()?)),
         "--files" => Some(StartupSelection::Files(trailing_files()?)),
         "--remux" => Some(StartupSelection::RemuxFiles(trailing_files()?)),
+        "--compress" => Some(StartupSelection::CompressFiles(trailing_files()?)),
+        "--trim" => Some(StartupSelection::TrimFiles(trailing_files()?)),
         "--diagnose" => Some(StartupSelection::DiagnoseFiles(trailing_files()?)),
         "--recover" => Some(StartupSelection::RecoverFiles(trailing_files()?)),
         "--tracks" => Some(StartupSelection::TracksFiles(trailing_files()?)),
@@ -177,7 +238,7 @@ struct EpisodeTitleDialog {
     title: String,
     error: Option<String>,
 }
-type FormatCache<T> = Option<(String, Vec<engine::FindReplaceRule>, Result<T, String>)>;
+type FormatCache<T> = Option<(String, Vec<naming::ReplaceRule>, Result<T, String>)>;
 struct App {
     settings: Settings,
     data: PathBuf,
@@ -206,7 +267,8 @@ struct App {
     preview_again: bool,
     context: Context,
     undo_available: bool,
-    undo_check: Instant,
+    /// When it was last looked whether something can be undone.
+    undo_check: Option<Instant>,
     rows: Vec<Row>,
     counts: std::cell::Cell<Option<(usize, usize, usize, usize)>>,
     last_applied_settings: Settings,
@@ -223,8 +285,10 @@ struct App {
     waiting: std::collections::VecDeque<StartupSelection>,
     page: Page,
     home_tool: ui::HomeTool,
+    is_player: bool,
     media: ui::MediaState,
-    sidebar_rects: [egui::Rect; 7],
+    player: ui::Player,
+    sidebar_rects: [egui::Rect; 9],
     faq_expanded: [bool; ui::FAQ_ITEMS.len()],
     faq_highlight: Option<FaqTopic>,
     faq_scroll_to: Option<FaqTopic>,
@@ -310,9 +374,10 @@ impl App {
         instance::attach(ctx);
         let data = smoke
             .as_ref()
-            .map(|p| p.join("settings"))
-            .unwrap_or_else(engine::data_dir);
+            .map_or_else(engine::data_dir, |p| p.join("settings"));
         let settings = Settings::load(&data.join("settings.json"));
+        let is_player = IS_PLAYER.load(std::sync::atomic::Ordering::Relaxed);
+        let restore_folder = restore_folder && !is_player;
         i18n::configure(ctx, &settings.language);
         let logo_rgba = image::load_from_memory(include_bytes!("../assets/icon.png"))
             .expect("Embedded logo")
@@ -381,7 +446,7 @@ impl App {
             context: ctx.clone(),
             undo_available: data.join("native-last-batch.json").is_file()
                 || data.join("native-last-batch.staged").is_file(),
-            undo_check: Instant::now(),
+            undo_check: Some(Instant::now()),
             rows: vec![],
             counts: std::cell::Cell::new(None),
             root: None,
@@ -397,9 +462,15 @@ impl App {
             } else {
                 Page::Home
             },
-            home_tool: ui::HomeTool::Rename,
+            home_tool: if is_player {
+                ui::HomeTool::Player
+            } else {
+                ui::HomeTool::Rename
+            },
             media: ui::MediaState::default(),
-            sidebar_rects: [egui::Rect::NOTHING; 7],
+            player: ui::Player::default(),
+            sidebar_rects: [egui::Rect::NOTHING; 9],
+            is_player,
             faq_expanded: [false; ui::FAQ_ITEMS.len()],
             faq_highlight: None,
             faq_scroll_to: None,
@@ -431,40 +502,10 @@ impl App {
             max_visible_rows: 0,
         };
         app.theme(ctx);
-        // Clean up any interrupted FFmpeg download staging folders from dead PIDs.
-        {
-            let tools_dir = data.join("tools");
-            let my_pid = std::process::id();
-            std::thread::spawn(move || {
-                let Ok(entries) = std::fs::read_dir(&tools_dir) else {
-                    return;
-                };
-                for entry in entries.filter_map(Result::ok) {
-                    let name_os = entry.file_name();
-                    let Some(name) = name_os.to_str() else {
-                        continue;
-                    };
-                    let Some(pid_s) = name.strip_prefix("stage-") else {
-                        continue;
-                    };
-                    let Ok(pid) = pid_s.parse::<u32>() else {
-                        continue;
-                    };
-                    if pid == my_pid {
-                        continue;
-                    }
-                    let path = entry.path();
-                    if let Ok(meta) = std::fs::symlink_metadata(&path)
-                        && meta.file_type().is_dir()
-                        && !engine::is_reparse_or_symlink(&path, &meta)
-                    {
-                        let _ = std::fs::remove_dir_all(&path);
-                    }
-                }
-            });
-        }
-        if let Some(p) = startup.filter(|p| restore_folder && p.is_dir()) {
-            app.open(p, true, ctx)
+        std::thread::spawn(move || media::install::sweep_stages(&data));
+        if let Some(folder) = startup.filter(|_| restore_folder) {
+            // It can be on a computer that is off, and the window must not wait to find that out.
+            app.load_files_for_rename(vec![folder], ctx);
         }
         app
     }
@@ -498,8 +539,17 @@ impl App {
         }
         ctx.request_repaint();
     }
+    /// The window is gone, so the video stops as well.
+    fn leave(&mut self) {
+        self.save_settings();
+        self.stop_player();
+    }
     fn save_settings(&mut self) {
         self.settings_save_due = None;
+        if self.is_player {
+            // The settings belong to the tools, which may be open as well.
+            return self.save_player();
+        }
         if !self.settings.remember_folder {
             self.settings.last_folder = None
         }
@@ -585,11 +635,21 @@ impl App {
         self.open(PathBuf::from(path), true, ctx);
     }
     fn request_selection(&mut self, selection: StartupSelection, ctx: &Context) {
+        if let StartupSelection::PlayFiles(files) = selection {
+            self.play_sent_files(files, ctx);
+            return;
+        }
         self.folder_due = None;
         self.plan_due = None;
         let media_tool = match &selection {
             StartupSelection::RemuxRequest(_) | StartupSelection::RemuxFiles(_) => {
                 Some(ui::HomeTool::Remux)
+            }
+            StartupSelection::CompressRequest(_) | StartupSelection::CompressFiles(_) => {
+                Some(ui::HomeTool::Compress)
+            }
+            StartupSelection::TrimRequest(_) | StartupSelection::TrimFiles(_) => {
+                Some(ui::HomeTool::TrimJoin)
             }
             StartupSelection::DiagnoseRequest(_) | StartupSelection::DiagnoseFiles(_) => {
                 Some(ui::HomeTool::Diagnose)
@@ -611,12 +671,16 @@ impl App {
             if let Some(tool) = media_tool {
                 let result = match selection {
                     StartupSelection::RemuxRequest(path)
+                    | StartupSelection::CompressRequest(path)
+                    | StartupSelection::TrimRequest(path)
                     | StartupSelection::DiagnoseRequest(path)
                     | StartupSelection::RecoverRequest(path)
                     | StartupSelection::TracksRequest(path) => {
                         selection::read_request(&path, &selection::directory())
                     }
                     StartupSelection::RemuxFiles(files)
+                    | StartupSelection::CompressFiles(files)
+                    | StartupSelection::TrimFiles(files)
                     | StartupSelection::DiagnoseFiles(files)
                     | StartupSelection::RecoverFiles(files)
                     | StartupSelection::TracksFiles(files) => selection::validate(files),
@@ -898,8 +962,8 @@ impl App {
         let Some(paths) = self.marker_paths(index) else {
             return;
         };
-        let rules = self.settings.style_rules();
-        let format = match naming::Format::parse_with_rules(&self.settings.number_format, &rules) {
+        let rules = &self.settings.replace_rules;
+        let format = match naming::Format::parse_with_rules(&self.settings.number_format, rules) {
             Ok(format) => format,
             Err(error) => {
                 self.status = error;
@@ -986,8 +1050,8 @@ impl App {
         if row.kind != engine::MediaKind::Episode {
             return;
         }
-        let rules = self.settings.style_rules();
-        let Ok(format) = naming::Format::parse_with_rules(&self.settings.number_format, &rules)
+        let rules = &self.settings.replace_rules;
+        let Ok(format) = naming::Format::parse_with_rules(&self.settings.number_format, rules)
         else {
             return;
         };
@@ -1043,10 +1107,10 @@ impl App {
     fn poll(&mut self, ctx: &Context) {
         // No per-frame filesystem calls. Refresh external history at most every
         // two seconds while the app is already awake, without an idle timer.
-        if self.undo_check.elapsed() >= Duration::from_secs(2) {
+        if (self.undo_check).is_none_or(|last| last.elapsed() >= Duration::from_secs(2)) {
             self.undo_available = self.data.join("native-last-batch.json").is_file()
                 || self.data.join("native-last-batch.staged").is_file();
-            self.undo_check = Instant::now();
+            self.undo_check = Some(Instant::now());
         }
         if let Some(result) = self.preview.as_ref().and_then(|r| match r.try_recv() {
             Ok(result) => Some(result),
@@ -1096,10 +1160,12 @@ impl App {
                     self.navigate(Page::Home, ctx);
                     match tool {
                         ui::HomeTool::Remux => self.load_files_for_remux(files, ctx),
+                        ui::HomeTool::Compress => self.load_files_for_compress(files, ctx),
+                        ui::HomeTool::TrimJoin => self.load_files_for_trim(files, ctx),
                         ui::HomeTool::Diagnose => self.load_files_for_diagnose(files, ctx),
                         ui::HomeTool::Recover => self.load_files_for_recover(files, ctx),
                         ui::HomeTool::Tracks => self.load_files_for_tracks(files, ctx),
-                        ui::HomeTool::Rename => {}
+                        ui::HomeTool::Rename | ui::HomeTool::Player => {}
                     }
                 }
                 Work::MediaSelected(tool, Err(error)) => {
@@ -1151,7 +1217,7 @@ impl App {
                         Ok(())
                     };
                     self.media_markers = Arc::new(markers);
-                    self.undo_check = Instant::now() - Duration::from_secs(3);
+                    self.undo_check = None;
                     self.undo_available = !undo;
                     if let Some(root) = self.root.clone() {
                         self.open(root, false, ctx)
@@ -1174,7 +1240,11 @@ impl App {
         while let Some(selection) = instance::next() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-            self.waiting.extend(selection);
+            match selection {
+                // Playing does not get in the way of a job, so it never has to wait.
+                Some(StartupSelection::PlayFiles(files)) => self.play_sent_files(files, ctx),
+                selection => self.waiting.extend(selection),
+            }
         }
         self.open_waiting(ctx);
     }
@@ -1256,7 +1326,7 @@ impl App {
         }
         let fit = (base.x / 360.).min(base.y / 320.).max(0.5);
         let global_zoom = self.settings.zoom_percent as f32 / 100.;
-        let target = if self.page == Page::Home {
+        let target = if self.page == Page::Home && !self.is_player {
             (global_zoom * (self.settings.home_zoom_percent as f32 / 100.)).clamp(0.5, 2.5)
         } else {
             global_zoom
@@ -1409,20 +1479,27 @@ fn main() -> eframe::Result {
     }
     let data = smoke
         .as_ref()
-        .map(|p| p.join("settings"))
-        .unwrap_or_else(engine::data_dir);
+        .map_or_else(engine::data_dir, |p| p.join("settings"));
     let selection = parse_startup_selection(&args);
-    let _instance = if smoke.is_none() {
-        match instance::start(&data, selection.clone())
+    let is_player = opens_player(&args, smoke.is_some());
+    IS_PLAYER.store(is_player, std::sync::atomic::Ordering::Relaxed);
+    let title = if is_player { PLAYER_NAME } else { APP_NAME };
+    let (_instance, selection) = if smoke.is_none() {
+        match instance::start(is_player, selection)
             .map_err(|e| eframe::Error::AppCreation(Box::new(e)))?
         {
-            Some(primary) => Some(primary),
+            Some((primary, selection)) => (Some(primary), selection),
             None => return Ok(()),
         }
     } else {
-        None
+        (None, selection)
     };
     let settings = Settings::load(&data.join("settings.json"));
+    let window_size = if is_player {
+        ui::player_window_size(&data)
+    } else {
+        [settings.window_width, settings.window_height]
+    };
     let icon_rgba = image::load_from_memory(include_bytes!("../assets/icon.png"))
         .expect("Embedded icon")
         .to_rgba8();
@@ -1436,14 +1513,20 @@ fn main() -> eframe::Result {
         .iter()
         .any(|a| a == "--renderer=wgpu" || a == "--renderer=glow" || a == "--software-rendering")
     {
-        let viewport = egui::ViewportBuilder::default()
-            .with_title(APP_NAME)
-            .with_inner_size([settings.window_width, settings.window_height])
+        let mut viewport = egui::ViewportBuilder::default()
+            .with_title(title)
+            .with_inner_size(window_size)
             .with_min_inner_size([480., 360.])
             .with_decorations(false)
             .with_resizable(true)
-            .with_icon(icon.clone());
-        return software::run(viewport, smoke, selection);
+            .with_icon(icon);
+        if smoke.is_some() && std::env::var_os("ARS_SMOKE_AWAY").is_some() {
+            // Next to the screen, so a test does not get in anybody's way.
+            viewport = viewport.with_position([-9000., 0.]).with_active(false);
+        }
+        let result = software::run(viewport, smoke, selection);
+        media::sandbox::end_starts();
+        return result;
     }
     let mut graphics = eframe::egui_wgpu::WgpuConfiguration {
         desired_maximum_frame_latency: Some(1),
@@ -1490,8 +1573,8 @@ fn main() -> eframe::Result {
         },
         wgpu_options: graphics,
         viewport: egui::ViewportBuilder::default()
-            .with_title(APP_NAME)
-            .with_inner_size([settings.window_width, settings.window_height])
+            .with_title(title)
+            .with_inner_size(window_size)
             .with_min_inner_size([480., 360.])
             .with_decorations(false)
             .with_resizable(true)
@@ -1502,7 +1585,7 @@ fn main() -> eframe::Result {
         let smoke = smoke.clone();
         let selection = selection.clone();
         eframe::run_native(
-            APP_NAME,
+            title,
             options,
             Box::new(move |cc| {
                 let mut app = App::initialize(cc, smoke, selection.is_none());
@@ -2072,15 +2155,30 @@ mod tests {
         assert!(parse_startup_selection(&s(&["ars", "--files"])).is_none());
         assert!(parse_startup_selection(&s(&["ars", "--files", ""])).is_none());
         assert!(parse_startup_selection(&s(&["ars", "--remux"])).is_none());
+        assert!(parse_startup_selection(&s(&["ars", "--compress"])).is_none());
+        assert!(parse_startup_selection(&s(&["ars", "--trim"])).is_none());
+        assert!(parse_startup_selection(&s(&["ars", "--play"])).is_none());
+        assert!(parse_startup_selection(&s(&["ars", ""])).is_none());
+        assert!(parse_startup_selection(&s(&["ars", "--renderer=wgpu"])).is_none());
+        for args in [vec!["ars", "--play", "a.mkv"], vec!["ars", "a.mkv"]] {
+            let Some(StartupSelection::PlayFiles(files)) = parse_startup_selection(&s(&args))
+            else {
+                panic!("{args:?} does not play");
+            };
+            assert!(files.len() == 1 && files[0].is_absolute() && files[0].ends_with("a.mkv"));
+        }
         assert!(parse_startup_selection(&s(&["ars", "--selection"])).is_none());
         assert!(parse_startup_selection(&s(&["ars", "--selection", ""])).is_none());
         let files = parse_startup_selection(&s(&["ars", "--files", "a.mkv"])).unwrap();
         assert!(files.is_valid_ipc());
         assert!(!StartupSelection::Files(vec![]).is_valid_ipc());
         assert!(!StartupSelection::RemuxFiles(vec![]).is_valid_ipc());
+        assert!(!StartupSelection::CompressFiles(vec![]).is_valid_ipc());
+        assert!(!StartupSelection::TrimFiles(vec![]).is_valid_ipc());
         assert!(!StartupSelection::DiagnoseFiles(vec![]).is_valid_ipc());
         assert!(!StartupSelection::RecoverFiles(vec![]).is_valid_ipc());
         assert!(!StartupSelection::TracksFiles(vec![]).is_valid_ipc());
+        assert!(!StartupSelection::PlayFiles(vec![]).is_valid_ipc());
         assert!(!StartupSelection::Request(PathBuf::new()).is_valid_ipc());
         assert!(StartupSelection::Request(PathBuf::from("a.json")).is_valid_ipc());
     }

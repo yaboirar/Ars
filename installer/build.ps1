@@ -17,7 +17,8 @@ try {
         & (Join-Path $PSScriptRoot 'ffmpeg.ps1') -Destination $FfmpegDir
     }
     $FfmpegDir = [IO.Path]::GetFullPath($FfmpegDir)
-    $ffmpeg = @('ffmpeg.exe', 'ffprobe.exe', 'LICENSE.txt') | ForEach-Object { Get-Item -LiteralPath (Join-Path $FfmpegDir $_) }
+    $ffmpeg = @('ffmpeg.exe', 'ffprobe.exe', 'avcodec-63.dll', 'avdevice-63.dll', 'avfilter-12.dll', 'avformat-63.dll', 'avutil-61.dll', 'swresample-7.dll', 'swscale-10.dll', 'LICENSE.txt') |
+        ForEach-Object { Get-Item -LiteralPath (Join-Path $FfmpegDir $_) }
     $version = [regex]::Match((Get-Content -LiteralPath Cargo.toml -Raw), '(?m)^version = "([^"]+)"').Groups[1].Value
     $app = Join-Path $TargetDir 'release\ars.exe'
     $shell = Join-Path $TargetDir 'release\ars_shell.dll'
@@ -46,6 +47,8 @@ try {
     $containers = [regex]::Matches((Get-Content -LiteralPath src\containers.rs -Raw), '\("([a-z0-9]+)", "[^"]+"\)') | ForEach-Object { $_.Groups[1].Value }
     if ($containers.Count -ne 26) { throw 'Unexpected container list; review installer registration.' }
     $containers | ForEach-Object { '!insertmacro UnregisterVideo ' + $_ } | Set-Content -LiteralPath $unregister -Encoding utf8
+    $register = Join-Path $generated 'register.nsh'
+    $containers | ForEach-Object { '!insertmacro RegisterVideo ' + $_ } | Set-Content -LiteralPath $register -Encoding utf8
     $output = Join-Path $OutputDir "Ars-Setup-$version.exe"
     $kb = [math]::Ceiling(((Get-Item $app).Length + (Get-Item $shell).Length + (Get-Item docs/licenses/dependency-licenses.md).Length + ($ffmpeg | Measure-Object -Property Length -Sum).Sum) / 1024)
     if (-not $ModernPackage) {
@@ -78,7 +81,7 @@ try {
     # A 32-bit makensis may not have the memory for the largest setting. The next one makes a
     # larger installer that is otherwise the same.
     foreach ($dictionary in 128, 64, 32) {
-        & makensis.exe /V2 "/DDICT_MB=$dictionary" "/DAPP_VERSION=$version" "/DAPP_EXE=$app" "/DMAINTENANCE_EXE=$maintenance" "/DBROKER_EXE=$broker" "/DFFMPEG_DIR=$FfmpegDir" "/DSHELL_DLL=$shell" "/DSHELL_NAME=ars-shell-$hash.dll" "/DOUTPUT_FILE=$output" "/DUNREGISTER_INCLUDE=$unregister" "/DINSTALLED_KB=$kb" @modernArgs @signArgs (Join-Path $PSScriptRoot 'Ars.nsi')
+        & makensis.exe /V2 "/DDICT_MB=$dictionary" "/DAPP_VERSION=$version" "/DAPP_EXE=$app" "/DMAINTENANCE_EXE=$maintenance" "/DBROKER_EXE=$broker" "/DFFMPEG_DIR=$FfmpegDir" "/DSHELL_DLL=$shell" "/DSHELL_NAME=ars-shell-$hash.dll" "/DOUTPUT_FILE=$output" "/DUNREGISTER_INCLUDE=$unregister" "/DREGISTER_INCLUDE=$register" "/DINSTALLED_KB=$kb" @modernArgs @signArgs (Join-Path $PSScriptRoot 'Ars.nsi')
         if ($LASTEXITCODE -eq 0) { break }
     }
     if ($LASTEXITCODE -ne 0) { throw 'Installer build failed.' }

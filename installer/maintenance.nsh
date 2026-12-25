@@ -13,8 +13,29 @@ Var UpdateRepairButton
   InitPluginsDir
   File /oname=$PLUGINSDIR\ars-maintenance.exe "${MAINTENANCE_EXE}"
 !macroend
+; "Open with" and the default apps of Windows. Which app opens a file stays the choice of the user.
+!macro RegisterVideo EXT
+  WriteRegStr HKCU "Software\Classes\.${EXT}\OpenWithProgids" "Ars.Video" ""
+  WriteRegStr HKCU "Software\Ars\Capabilities\FileAssociations" ".${EXT}" "Ars.Video"
+!macroend
+; Other apps keep their entries in the same places, so only what is empty goes.
+!macro DeleteEmptyKey KEY
+  ClearErrors
+  EnumRegValue $0 HKCU "${KEY}" 0
+  ${If} ${Errors}
+    ClearErrors
+    EnumRegKey $0 HKCU "${KEY}" 0
+    ${If} $0 == ""
+      DeleteRegKey HKCU "${KEY}"
+    ${EndIf}
+  ${EndIf}
+  ClearErrors
+!macroend
 !macro UnregisterVideo EXT
   DeleteRegKey HKCU "Software\Classes\SystemFileAssociations\.${EXT}\shell\Ars"
+  DeleteRegValue HKCU "Software\Classes\.${EXT}\OpenWithProgids" "Ars.Video"
+  !insertmacro DeleteEmptyKey "Software\Classes\.${EXT}\OpenWithProgids"
+  !insertmacro DeleteEmptyKey "Software\Classes\.${EXT}"
 !macroend
 
 Function InitializeMaintenance
@@ -286,6 +307,7 @@ Function ${PREFIX}RemoveProgramFiles
           Delete "$2\assets\screenshots\settings.png"
           Delete "$2\assets\screenshots\configuration.png"
           Delete "$2\assets\screenshots\naming-rules.png"
+          Delete "$2\assets\screenshots\player.png"
           Delete "$2\assets\screenshots\explorer-menu.png"
           Delete "$2\assets\screenshots\home.jpg"
           Delete "$2\assets\screenshots\linux.webp"
@@ -305,6 +327,7 @@ Function ${PREFIX}RemoveProgramFiles
       Delete "$2\docs\signing.md"
       Delete "$2\docs\contributing.md"
       Delete "$2\docs\changelog.md"
+      Delete "$2\docs\compress-and-trim-join.md"
       System::Call 'kernel32::GetFileAttributesW(t "$2\docs\licenses") i.r4'
       ${If} $4 != -1
         IntOp $5 $4 & 0x400
@@ -312,6 +335,8 @@ Function ${PREFIX}RemoveProgramFiles
           Delete "$2\docs\licenses\third-party-notices.md"
           Delete "$2\docs\licenses\dependency-licenses.md"
           Delete "$2\docs\licenses\Allo-OFL.txt"
+          Delete "$2\docs\licenses\FFmpeg-LGPLv3.txt"
+          Delete "$2\docs\licenses\FFmpeg-GPLv3.txt"
           RMDir "$2\docs\licenses"
         ${EndIf}
       ${EndIf}
@@ -324,8 +349,28 @@ Function ${PREFIX}RemoveProgramFiles
     ${If} $5 == 0
       Delete "$2\ffmpeg\ffmpeg.exe"
       Delete "$2\ffmpeg\ffprobe.exe"
+      Delete "$2\ffmpeg\avcodec-63.dll"
+      Delete "$2\ffmpeg\avdevice-63.dll"
+      Delete "$2\ffmpeg\avfilter-12.dll"
+      Delete "$2\ffmpeg\avformat-63.dll"
+      Delete "$2\ffmpeg\avutil-61.dll"
+      Delete "$2\ffmpeg\swresample-7.dll"
+      Delete "$2\ffmpeg\swscale-10.dll"
       Delete "$2\ffmpeg\LICENSE.txt"
       RMDir "$2\ffmpeg"
+    ${EndIf}
+  ${EndIf}
+  System::Call 'kernel32::GetFileAttributesW(t "$2\ffmpeg-lgpl") i.r4'
+  ${If} $4 != -1
+    IntOp $5 $4 & 0x400
+    ${If} $5 == 0
+      Delete "$2\ffmpeg-lgpl\avcodec-63.dll"
+      Delete "$2\ffmpeg-lgpl\avformat-63.dll"
+      Delete "$2\ffmpeg-lgpl\avutil-61.dll"
+      Delete "$2\ffmpeg-lgpl\swresample-7.dll"
+      Delete "$2\ffmpeg-lgpl\COPYING.LGPLv3.txt"
+      Delete "$2\ffmpeg-lgpl\COPYING.GPLv3.txt"
+      RMDir "$2\ffmpeg-lgpl"
     ${EndIf}
   ${EndIf}
   System::Call 'kernel32::GetFileAttributesW(t "$2\Ars.Integration") i.r4'
@@ -351,6 +396,7 @@ Function ${PREFIX}RemoveProgramFiles
   ${OrIf} ${FileExists} "$2\assets\screenshots\settings.png"
   ${OrIf} ${FileExists} "$2\assets\screenshots\configuration.png"
   ${OrIf} ${FileExists} "$2\assets\screenshots\naming-rules.png"
+  ${OrIf} ${FileExists} "$2\assets\screenshots\player.png"
   ${OrIf} ${FileExists} "$2\assets\screenshots\explorer-menu.png"
   ${OrIf} ${FileExists} "$2\assets\screenshots\home.jpg"
   ${OrIf} ${FileExists} "$2\assets\screenshots\linux.webp"
@@ -360,12 +406,28 @@ Function ${PREFIX}RemoveProgramFiles
   ${OrIf} ${FileExists} "$2\docs\signing.md"
   ${OrIf} ${FileExists} "$2\docs\contributing.md"
   ${OrIf} ${FileExists} "$2\docs\changelog.md"
+  ${OrIf} ${FileExists} "$2\docs\compress-and-trim-join.md"
   ${OrIf} ${FileExists} "$2\docs\licenses\third-party-notices.md"
   ${OrIf} ${FileExists} "$2\docs\licenses\dependency-licenses.md"
   ${OrIf} ${FileExists} "$2\docs\licenses\Allo-OFL.txt"
+  ${OrIf} ${FileExists} "$2\docs\licenses\FFmpeg-LGPLv3.txt"
+  ${OrIf} ${FileExists} "$2\docs\licenses\FFmpeg-GPLv3.txt"
   ${OrIf} ${FileExists} "$2\ffmpeg\ffmpeg.exe"
   ${OrIf} ${FileExists} "$2\ffmpeg\ffprobe.exe"
+  ${OrIf} ${FileExists} "$2\ffmpeg\avcodec-63.dll"
+  ${OrIf} ${FileExists} "$2\ffmpeg\avdevice-63.dll"
+  ${OrIf} ${FileExists} "$2\ffmpeg\avfilter-12.dll"
+  ${OrIf} ${FileExists} "$2\ffmpeg\avformat-63.dll"
+  ${OrIf} ${FileExists} "$2\ffmpeg\avutil-61.dll"
+  ${OrIf} ${FileExists} "$2\ffmpeg\swresample-7.dll"
+  ${OrIf} ${FileExists} "$2\ffmpeg\swscale-10.dll"
   ${OrIf} ${FileExists} "$2\ffmpeg\LICENSE.txt"
+  ${OrIf} ${FileExists} "$2\ffmpeg-lgpl\avcodec-63.dll"
+  ${OrIf} ${FileExists} "$2\ffmpeg-lgpl\avformat-63.dll"
+  ${OrIf} ${FileExists} "$2\ffmpeg-lgpl\avutil-61.dll"
+  ${OrIf} ${FileExists} "$2\ffmpeg-lgpl\swresample-7.dll"
+  ${OrIf} ${FileExists} "$2\ffmpeg-lgpl\COPYING.LGPLv3.txt"
+  ${OrIf} ${FileExists} "$2\ffmpeg-lgpl\COPYING.GPLv3.txt"
   ${OrIf} ${FileExists} "$2\Ars.Integration\Ars.identity.msix"
   ${OrIf} ${FileExists} "$2\Ars.Integration\icon.png"
     files_locked:
@@ -398,6 +460,8 @@ Function ${PREFIX}RemoveRegistration
     Abort
   ${EndIf}
   !include "${UNREGISTER_INCLUDE}"
+  DeleteRegValue HKCU "Software\RegisteredApplications" "Ars"
+  DeleteRegKey HKCU "Software\Classes\Ars.Video"
   DeleteRegKey HKCU "Software\Classes\CLSID\{B8A9BDB0-03E4-4F1A-BDEA-28654A8F7DB4}"
   System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Ars"

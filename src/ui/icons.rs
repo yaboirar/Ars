@@ -21,41 +21,44 @@ fn rounded_polyline(painter: &Painter, points: Vec<Pos2>, width: f32, color: Col
     painter.circle_filled(last, r, color);
 }
 
+/// Goes around `corner` in a soft bend, on the way from `before` to `after`.
+fn add_fillet(
+    out: &mut Vec<Pos2>,
+    [before, corner, after]: [Pos2; 3],
+    radius: f32,
+    segments: usize,
+) {
+    let (back, on) = (before - corner, after - corner);
+    let (back_len, on_len) = (back.length(), on.length());
+    if back_len < 1e-3 || on_len < 1e-3 {
+        out.push(corner);
+        return;
+    }
+    let radius = (back_len * 0.45).min(on_len * 0.45).min(radius);
+    let start = corner + back / back_len * radius;
+    let end = corner + on / on_len * radius;
+    for step in 0..=segments {
+        let t = step as f32 / segments as f32;
+        let inv = 1.0 - t;
+        // Quadratic Bezier through the corner produces a crisp visual fillet.
+        let point = start.to_vec2() * (inv * inv)
+            + corner.to_vec2() * (2.0 * inv * t)
+            + end.to_vec2() * (t * t);
+        out.push(point.to_pos2());
+    }
+}
+
 /// Trace a polyline with smooth circular fillets at interior corners.
 fn filleted_open_path(corners: &[Pos2], radius: f32, segments: usize) -> Vec<Pos2> {
-    if corners.len() < 3 {
+    let [first, .., last] = corners else {
         return corners.to_vec();
-    }
+    };
     let mut out = Vec::with_capacity(corners.len() * (segments + 1));
-    out.push(corners[0]);
-    for i in 1..corners.len() - 1 {
-        let prev = corners[i - 1];
-        let curr = corners[i];
-        let next = corners[i + 1];
-        let v1 = prev - curr;
-        let v2 = next - curr;
-        let len1 = v1.length();
-        let len2 = v2.length();
-        if len1 < 1e-3 || len2 < 1e-3 {
-            out.push(curr);
-            continue;
-        }
-        let d1 = v1 / len1;
-        let d2 = v2 / len2;
-        let max_r = (len1 * 0.45).min(len2 * 0.45).min(radius);
-        let p_start = curr + d1 * max_r;
-        let p_end = curr + d2 * max_r;
-        for step in 0..=segments {
-            let t = step as f32 / segments as f32;
-            let inv = 1.0 - t;
-            // Quadratic Bezier through the corner produces a crisp visual fillet.
-            let pt = p_start.to_vec2() * (inv * inv)
-                + curr.to_vec2() * (2.0 * inv * t)
-                + p_end.to_vec2() * (t * t);
-            out.push(pt.to_pos2());
-        }
+    out.push(*first);
+    for three in corners.array_windows() {
+        add_fillet(&mut out, *three, radius, segments);
     }
-    out.push(*corners.last().unwrap());
+    out.push(*last);
     out
 }
 
@@ -67,30 +70,8 @@ fn filleted_closed_path(corners: &[Pos2], radius: f32, segments: usize) -> Vec<P
     }
     let mut out = Vec::with_capacity(n * (segments + 1));
     for i in 0..n {
-        let prev = corners[(i + n - 1) % n];
-        let curr = corners[i];
-        let next = corners[(i + 1) % n];
-        let v1 = prev - curr;
-        let v2 = next - curr;
-        let len1 = v1.length();
-        let len2 = v2.length();
-        if len1 < 1e-3 || len2 < 1e-3 {
-            out.push(curr);
-            continue;
-        }
-        let d1 = v1 / len1;
-        let d2 = v2 / len2;
-        let max_r = (len1 * 0.45).min(len2 * 0.45).min(radius);
-        let p_start = curr + d1 * max_r;
-        let p_end = curr + d2 * max_r;
-        for step in 0..=segments {
-            let t = step as f32 / segments as f32;
-            let inv = 1.0 - t;
-            let pt = p_start.to_vec2() * (inv * inv)
-                + curr.to_vec2() * (2.0 * inv * t)
-                + p_end.to_vec2() * (t * t);
-            out.push(pt.to_pos2());
-        }
+        let three = [corners[(i + n - 1) % n], corners[i], corners[(i + 1) % n]];
+        add_fillet(&mut out, three, radius, segments);
     }
     out
 }
@@ -111,6 +92,14 @@ impl<'a> Glyph<'a> {
             c,
             scale: 1.125,
             color,
+        }
+    }
+
+    /// On top of a video.
+    fn big(painter: &'a Painter, c: Pos2, color: Color32) -> Self {
+        Self {
+            scale: 1.35,
+            ..Self::tool(painter, c, color)
         }
     }
 
@@ -148,6 +137,22 @@ impl<'a> Glyph<'a> {
         ));
     }
 
+    fn closed_round(&self, points: &[(f32, f32)], radius: f32) {
+        let corners: Vec<Pos2> = points.iter().map(|p| self.at(*p)).collect();
+        let path = filleted_closed_path(&corners, radius * self.scale, 5);
+        self.painter.add(Shape::closed_line(
+            path,
+            Stroke::new(self.width(), self.color),
+        ));
+    }
+
+    fn filled(&self, points: &[(f32, f32)], radius: f32) {
+        let corners: Vec<Pos2> = points.iter().map(|p| self.at(*p)).collect();
+        let path = filleted_closed_path(&corners, radius * self.scale, 4);
+        self.painter
+            .add(Shape::convex_polygon(path, self.color, Stroke::NONE));
+    }
+
     fn arc(&self, center: (f32, f32), radius: f32, from_deg: f32, to_deg: f32) {
         let path = arc_points(center, radius, from_deg, to_deg);
         self.line(path.into_iter().map(|p| self.at(p)).collect());
@@ -163,7 +168,7 @@ impl<'a> Glyph<'a> {
 }
 
 fn arc_points(center: (f32, f32), radius: f32, from_deg: f32, to_deg: f32) -> Vec<(f32, f32)> {
-    let steps = 14;
+    let steps = ((to_deg - from_deg).abs() / 10.0).max(14.0) as i32;
     (0..=steps)
         .map(|i| {
             let deg = from_deg + (to_deg - from_deg) * (i as f32 / steps as f32);
@@ -419,6 +424,29 @@ pub fn trash(painter: &Painter, c: Pos2, color: Color32) {
     }
 }
 
+/// Opens the player. It stands beside minimize, maximize and close, so it is as high as they are,
+/// has their line, and its edges are on whole pixels.
+pub fn window_player(painter: &Painter, c: Pos2, color: Color32) {
+    let ppp = painter.pixels_per_point();
+    // As many pixels to one side of the middle as to the other.
+    let side = |length: f32, middle: f32| {
+        let length = (length * ppp).round();
+        let from = (middle * ppp - length * 0.5).round();
+        (from / ppp)..=((from + length) / ppp)
+    };
+    let screen = Rect::from_x_y_ranges(side(14., c.x), side(10., c.y));
+    painter.rect_stroke(screen, 2.2, Stroke::new(1.3_f32, color), StrokeKind::Inside);
+    // The weight of a play mark is left of its middle.
+    let c = screen.center() + Vec2::new(0.45, 0.);
+    let mark = [
+        Vec2::new(-1.9, -2.5),
+        Vec2::new(2.3, 0.),
+        Vec2::new(-1.9, 2.5),
+    ];
+    let mark = filleted_closed_path(&mark.map(|v| c + v), 0.5, 3);
+    painter.add(Shape::convex_polygon(mark, color, Stroke::NONE));
+}
+
 pub fn window_minimize(painter: &Painter, c: Pos2, color: Color32) {
     let y = c.y.round() + 0.5;
     rounded_segment(
@@ -546,6 +574,19 @@ fn arrow(painter: &Painter, c: Pos2, way: f32, color: Color32) {
     rounded_polyline(painter, head, 1.5, color);
 }
 
+pub fn chevron_left(painter: &Painter, c: Pos2, color: Color32) {
+    let pts = filleted_open_path(
+        &[
+            c + Vec2::new(2.25, -4.5),
+            c + Vec2::new(-2.25, 0.0),
+            c + Vec2::new(2.25, 4.5),
+        ],
+        1.2,
+        4,
+    );
+    rounded_polyline(painter, pts, 1.55, color);
+}
+
 pub fn chevron_right(painter: &Painter, c: Pos2, color: Color32) {
     let pts = filleted_open_path(
         &[
@@ -670,6 +711,15 @@ pub fn sidebar_toggle(painter: &Painter, c: Pos2, color: Color32) {
 }
 
 pub fn diagnose_tool(painter: &Painter, c: Pos2, color: Color32) {
+    // Wrench: an open head on the upper right, a rounded handle to the lower left.
+    let mut outline = arc_points((10.5, 5.4), 3.3, -14.0, 115.0);
+    outline.extend(arc_points((3.55, 12.35), 1.2, 45.0, 225.0));
+    outline.extend(arc_points((10.5, 5.4), 3.3, 155.0, 284.0));
+    outline.extend([(9.6, 4.1), (10.0, 5.9), (11.8, 6.3)]);
+    Glyph::tool(painter, c, color).closed(&outline);
+}
+
+pub fn recover_tool(painter: &Painter, c: Pos2, color: Color32) {
     // Heartbeat line.
     Glyph::tool(painter, c, color).open(&[
         (1.5, 8.5),
@@ -681,13 +731,21 @@ pub fn diagnose_tool(painter: &Painter, c: Pos2, color: Color32) {
     ]);
 }
 
-pub fn recover_tool(painter: &Painter, c: Pos2, color: Color32) {
-    // Wrench: an open head on the upper right, a rounded handle to the lower left.
-    let mut outline = arc_points((10.5, 5.4), 3.3, -14.0, 115.0);
-    outline.extend(arc_points((3.55, 12.35), 1.2, 45.0, 225.0));
-    outline.extend(arc_points((10.5, 5.4), 3.3, 155.0, 284.0));
-    outline.extend([(9.6, 4.1), (10.0, 5.9), (11.8, 6.3)]);
-    Glyph::tool(painter, c, color).closed(&outline);
+pub fn compress_tool(painter: &Painter, c: Pos2, color: Color32) {
+    // An arrow from the far corner pressing in on a small box.
+    let g = Glyph::tool(painter, c, color);
+    g.closed(&[(2.2, 7.6), (8.4, 7.6), (8.4, 13.8), (2.2, 13.8)]);
+    g.open(&[(13.9, 2.1), (10.4, 5.6)]);
+    g.open(&[(10.2, 2.5), (10.2, 5.8), (13.5, 5.8)]);
+}
+
+pub fn trim_tool(painter: &Painter, c: Pos2, color: Color32) {
+    // Open scissors, points up: each blade runs through the pivot into the far ring.
+    let g = Glyph::tool(painter, c, color);
+    g.ring((4.5, 11.7), 1.8);
+    g.ring((11.5, 11.7), 1.8);
+    g.open(&[(5.6, 10.2), (11.2, 2.0)]);
+    g.open(&[(10.4, 10.2), (4.8, 2.0)]);
 }
 
 pub fn tracks_tool(painter: &Painter, c: Pos2, color: Color32) {
@@ -703,4 +761,268 @@ pub fn tracks_tool(painter: &Painter, c: Pos2, color: Color32) {
     ]);
     g.arc((8.2, 8.0), 3.0, -42.0, 42.0);
     g.arc((8.4, 8.0), 5.4, -44.0, 44.0);
+}
+
+/// `v` moved to the nearest edge between two screen pixels.
+fn to_pixel(painter: &Painter, v: f32) -> f32 {
+    let ppp = painter.pixels_per_point();
+    (v * ppp).round() / ppp
+}
+
+pub fn play(painter: &Painter, c: Pos2, color: Color32) {
+    play_sized(painter, c, 1.0, color);
+}
+
+pub fn play_sized(painter: &Painter, c: Pos2, scale: f32, color: Color32) {
+    // Centered by weight, so the box around it sits a little to the right.
+    let left = to_pixel(painter, c.x - 3.0 * scale);
+    let pts = filleted_closed_path(
+        &[
+            Pos2::new(left, c.y - 5.4 * scale),
+            Pos2::new(c.x + 5.8 * scale, c.y),
+            Pos2::new(left, c.y + 5.4 * scale),
+        ],
+        1.7 * scale,
+        5,
+    );
+    painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
+}
+
+pub fn pause(painter: &Painter, c: Pos2, color: Color32) {
+    pause_sized(painter, c, 1.0, color);
+}
+
+pub fn pause_sized(painter: &Painter, c: Pos2, scale: f32, color: Color32) {
+    // Sized in whole pixels, so both bars stay equally wide at every display scale.
+    let px = |v: f32| to_pixel(painter, v);
+    let (inner, bar, half) = (px(1.4 * scale), px(2.8 * scale), px(5.0 * scale));
+    let mid = Pos2::new(px(c.x), px(c.y));
+    for x in [mid.x - inner - bar, mid.x + inner] {
+        let min = Pos2::new(x, mid.y - half);
+        let rect = Rect::from_min_size(min, Vec2::new(bar, half * 2.0));
+        painter.rect_filled(rect, scale, color);
+    }
+}
+
+/// The speaker of `tracks_tool`, filled to sit next to play and pause. It stays in the
+/// same place whether the sound is on or off.
+fn volume_speaker(painter: &Painter, c: Pos2, scale: f32, color: Color32) -> Glyph<'_> {
+    // The front face is kept a tenth of a pixel past a whole one: that looks crisp at
+    // every display scale, while exactly on it the edge is painted twice, which shows as
+    // a dark line in see-through inks.
+    let face = to_pixel(painter, c.x + scale) + 0.1 / painter.pixels_per_point();
+    let g = Glyph {
+        painter,
+        c: Pos2::new(face - 0.7 * scale, c.y),
+        scale,
+        color,
+    };
+    let corners = [
+        (8.7, 13.5),
+        (4.7, 10.5),
+        (1.8, 10.5),
+        (1.8, 5.5),
+        (4.7, 5.5),
+        (8.7, 2.5),
+    ]
+    .map(|p| g.at(p));
+    // egui fills a path as a fan from its first point, so start in the middle of the
+    // front face, where the whole shape is in view.
+    let mut path = vec![g.at((8.7, 8.0))];
+    path.extend(filleted_closed_path(&corners, 0.9, 4));
+    painter.add(Shape::convex_polygon(path, color, Stroke::NONE));
+    g
+}
+
+pub fn volume_on(painter: &Painter, c: Pos2, color: Color32) {
+    volume(painter, c, 1.0, true, color);
+}
+
+pub fn volume_off(painter: &Painter, c: Pos2, color: Color32) {
+    volume(painter, c, 1.0, false, color);
+}
+
+pub fn volume_big(painter: &Painter, c: Pos2, is_on: bool, color: Color32) {
+    volume(painter, c, 1.25, is_on, color);
+}
+
+fn volume(painter: &Painter, c: Pos2, scale: f32, is_on: bool, color: Color32) {
+    let g = volume_speaker(painter, c, scale, color);
+    if is_on {
+        g.arc((6.6, 8.0), 5.6, -38.0, 38.0);
+    } else {
+        g.open(&[(10.7, 6.2), (14.3, 9.8)]);
+        g.open(&[(14.3, 6.2), (10.7, 9.8)]);
+    }
+}
+
+pub fn player_tool(painter: &Painter, c: Pos2, color: Color32) {
+    // A screen with a play mark.
+    let g = Glyph::tool(painter, c, color);
+    g.closed_round(&[(1.9, 3.0), (14.1, 3.0), (14.1, 13.0), (1.9, 13.0)], 1.9);
+    g.filled(&[(6.3, 5.0), (11.1, 8.0), (6.3, 11.0)], 0.6);
+}
+
+/// A play mark that runs into a bar. `way` is 1 for the next file and -1 for the one before.
+pub fn skip(painter: &Painter, c: Pos2, way: f32, scale: f32, color: Color32) {
+    let px = |v: f32| to_pixel(painter, v);
+    let bar = px(1.8 * scale);
+    let edge = px(c.x + 4.6 * way * scale);
+    let x = if way > 0.0 { edge - bar } else { edge };
+    let y = px(c.y - 4.6 * scale);
+    let rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(bar, 2.0 * (c.y - y)));
+    painter.rect_filled(rect, 0.8, color);
+    let pts = filleted_closed_path(
+        &[
+            c + Vec2::new(-4.7 * way, -4.8) * scale,
+            c + Vec2::new(2.8 * way, 0.0) * scale,
+            c + Vec2::new(-4.7 * way, 4.8) * scale,
+        ],
+        1.3,
+        5,
+    );
+    painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
+}
+
+/// An arrow going round the number 5.
+pub fn jump_5(painter: &Painter, c: Pos2, way: f32, scale: f32, color: Color32) {
+    let g = Glyph {
+        painter,
+        c: c + Vec2::new(0.0, 0.3 * scale),
+        scale: 1.12 * scale,
+        color,
+    };
+    let flip = |(x, y): (f32, f32)| (8.0 - (x - 8.0) * way, y);
+    let ring = arc_points((8.0, 8.4), 6.4, -140.0, 146.0);
+    g.line(ring.into_iter().map(|p| g.at(flip(p))).collect());
+    g.open(&[(2.9, 0.9), (2.9, 4.2), (6.2, 4.2)].map(flip));
+    let family = eframe::egui::FontFamily::Name(crate::i18n::FAMILY_SEMIBOLD.into());
+    painter.text(
+        c + Vec2::new(0.0, 0.9 * scale),
+        eframe::egui::Align2::CENTER_CENTER,
+        "5",
+        eframe::egui::FontId::new(8.6 * scale, family),
+        color,
+    );
+}
+
+/// Two chevrons running into a bar: the start of the video for -1 and its end for 1.
+/// Distinct from `skip`'s single filled triangle so timeline jumps and file switches read apart.
+pub fn to_edge(painter: &Painter, c: Pos2, way: f32, scale: f32, color: Color32) {
+    let g = Glyph {
+        painter,
+        c,
+        scale,
+        color,
+    };
+    let flip = |(x, y): (f32, f32)| (8.0 + (x - 8.0) * way, y);
+    g.open(&[(13.0, 3.2), (13.0, 12.8)].map(flip));
+    g.open(&[(6.8, 4.2), (10.6, 8.0), (6.8, 11.8)].map(flip));
+    g.open(&[(2.6, 4.2), (6.4, 8.0), (2.6, 11.8)].map(flip));
+}
+
+pub fn captions(painter: &Painter, c: Pos2, color: Color32) {
+    // A screen with two lines of text at the bottom.
+    let g = Glyph::big(painter, c, color);
+    g.closed_round(&[(1.9, 3.0), (14.1, 3.0), (14.1, 13.0), (1.9, 13.0)], 1.9);
+    g.open(&[(4.8, 7.1), (8.0, 7.1)]);
+    g.open(&[(10.4, 7.1), (11.2, 7.1)]);
+    g.open(&[(4.8, 10.1), (5.6, 10.1)]);
+    g.open(&[(8.0, 10.1), (11.2, 10.1)]);
+}
+
+pub fn playlist(painter: &Painter, c: Pos2, color: Color32) {
+    // Lines of a list, the last one next to a play mark.
+    let g = Glyph::big(painter, c, color);
+    g.open(&[(2.2, 3.6), (13.8, 3.6)]);
+    g.open(&[(2.2, 8.0), (7.6, 8.0)]);
+    g.open(&[(2.2, 12.4), (7.6, 12.4)]);
+    g.filled(&[(10.2, 7.3), (14.6, 10.2), (10.2, 13.1)], 0.6);
+}
+
+pub fn fullscreen(painter: &Painter, c: Pos2, color: Color32) {
+    corners(painter, c, 5.6, 2.5, color);
+}
+
+pub fn fullscreen_exit(painter: &Painter, c: Pos2, color: Color32) {
+    corners(painter, c, 2.3, 5.6, color);
+}
+
+/// Four corners that point out of the picture, or into it when `at` is smaller than `end`.
+fn corners(painter: &Painter, c: Pos2, at: f32, end: f32, color: Color32) {
+    let g = Glyph::big(painter, c, color);
+    for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+        let p = |dx: f32, dy: f32| (8.0 + dx * x, 8.0 + dy * y);
+        g.open(&[p(end, at), p(at, at), p(at, end)]);
+    }
+}
+
+pub fn more(painter: &Painter, c: Pos2, color: Color32) {
+    for x in [-6.3, 0.0, 6.3] {
+        painter.circle_filled(c + Vec2::new(x, 0.0), 1.9, color);
+    }
+}
+
+pub fn repeat(painter: &Painter, c: Pos2, color: Color32) {
+    let g = Glyph::tool(painter, c, color);
+    repeat_loop(&g);
+}
+
+pub fn repeat_one(painter: &Painter, c: Pos2, color: Color32) {
+    let g = Glyph::tool(painter, c, color);
+    repeat_loop(&g);
+    g.open(&[(7.2, 7.0), (8.2, 6.4), (8.2, 9.8)]);
+}
+
+/// Two arrows that chase each other round a box.
+fn repeat_loop(g: &Glyph) {
+    let bend = |p: &[(f32, f32)]| {
+        let corners: Vec<Pos2> = p.iter().map(|p| g.at(*p)).collect();
+        g.line(filleted_open_path(&corners, 2.4 * g.scale, 6));
+    };
+    bend(&[(2.4, 7.4), (2.4, 4.3), (13.2, 4.3)]);
+    bend(&[(13.6, 8.6), (13.6, 11.7), (2.8, 11.7)]);
+    g.open(&[(11.2, 1.9), (13.6, 4.3), (11.2, 6.7)]);
+    g.open(&[(4.8, 9.3), (2.4, 11.7), (4.8, 14.1)]);
+}
+
+pub fn shuffle(painter: &Painter, c: Pos2, color: Color32) {
+    // Two ways that cross.
+    let g = Glyph::tool(painter, c, color);
+    let bend = |p: &[(f32, f32)]| {
+        let corners: Vec<Pos2> = p.iter().map(|p| g.at(*p)).collect();
+        g.line(filleted_open_path(&corners, 1.6 * g.scale, 5));
+    };
+    bend(&[(2.0, 11.6), (4.9, 11.6), (10.1, 4.4), (13.4, 4.4)]);
+    bend(&[(2.0, 4.4), (4.9, 4.4), (6.3, 6.3)]);
+    bend(&[(8.7, 9.7), (10.1, 11.6), (13.4, 11.6)]);
+    g.open(&[(11.6, 2.2), (13.8, 4.4), (11.6, 6.6)]);
+    g.open(&[(11.6, 9.4), (13.8, 11.6), (11.6, 13.8)]);
+}
+
+pub fn note(painter: &Painter, c: Pos2, scale: f32, color: Color32) {
+    let g = Glyph {
+        painter,
+        c,
+        scale,
+        color,
+    };
+    g.ring((4.7, 12.0), 1.9);
+    g.ring((11.5, 10.8), 1.9);
+    // Without round ends: they would show inside the rings.
+    let stems = [(6.6, 12.0), (6.6, 3.9), (13.4, 2.6), (13.4, 10.8)].map(|p| g.at(p));
+    let path = filleted_open_path(&stems, 0.8 * scale, 4);
+    painter.add(Shape::line(path, Stroke::new(g.width(), color)));
+}
+
+/// Part of a ring that turns with `time`, for something that takes a moment.
+pub fn waiting(painter: &Painter, c: Pos2, radius: f32, time: f64, color: Color32) {
+    let turn = (time * 300.0 % 360.0) as f32;
+    let g = Glyph {
+        painter,
+        c,
+        scale: radius / 8.0,
+        color,
+    };
+    g.arc((8.0, 8.0), 8.0, turn, turn + 250.0);
 }

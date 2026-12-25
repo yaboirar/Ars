@@ -8,7 +8,7 @@ const WELCOME_LOGO_INK: Rect = Rect {
 };
 
 impl App {
-    pub(super) fn about_header(&mut self, ui: &mut Ui) {
+    pub(super) fn about_header(&self, ui: &mut Ui) {
         let p = self.palette();
         let compact = is_compact_ui(ui.ctx());
         let avail = ui.available_width();
@@ -134,8 +134,11 @@ impl App {
             let (hdr, _) = ui.allocate_exact_size(Vec2::new(width, 22.), Sense::hover());
             let icon_c = Pos2::new(hdr.left() + 9., hdr.center().y);
             match tool {
+                HomeTool::Player => icons::player_tool(ui.painter(), icon_c, p.accent_ink),
                 HomeTool::Rename => icons::rename_tool(ui.painter(), icon_c, p.accent_ink),
                 HomeTool::Remux => icons::remux_tool(ui.painter(), icon_c, p.accent_ink),
+                HomeTool::Compress => icons::compress_tool(ui.painter(), icon_c, p.accent_ink),
+                HomeTool::TrimJoin => icons::trim_tool(ui.painter(), icon_c, p.accent_ink),
                 HomeTool::Diagnose => icons::diagnose_tool(ui.painter(), icon_c, p.accent_ink),
                 HomeTool::Recover => icons::recover_tool(ui.painter(), icon_c, p.accent_ink),
                 HomeTool::Tracks => icons::tracks_tool(ui.painter(), icon_c, p.accent_ink),
@@ -1097,7 +1100,7 @@ impl App {
     /// The lines sink away, then the logo and the greeting drop into place on
     /// springs. Everything is sized from the page, so the composition takes up
     /// the same share of a small window and a full screen.
-    pub(super) fn welcome_ui(&mut self, ui: &mut Ui) {
+    pub(super) fn welcome_ui(&mut self, ui: &Ui) {
         use egui::emath::GuiRounding as _;
         // Title card timing, in seconds.
         const CARD_OUT: f32 = 3.4;
@@ -1754,7 +1757,7 @@ impl App {
         ui.add_space(6.);
         card(ui, p, |ui| {
             ui.spacing_mut().item_spacing.y = if compact { 6. } else { 8. };
-            let rules = engine::rules_from_find_replace(&self.settings.replace_rules);
+            let rules = &self.settings.replace_rules;
             if self
                 .format_cache
                 .as_ref()
@@ -1765,7 +1768,7 @@ impl App {
                 self.format_cache = Some((
                     self.format_draft.clone(),
                     self.settings.replace_rules.clone(),
-                    naming::Format::parse_with_rules(&self.format_draft, &rules),
+                    naming::Format::parse_with_rules(&self.format_draft, rules),
                 ));
             }
             let (episode_valid, episode_preview, episode_error) =
@@ -1803,7 +1806,7 @@ impl App {
                 self.movie_format_cache = Some((
                     self.movie_format_draft.clone(),
                     self.settings.replace_rules.clone(),
-                    naming::MovieFormat::parse_with_rules(&self.movie_format_draft, &rules),
+                    naming::MovieFormat::parse_with_rules(&self.movie_format_draft, rules),
                 ));
             }
             let (movie_valid, movie_preview, movie_error) =
@@ -2178,7 +2181,7 @@ impl App {
             {
                 self.settings
                     .replace_rules
-                    .push(engine::FindReplaceRule::default());
+                    .push(naming::ReplaceRule::default());
             }
         }
         ui.add_space(4.);
@@ -2452,13 +2455,13 @@ impl App {
         }
     }
     fn resize(&self, ctx: &Context) {
-        if ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
+        if ctx.input(|i| i.viewport().maximized.unwrap_or(false)) || self.player_is_fullscreen() {
             return;
         }
         let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
             return;
         };
-        let r = ctx.input(|i| i.content_rect());
+        let r = ctx.input(eframe::egui::InputState::content_rect);
         // Caption buttons own these pixels, including the very top/right edge.
         if pos.y < r.top() + 34. && pos.x >= r.right() - 132. {
             return;
@@ -2491,7 +2494,210 @@ impl App {
             }
         }
     }
+    fn smoke_new_tools_tick(&mut self, ctx: &Context) -> bool {
+        if std::env::var_os("ARS_SMOKE_NEW_TOOLS").is_none() {
+            return false;
+        }
+        let Some(smoke) = &mut self.smoke else {
+            return false;
+        };
+        let dir = smoke.dir.clone();
+        for event in ctx.input(|i| i.events.clone()) {
+            if let egui::Event::Screenshot { image, .. } = event {
+                let name = match smoke.snapshots {
+                    0 => "trim_keep.png",
+                    1 => "trim_cutout.png",
+                    2 => "trim_join.png",
+                    3 => "trim_min.png",
+                    4 => "trim_light.png",
+                    5 => "compress.png",
+                    6 => "trim_zoom.png",
+                    _ => "trim_zoom_min.png",
+                };
+                let bytes: Vec<u8> = image
+                    .pixels
+                    .iter()
+                    .flat_map(eframe::egui::Color32::to_array)
+                    .collect();
+                let _ = image::save_buffer(
+                    dir.join(name),
+                    &bytes,
+                    image.size[0] as u32,
+                    image.size[1] as u32,
+                    image::ColorType::Rgba8,
+                );
+                smoke.snapshots += 1;
+            }
+        }
+        if smoke.last.elapsed() < Duration::from_millis(650) {
+            ctx.request_repaint_after(Duration::from_millis(120));
+            return true;
+        }
+        let stage = smoke.stage;
+        if stage == 1
+            && (self.media.is_busy() || self.media.trim_items.iter().any(|i| i.probe.is_none()))
+        {
+            ctx.request_repaint_after(Duration::from_millis(120));
+            return true;
+        }
+        if stage == 2 {
+            // Wait briefly for timeline frames + exact preview frame to load.
+            let ready = self.media.trim_items.first().is_some_and(|i| {
+                let p = &i.path;
+                self.media
+                    .timeline_textures(p)
+                    .is_some_and(|fs| fs.iter().all(Option::is_some))
+                    && self
+                        .media
+                        .scrub_frame
+                        .as_ref()
+                        .is_some_and(|(sp, ..)| sp == p)
+            });
+            if !ready && smoke.last.elapsed() < Duration::from_secs(6) {
+                ctx.request_repaint_after(Duration::from_millis(150));
+                return true;
+            }
+        }
+        if stage == 6
+            && (self.media.is_busy() || self.media.trim_items.iter().any(|i| i.probe.is_none()))
+        {
+            ctx.request_repaint_after(Duration::from_millis(120));
+            return true;
+        }
+        if matches!(stage, 15 | 17) {
+            let clip = dir.join("clip_a.mp4");
+            let probe = self.media.trim_items.first().and_then(|i| i.probe.as_ref());
+            let dur = probe.and_then(|p| p.duration_secs).unwrap_or(10.);
+            let view = self.media.trim_view;
+            let ffmpeg = self.media.ffmpeg_paths.as_ref();
+            self.media.zoom_tiles.request(&clip, view, dur, ffmpeg, ctx);
+            if !self.media.zoom_tiles.ready(view, dur)
+                && smoke.last.elapsed() < Duration::from_secs(10)
+            {
+                ctx.request_repaint_after(Duration::from_millis(120));
+                return true;
+            }
+        }
+        smoke.last = Instant::now();
+        match stage {
+            0 => {
+                self.settings.language = "en".into();
+                crate::i18n::configure(ctx, "en");
+                self.settings.dark_mode = true;
+                self.theme(ctx);
+                self.home_tool = HomeTool::TrimJoin;
+                self.navigate(Page::Home, ctx);
+                self.media.ensure_ffmpeg_checked(&self.data);
+                self.load_files_for_trim(vec![dir.join("clip_a.mp4")], ctx);
+            }
+            1 => {
+                if let Some(it) = self.media.trim_items.get_mut(0) {
+                    it.start_secs = 2.0;
+                    it.end_secs = 7.5;
+                }
+                self.media.trim_selected = Some(0);
+                self.media.sync_trim_inputs_for_selected();
+                self.media.trim_playhead_secs = 4.2;
+                if let Some(it) = self.media.trim_items.first() {
+                    let p = it.path.clone();
+                    let dur = it
+                        .probe
+                        .as_ref()
+                        .and_then(|pr| pr.duration_secs)
+                        .unwrap_or(10.);
+                    self.media.request_timeline_frames(&p, dur, true, ctx);
+                    self.media.request_scrub_frame(&p, 4.2, true, true, ctx);
+                }
+            }
+            2 => ctx.send_viewport_cmd(ViewportCommand::Screenshot(egui::UserData::default())),
+            3 => {
+                self.media.trim_mode = media::trim::CutMode::CutOut;
+            }
+            4 => ctx.send_viewport_cmd(ViewportCommand::Screenshot(egui::UserData::default())),
+            5 => {
+                self.media.trim_mode = media::trim::CutMode::Keep;
+                self.load_files_for_trim(vec![dir.join("clip_b.mp4")], ctx);
+                self.media.trim_join_tab = true;
+                self.media.request_thumbs_batch(
+                    vec![
+                        (dir.join("clip_a.mp4"), Some(10.0)),
+                        (dir.join("clip_b.mp4"), Some(4.0)),
+                    ],
+                    true,
+                    ctx,
+                );
+            }
+            6 => ctx.send_viewport_cmd(ViewportCommand::Screenshot(egui::UserData::default())),
+            7 => {
+                self.media.trim_join_tab = false;
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(640., 460.)));
+            }
+            8 => ctx.send_viewport_cmd(ViewportCommand::Screenshot(egui::UserData::default())),
+            9 => {
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(1080., 740.)));
+                self.settings.dark_mode = false;
+                self.theme(ctx);
+            }
+            10 => ctx.send_viewport_cmd(ViewportCommand::Screenshot(egui::UserData::default())),
+            11 => {
+                self.home_tool = HomeTool::Compress;
+                self.media.compress_preset = media::compress::CompressPreset::TargetSize;
+                self.media.compress_target_text = "100 KB".into();
+                self.load_files_for_compress(vec![dir.join("clip_a.mp4")], ctx);
+            }
+            12 => {
+                if self.media.is_busy() {
+                    ctx.request_repaint_after(Duration::from_millis(120));
+                    return true;
+                }
+                self.media.recompute_compress_plans();
+                self.media.compress_selected = Some(0);
+            }
+            13 => ctx.send_viewport_cmd(ViewportCommand::Screenshot(egui::UserData::default())),
+            14 => {
+                self.home_tool = HomeTool::TrimJoin;
+                self.settings.dark_mode = true;
+                self.theme(ctx);
+                self.media.trim_selected = Some(0);
+                self.media.sync_trim_inputs_for_selected();
+                let item = self.media.trim_items.first();
+                if let Some(dur) = item.and_then(|i| i.probe.as_ref()?.duration_secs) {
+                    // Close in on the start of the kept part.
+                    self.media
+                        .trim_view
+                        .zoom((dur / 12.).max(1.5), 2.0 / dur, dur);
+                }
+            }
+            15 => ctx.send_viewport_cmd(ViewportCommand::Screenshot(egui::UserData::default())),
+            16 => {
+                self.settings.language = "de".into();
+                crate::i18n::configure(ctx, "de");
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(480., 360.)));
+            }
+            17 => ctx.send_viewport_cmd(ViewportCommand::Screenshot(egui::UserData::default())),
+            18 => {
+                if smoke.snapshots < 8 && smoke.last.elapsed() < Duration::from_secs(3) {
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                    return true;
+                }
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return true;
+            }
+            _ => {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return true;
+            }
+        }
+        if let Some(s) = &mut self.smoke {
+            s.stage += 1;
+        }
+        ctx.request_repaint_after(Duration::from_millis(120));
+        true
+    }
     fn smoke_tick(&mut self, ctx: &Context) {
+        if self.smoke_new_tools_tick(ctx) || self.smoke_player_tick(ctx) {
+            return;
+        }
         let Some(smoke) = &mut self.smoke else { return };
         let dir = smoke.dir.clone();
         for event in ctx.input(|i| i.events.clone()) {
@@ -2506,7 +2712,11 @@ impl App {
                     6 => "filters.png",
                     _ => "episode-marker.png",
                 };
-                let bytes: Vec<u8> = image.pixels.iter().flat_map(|p| p.to_array()).collect();
+                let bytes: Vec<u8> = image
+                    .pixels
+                    .iter()
+                    .flat_map(eframe::egui::Color32::to_array)
+                    .collect();
                 let _ = image::save_buffer(
                     dir.join(name),
                     &bytes,
@@ -2698,12 +2908,16 @@ impl App {
             self.navigate(Page::Home, ctx);
             match self.home_tool {
                 HomeTool::Remux => self.load_files_for_remux(dropped, ctx),
+                HomeTool::Compress => self.load_files_for_compress(dropped, ctx),
+                HomeTool::TrimJoin => self.load_files_for_trim(dropped, ctx),
                 HomeTool::Diagnose => self.load_files_for_diagnose(dropped, ctx),
                 HomeTool::Recover => self.load_files_for_recover(dropped, ctx),
                 HomeTool::Tracks => self.load_files_for_tracks(dropped, ctx),
                 HomeTool::Rename => self.load_files_for_rename(dropped, ctx),
+                HomeTool::Player => self.play_files(dropped, ctx),
             }
         }
+        self.player_tick(ctx);
         let editing_name =
             ctx.memory(|m| m.has_focus(Id::new("folder")) || m.has_focus(Id::new("series")));
         if self.page == Page::Home
@@ -2729,15 +2943,33 @@ impl App {
         let nav_h = if compact { 34_f32 } else { 38_f32 };
         let footer_h = if compact { 42_f32 } else { 50_f32 };
         let min_bar_h = if compact { 32. } else { 36. };
+        if self.player_shows_picture() {
+            self.player_picture_window(ctx);
+        } else {
+            self.window(ctx, nav_h, footer_h, min_bar_h, p);
+        }
+        self.resize(ctx);
+        self.episode_marker_dialog(ctx);
+        self.episode_title_modal(ctx);
+        self.smoke_tick(ctx);
+        if let Some(start) = measured {
+            self.ui_micros += start.elapsed().as_micros();
+        }
+    }
+
+    fn title_bar(&mut self, ctx: &Context, height: f32, p: Palette) {
         egui::TopBottomPanel::top("navigation")
-            .exact_height(nav_h.max(min_bar_h / ctx.zoom_factor()))
+            .exact_height(height)
             .show_separator_line(false)
             .frame(egui::Frame::NONE.fill(p.title_bar))
             .show(ctx, |ui| self.nav(ui));
+    }
+
+    fn side_panel(&mut self, ctx: &Context, p: Palette) {
         let content_w = ctx.input(|i| i.content_rect().width());
         let sidebar_w = if content_w < 640. || self.settings.sidebar_collapsed {
             52.
-        } else if compact {
+        } else if is_compact_ui(ctx) {
             164.
         } else {
             196.
@@ -2748,6 +2980,21 @@ impl App {
             .show_separator_line(false)
             .frame(egui::Frame::NONE.fill(p.title_bar))
             .show(ctx, |ui| self.sidebar(ui));
+    }
+
+    /// The picture lies below the interface, so this page has no background of its own.
+    fn player_picture_window(&mut self, ctx: &Context) {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| self.player_ui(ui));
+    }
+
+    fn window(&mut self, ctx: &Context, nav_h: f32, footer_h: f32, min_bar_h: f32, p: Palette) {
+        let compact = is_compact_ui(ctx);
+        self.title_bar(ctx, nav_h.max(min_bar_h / ctx.zoom_factor()), p);
+        if !self.on_player_page() {
+            self.side_panel(ctx, p);
+        }
         if (self.page == Page::Home && self.home_tool == HomeTool::Rename)
             || self.page == Page::About
         {
@@ -2798,7 +3045,8 @@ impl App {
                         .layout(Layout::top_down(egui::Align::Min)),
                 );
                 child.set_clip_rect(ui.clip_rect());
-                if self.busy {
+                let on_player = self.page == Page::Home && self.home_tool == HomeTool::Player;
+                if self.busy && !on_player {
                     child.disable();
                 }
                 if (self.page == Page::Home && self.home_tool == HomeTool::Rename)
@@ -2807,14 +3055,17 @@ impl App {
                     self.rename_subbar(&mut child);
                 }
                 if self.page == Page::Welcome {
-                    self.welcome_ui(&mut child);
+                    self.welcome_ui(&child);
                 } else if self.page == Page::Home {
                     match self.home_tool {
                         HomeTool::Rename => self.home(&mut child),
                         HomeTool::Remux => self.remux_ui(&mut child),
+                        HomeTool::Compress => self.compress_ui(&mut child),
+                        HomeTool::TrimJoin => self.trim_join_ui(&mut child),
                         HomeTool::Diagnose => self.diagnose_ui(&mut child),
                         HomeTool::Recover => self.recover_ui(&mut child),
                         HomeTool::Tracks => self.tracks_ui(&mut child),
+                        HomeTool::Player => self.player_ui(&mut child),
                     }
                 } else {
                     let own_layout = matches!(self.page, Page::Configuration | Page::Settings);
@@ -2871,13 +3122,6 @@ impl App {
                         });
                 }
             });
-        self.resize(ctx);
-        self.episode_marker_dialog(ctx);
-        self.episode_title_modal(ctx);
-        self.smoke_tick(ctx);
-        if let Some(start) = measured {
-            self.ui_micros += start.elapsed().as_micros();
-        }
     }
 }
 impl eframe::App for App {
@@ -3228,7 +3472,7 @@ fn system_row(
 }
 
 /// A small picture of the app in dark or light. Returns true when it was picked.
-fn theme_card(ui: &mut Ui, card: Rect, dark: bool, dark_now: bool, p: Palette) -> bool {
+fn theme_card(ui: &Ui, card: Rect, dark: bool, dark_now: bool, p: Palette) -> bool {
     let (page, side, ink) = if dark {
         (
             Color32::from_gray(20),

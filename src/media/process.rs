@@ -15,8 +15,6 @@ const MAX_STDOUT_BYTES: usize = 16 * 1024 * 1024;
 #[derive(Debug)]
 pub struct ProcessOutput {
     pub success: bool,
-    #[allow(dead_code)]
-    pub exit_code: Option<i32>,
     pub stdout_lines: Vec<String>,
     pub stderr: String,
 }
@@ -349,7 +347,6 @@ pub fn run_command_cancelable_ex(
     let st = status.map_err(|e| ProcessError::Io(e.to_string()))?;
     Ok(ProcessOutput {
         success: st.success(),
-        exit_code: st.code(),
         stdout_lines,
         stderr: stderr_str,
     })

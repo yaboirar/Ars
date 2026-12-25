@@ -1,8 +1,13 @@
 use super::compat::{container_for_ext, is_mp4_family};
-use super::ffmpeg::{FfmpegBackend, ProgressReader, ffmpeg_file_arg, job_failed, map_proc_err};
-use super::fs_safe;
+use super::ffmpeg::{
+    FfmpegBackend, ProgressReader, base_args, ffmpeg_file_arg, job_failed, map_proc_err, push,
+    push_input,
+};
+use super::fs_safe::{self, TempFileGuard};
 use super::process::run_command_cancelable;
-use super::{JobProgress, MediaError, MediaProbe, StreamKind, TargetContainer, language_display};
+use super::{
+    JobProgress, MediaError, MediaProbe, SavedFile, StreamKind, TargetContainer, language_display,
+};
 use crate::engine;
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -61,15 +66,6 @@ pub struct TrackEditPlan {
     pub remove_chapters: bool,
     pub replace_original: bool,
     pub expected_duration_secs: Option<f64>,
-}
-
-#[derive(Clone, Debug)]
-pub struct TrackOutcome {
-    pub output_path: PathBuf,
-    #[allow(dead_code)]
-    pub output_size_bytes: u64,
-    pub original_trashed: bool,
-    pub trash_warning: Option<String>,
 }
 
 pub const COMMON_LANGUAGES: [(&str, &str); 13] = [
@@ -491,14 +487,8 @@ pub fn apply_tracks(
     plan: &TrackEditPlan,
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(JobProgress),
-) -> Result<TrackOutcome, MediaError> {
-    let parent = plan
-        .source
-        .parent()
-        .ok_or_else(|| MediaError::Failed("Invalid source path.".into()))?;
-    let source_size = std::fs::symlink_metadata(engine::extended_path(&plan.source))
-        .map_err(|e| MediaError::Failed(e.to_string()))?
-        .len();
+) -> Result<SavedFile, MediaError> {
+    let (parent, source_size) = fs_safe::folder_and_size(&plan.source)?;
     fs_safe::check_free_space(parent, fs_safe::required_space_for(source_size))
         .map_err(MediaError::Failed)?;
 
@@ -511,8 +501,7 @@ pub fn apply_tracks(
         )));
     }
     let source_probe = backend.probe_with_cancel(&plan.source, cancel)?;
-    let temp =
-        fs_safe::create_sibling_temp_path(parent, container.ext()).map_err(MediaError::Failed)?;
+    let temp = TempFileGuard::new(parent, container.ext())?;
     // Keep the old name only when the new file really is that type.
     let final_output = if plan.replace_original && keeps_name {
         plan.source.clone()
@@ -528,32 +517,16 @@ pub fn apply_tracks(
         .filter(|t| t.keep && !(mp4_family && is_bitmap_subtitle(&t.codec)))
         .collect();
 
-    let mut args = vec![
-        OsString::from("-nostdin"),
-        OsString::from("-y"),
-        OsString::from("-xerror"),
-        OsString::from("-v"),
-        OsString::from("error"),
-        OsString::from("-progress"),
-        OsString::from("pipe:1"),
-        OsString::from("-stats_period"),
-        OsString::from("0.2"),
-        // AVI, MPG and VOB leave out some timestamps that MKV insists on.
-        OsString::from("-fflags"),
-        OsString::from("+genpts"),
-    ];
-    super::ffmpeg::push_input_whitelists(&mut args);
-    args.push(OsString::from("-i"));
-    args.push(ffmpeg_file_arg(&plan.source));
+    let mut args = base_args();
+    // AVI, MPG and VOB leave out some timestamps that MKV insists on.
+    push(&mut args, &["-xerror", "-fflags", "+genpts"]);
+    push_input(&mut args, &[], "", &plan.source);
 
     let mut next_input: usize = 1;
     let shift_secs = (plan.subtitle_shift_ms as f64) / 1000.0;
     let sub_src_input = if plan.subtitle_shift_ms != 0 && !kept_subs.is_empty() {
-        args.push(OsString::from("-itsoffset"));
-        args.push(OsString::from(format!("{shift_secs:.3}")));
-        super::ffmpeg::push_input_whitelists(&mut args);
-        args.push(OsString::from("-i"));
-        args.push(ffmpeg_file_arg(&plan.source));
+        push(&mut args, &["-itsoffset", &format!("{shift_secs:.3}")]);
+        push_input(&mut args, &[], "", &plan.source);
         let idx = next_input;
         next_input += 1;
         idx
@@ -564,29 +537,24 @@ pub fn apply_tracks(
     let mut ext_inputs = Vec::with_capacity(plan.external_subs.len());
     for ext_sub in &plan.external_subs {
         if plan.subtitle_shift_ms != 0 {
-            args.push(OsString::from("-itsoffset"));
-            args.push(OsString::from(format!("{shift_secs:.3}")));
+            push(&mut args, &["-itsoffset", &format!("{shift_secs:.3}")]);
         }
-        super::ffmpeg::push_input_whitelists(&mut args);
-        args.push(OsString::from("-i"));
-        args.push(ffmpeg_file_arg(&ext_sub.path));
+        push_input(&mut args, &[], "", &ext_sub.path);
         ext_inputs.push(next_input);
         next_input += 1;
     }
 
     // Map video streams untouched.
-    args.push(OsString::from("-map"));
-    args.push(OsString::from("0:v?"));
+    push(&mut args, &["-map", "0:v?"]);
 
     // Map kept audio streams in the user's chosen order.
     for a in &kept_audio {
-        args.push(OsString::from("-map"));
-        args.push(OsString::from(format!("0:{}", a.stream_index)));
+        push(&mut args, &["-map", &format!("0:{}", a.stream_index)]);
     }
 
     // Map kept embedded subtitles in the user's chosen order.
     for s in &kept_subs {
-        args.push(OsString::from("-map"));
+        push(&mut args, &["-map"]);
         args.push(OsString::from(format!(
             "{sub_src_input}:{}",
             s.stream_index
@@ -595,39 +563,31 @@ pub fn apply_tracks(
 
     // Map added external subtitle files.
     for inp in &ext_inputs {
-        args.push(OsString::from("-map"));
-        args.push(OsString::from(format!("{inp}:0")));
+        push(&mut args, &["-map", &format!("{inp}:0")]);
     }
 
     // Preserve attachments (fonts) inside MKV so styled subtitles keep rendering.
     if container == TargetContainer::Mkv {
-        args.push(OsString::from("-map"));
-        args.push(OsString::from("0:t?"));
+        push(&mut args, &["-map", "0:t?"]);
     }
 
     if plan.remove_tags {
-        args.push(OsString::from("-map_metadata"));
-        args.push(OsString::from("-1"));
+        push(&mut args, &["-map_metadata", "-1"]);
     }
     if plan.remove_tags || plan.remove_chapters {
         let chapters = if plan.remove_chapters { "-1" } else { "0" };
-        args.push(OsString::from("-map_chapters"));
-        args.push(OsString::from(chapters));
+        push(&mut args, &["-map_chapters", chapters]);
     }
 
     // Zero video & audio re-encoding.
-    args.push(OsString::from("-c:v"));
-    args.push(OsString::from("copy"));
-    args.push(OsString::from("-c:a"));
-    args.push(OsString::from("copy"));
+    push(&mut args, &["-c:v", "copy", "-c:a", "copy"]);
     if container == TargetContainer::Mkv {
-        args.push(OsString::from("-c:t"));
-        args.push(OsString::from("copy"));
+        push(&mut args, &["-c:t", "copy"]);
     }
 
     for (i, s) in kept_subs.iter().enumerate() {
         let codec = s.codec.to_ascii_lowercase();
-        args.push(OsString::from(format!("-c:s:{i}")));
+        push(&mut args, &[&format!("-c:s:{i}")]);
         args.push(OsString::from(subtitle_codec(
             container,
             &codec,
@@ -642,7 +602,7 @@ pub fn apply_tracks(
             .and_then(|e| e.to_str())
             .map(str::to_ascii_lowercase)
             .unwrap_or_default();
-        args.push(OsString::from(format!("-c:s:{i}")));
+        push(&mut args, &[&format!("-c:s:{i}")]);
         args.push(OsString::from(subtitle_codec(
             container,
             &ext,
@@ -651,58 +611,59 @@ pub fn apply_tracks(
     }
 
     if plan.subtitle_shift_ms < 0 && kept_subs.len() + plan.external_subs.len() > 0 {
-        args.push(OsString::from("-bsf:s"));
-        args.push(OsString::from(DROP_EARLY_LINES));
+        push(&mut args, &["-bsf:s", DROP_EARLY_LINES]);
     }
 
     // Explicit audio dispositions & optional tag cleanup.
     for (i, a) in kept_audio.iter().enumerate() {
-        args.push(OsString::from(format!("-disposition:a:{i}")));
+        push(&mut args, &[&format!("-disposition:a:{i}")]);
         args.push(OsString::from(disposition_flag(a.is_default, a.is_forced)));
         if plan.remove_tags {
-            args.push(OsString::from(format!("-metadata:s:a:{i}")));
-            args.push(OsString::from("title="));
+            push(&mut args, &[&format!("-metadata:s:a:{i}"), "title="]);
             if let Some(lang) = a.language.as_deref().and_then(sanitize_language_tag) {
-                args.push(OsString::from(format!("-metadata:s:a:{i}")));
-                args.push(OsString::from(format!("language={lang}")));
+                push(
+                    &mut args,
+                    &[&format!("-metadata:s:a:{i}"), &format!("language={lang}")],
+                );
             }
         }
     }
 
     // Explicit subtitle dispositions & metadata.
     for (i, s) in kept_subs.iter().enumerate() {
-        args.push(OsString::from(format!("-disposition:s:{i}")));
+        push(&mut args, &[&format!("-disposition:s:{i}")]);
         args.push(OsString::from(disposition_flag(s.is_default, s.is_forced)));
         if plan.remove_tags {
-            args.push(OsString::from(format!("-metadata:s:s:{i}")));
-            args.push(OsString::from("title="));
+            push(&mut args, &[&format!("-metadata:s:s:{i}"), "title="]);
             if let Some(lang) = s.language.as_deref().and_then(sanitize_language_tag) {
-                args.push(OsString::from(format!("-metadata:s:s:{i}")));
-                args.push(OsString::from(format!("language={lang}")));
+                push(
+                    &mut args,
+                    &[&format!("-metadata:s:s:{i}"), &format!("language={lang}")],
+                );
             }
         }
     }
     for (j, ext_sub) in plan.external_subs.iter().enumerate() {
         let i = kept_subs.len() + j;
-        args.push(OsString::from(format!("-disposition:s:{i}")));
+        push(&mut args, &[&format!("-disposition:s:{i}")]);
         args.push(OsString::from(disposition_flag(ext_sub.is_default, false)));
         if let Some(lang) = ext_sub.language.as_deref().and_then(sanitize_language_tag) {
-            args.push(OsString::from(format!("-metadata:s:s:{i}")));
-            args.push(OsString::from(format!("language={lang}")));
+            push(
+                &mut args,
+                &[&format!("-metadata:s:s:{i}"), &format!("language={lang}")],
+            );
         }
     }
 
     if mp4_family {
-        args.push(OsString::from("-movflags"));
-        args.push(OsString::from("+faststart"));
+        push(&mut args, &["-movflags", "+faststart"]);
         if kept_audio.iter().any(|a| {
             matches!(
                 a.codec.to_ascii_lowercase().as_str(),
                 "flac" | "opus" | "truehd"
             )
         }) {
-            args.push(OsString::from("-strict"));
-            args.push(OsString::from("-2"));
+            push(&mut args, &["-strict", "-2"]);
         }
     }
 
@@ -728,7 +689,7 @@ pub fn apply_tracks(
         }
         full.push(OsString::from("-f"));
         full.push(OsString::from(container.ffmpeg_muxer()));
-        full.push(ffmpeg_file_arg(&temp));
+        full.push(ffmpeg_file_arg(&temp.0));
         full
     };
 
@@ -762,13 +723,11 @@ pub fn apply_tracks(
             }
             Ok(out) => break out,
             Err(e) => {
-                let _ = std::fs::remove_file(engine::extended_path(&temp));
                 return Err(map_proc_err(e));
             }
         }
     };
     if !out.success {
-        let _ = std::fs::remove_file(engine::extended_path(&temp));
         return Err(job_failed(&out.stderr));
     }
 
@@ -779,7 +738,6 @@ pub fn apply_tracks(
     });
 
     if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-        let _ = std::fs::remove_file(engine::extended_path(&temp));
         return Err(MediaError::Canceled);
     }
     let source_video = || {
@@ -796,26 +754,14 @@ pub fn apply_tracks(
         raw_video_ok: source_video().any(|s| s.codec == "rawvideo"),
         min_size_if_no_duration: None,
     };
-    let mut out_size = 0u64;
-    let (output_path, original_trashed, trash_warning) = fs_safe::finalize_media_output_cancelable(
-        &temp,
+    let saved = fs_safe::place(
+        &temp.0,
         &plan.source,
         &final_output,
         plan.replace_original,
         cancel,
-        |p| {
-            let probed = backend.verify_output(p, &expected_out, cancel)?;
-            out_size = probed.size_bytes;
-            Ok(())
-        },
-    )
-    .map_err(|e| {
-        if e == "Canceled." {
-            MediaError::Canceled
-        } else {
-            MediaError::Failed(e)
-        }
-    })?;
+        |p| backend.verify_output(p, &expected_out, cancel).map(|_| ()),
+    )?;
 
     // Say what was left out instead of dropping it silently.
     let skipped_bitmap = plan
@@ -830,14 +776,12 @@ pub fn apply_tracks(
     if !data_tracks.is_empty() && !with_data {
         notes.push("Extra camera data was left out. This format cannot store it.");
     }
-    notes.extend(trash_warning.as_deref());
+    notes.extend(saved.trash_warning.as_deref());
     let trash_warning = notes.first().map(|note| (*note).to_owned());
 
-    Ok(TrackOutcome {
-        output_path,
-        output_size_bytes: out_size,
-        original_trashed,
+    Ok(SavedFile {
         trash_warning,
+        ..saved
     })
 }
 
@@ -850,7 +794,6 @@ fn extracted_ext(codec: &str, strip_styling: bool) -> (&'static str, &'static st
         "ass" | "ssa" => ("ass", "copy"),
         "webvtt" | "vtt" => ("vtt", "copy"),
         "subrip" | "srt" => ("srt", "copy"),
-        "mov_text" | "text" => ("srt", "srt"),
         "hdmv_pgs_subtitle" | "pgssub" => ("sup", "copy"),
         "dvd_subtitle" | "dvdsub" | "vobsub" => ("mkv", "copy"),
         _ => ("srt", "srt"),
@@ -912,10 +855,12 @@ pub fn extract_subtitles(
             .language
             .as_deref()
             .and_then(sanitize_language_tag)
-            .map(|l| format!("{l}_{}", idx + 1))
-            .unwrap_or_else(|| format!("track{}", idx + 1));
+            .map_or_else(
+                || format!("track{}", idx + 1),
+                |l| format!("{l}_{}", idx + 1),
+            );
         let dest = non_colliding_sub_path(parent, &stem, &tag, ext).map_err(MediaError::Failed)?;
-        let temp = fs_safe::create_sibling_temp_path(parent, ext).map_err(MediaError::Failed)?;
+        let temp = TempFileGuard::new(parent, ext)?;
 
         on_progress(JobProgress {
             fraction: Some(pos as f32 / targets.len() as f32),
@@ -923,51 +868,39 @@ pub fn extract_subtitles(
             status: "Extracting…".into(),
         });
 
-        let mut args = vec![
-            OsString::from("-nostdin"),
-            OsString::from("-y"),
-            OsString::from("-v"),
-            OsString::from("error"),
-        ];
+        let mut args = Vec::new();
+        push(&mut args, &["-nostdin", "-y", "-v", "error"]);
         if shift_ms != 0 {
-            args.push(OsString::from("-itsoffset"));
-            args.push(OsString::from(format!("{shift_secs:.3}")));
+            push(&mut args, &["-itsoffset", &format!("{shift_secs:.3}")]);
         }
-        super::ffmpeg::push_input_whitelists(&mut args);
-        args.push(OsString::from("-i"));
-        args.push(ffmpeg_file_arg(source));
-        args.push(OsString::from("-map"));
-        args.push(OsString::from(format!("0:{}", entry.stream_index)));
-        args.push(OsString::from("-c:s"));
-        args.push(OsString::from(sub_codec));
+        push_input(&mut args, &[], "", source);
+        push(
+            &mut args,
+            &[
+                "-map",
+                &format!("0:{}", entry.stream_index),
+                "-c:s",
+                sub_codec,
+            ],
+        );
         if shift_ms < 0 {
-            args.push(OsString::from("-bsf:s"));
-            args.push(OsString::from(DROP_EARLY_LINES));
+            push(&mut args, &["-bsf:s", DROP_EARLY_LINES]);
         }
-        args.push(ffmpeg_file_arg(&temp));
+        args.push(ffmpeg_file_arg(&temp.0));
 
-        let out =
-            run_command_cancelable(&backend.paths.ffmpeg, &args, cancel, None).map_err(|e| {
-                let _ = std::fs::remove_file(engine::extended_path(&temp));
-                map_proc_err(e)
-            })?;
+        let out = run_command_cancelable(&backend.paths.ffmpeg, &args, cancel, None)
+            .map_err(map_proc_err)?;
         if !out.success {
-            let _ = std::fs::remove_file(engine::extended_path(&temp));
             return Err(job_failed(&out.stderr));
         }
-        let ok_non_empty = std::fs::symlink_metadata(engine::extended_path(&temp))
-            .map(|m| m.len() > 0)
-            .unwrap_or(false);
+        let ok_non_empty =
+            std::fs::symlink_metadata(engine::extended_path(&temp.0)).is_ok_and(|m| m.len() > 0);
         if !ok_non_empty {
-            let _ = std::fs::remove_file(engine::extended_path(&temp));
             return Err(MediaError::Failed(
                 "Extracted subtitle file is empty.".into(),
             ));
         }
-        engine::move_no_replace(&temp, &dest).map_err(|e| {
-            let _ = std::fs::remove_file(engine::extended_path(&temp));
-            MediaError::Failed(e.to_string())
-        })?;
+        engine::move_no_replace(&temp.0, &dest).map_err(|e| MediaError::Failed(e.to_string()))?;
         saved.push(dest);
     }
 
@@ -1091,7 +1024,7 @@ mod tests {
         let outcome = apply_tracks(
             &backend,
             &TrackEditPlan {
-                source: src.clone(),
+                source: src,
                 audio,
                 subtitles: subs,
                 external_subs: Vec::new(),
@@ -1324,7 +1257,7 @@ mod tests {
         let outcome = apply_tracks(
             &backend,
             &TrackEditPlan {
-                source: src.clone(),
+                source: src,
                 audio,
                 subtitles: subs,
                 external_subs: ext,

@@ -1,5 +1,6 @@
 //! Compile the user's episode or movie format once, then reuse it for each file.
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use std::fmt::Write;
 use std::sync::LazyLock;
 
@@ -24,16 +25,15 @@ pub const MOVIE_PRESETS: &[(&str, &str)] = &[
 /// A made-up file name in the given style, for the list of styles.
 pub fn style_example(format: &str, movie: bool, name: &str, title: &str) -> String {
     let original = format!("{name} - 02");
-    let rules = StyleRules::default();
     let stem = if movie {
-        MovieFormat::parse_with_rules(format, &rules)
+        MovieFormat::parse_with_rules(format, &[])
             .map(|f| f.render_with_meta(name, &original, &MediaMeta::sample_movie()))
     } else {
         let meta = MediaMeta {
             group: "Group".into(),
             ..MediaMeta::sample_episode()
         };
-        Format::parse_with_rules(format, &rules)
+        Format::parse_with_rules(format, &[])
             .map(|f| f.render_with_meta(name, title, &original, 1, 2, &meta))
     };
     stem.map_or_else(|_| String::new(), |stem| format!("{stem}.mkv"))
@@ -436,9 +436,8 @@ impl MetaField {
             Self::Quality => r"(?:2160p|4K|1080p|720p|576p|480p)",
             Self::Source => r"(?:BluRay|BDRip|BRRip|REMUX|WEB-DL|WEBRip|HDTV|DVDRip|DVD)",
             Self::Codec => r"(?:AV1|HEVC|x265|H265|x264|H264|VP9|XviD|10bit)",
-            Self::Edition => r"[^\[\]\(\)]+?",
+            Self::Edition | Self::Group => r"[^\[\]\(\)]+?",
             Self::Part => r"(?:Part|CD|Disc)\s*\d{1,2}",
-            Self::Group => r"[^\[\]\(\)]+?",
         }
     }
 }
@@ -542,243 +541,64 @@ fn consume_literal<'a>(
     Ok((&remaining[..end], &remaining[end..]))
 }
 
-#[allow(dead_code)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TagSource {
-    Show,
-    Season,
-    Episode,
-    Title,
-    Year,
-    Quality,
-    Source,
-    Codec,
-    Edition,
-    Part,
-    Group,
-    Counter,
-    Original,
-    Regex,
-}
-
-#[allow(dead_code)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TextCase {
-    Upper,
-    Lower,
-    Title,
-}
-
-#[allow(dead_code)]
-#[derive(Clone, Debug)]
-pub struct CustomTag {
-    pub tag: String,
-    pub description: String,
-    pub source: TagSource,
-    pub regex: Option<Regex>,
-    pub group: usize,
-    pub pad: Option<u8>,
-    pub prefix: String,
-    pub suffix: String,
-    pub case: Option<TextCase>,
-    pub fallback: String,
-}
-
-#[derive(Clone, Debug)]
+/// One line of "Replace text in names".
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug, Default)]
+#[serde(default, rename_all = "PascalCase")]
 pub struct ReplaceRule {
     pub find: String,
-    pub with: String,
-    pub regex: Option<Regex>,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct StyleRules {
-    pub tags: Vec<CustomTag>,
-    pub replace: Vec<ReplaceRule>,
-}
-
-impl StyleRules {
-    pub fn find_tag(&self, token: &str) -> Option<usize> {
-        fn strip_brackets(s: &str) -> &str {
-            s.trim_matches(['[', ']'])
-        }
-        self.tags
-            .iter()
-            .position(|t| strip_brackets(&t.tag) == token)
-            .or_else(|| {
-                self.tags
-                    .iter()
-                    .position(|t| strip_brackets(&t.tag).eq_ignore_ascii_case(token))
-            })
-    }
-}
-
-fn eval_custom_tag(
-    tag: &CustomTag,
-    show: &str,
-    title: &str,
-    original: &str,
-    season: u32,
-    episode: u32,
-    meta: &MediaMeta,
-) -> String {
-    let fmt_num = |value: u32| -> String {
-        let width = usize::from(tag.pad.unwrap_or(0));
-        if width > 1 {
-            format!("{value:0width$}")
-        } else {
-            value.to_string()
-        }
-    };
-    let raw = match tag.source {
-        TagSource::Show => show.to_owned(),
-        TagSource::Season => fmt_num(season),
-        TagSource::Episode => fmt_num(episode),
-        TagSource::Title => title.to_owned(),
-        TagSource::Year => meta.year.clone(),
-        TagSource::Quality => meta.quality.clone(),
-        TagSource::Source => meta.source.clone(),
-        TagSource::Codec => meta.codec.clone(),
-        TagSource::Edition => meta.edition.clone(),
-        TagSource::Part => meta.part.clone(),
-        TagSource::Group => meta.group.clone(),
-        TagSource::Counter => fmt_num(meta.counter),
-        TagSource::Original => original.to_owned(),
-        TagSource::Regex => tag
-            .regex
-            .as_ref()
-            .and_then(|re| re.captures(original))
-            .and_then(|cap| cap.get(tag.group).or_else(|| cap.get(0)))
-            .map(|m| m.as_str().to_owned())
-            .unwrap_or_default(),
-    };
-    let mut val = if raw.trim().is_empty() {
-        tag.fallback.clone()
-    } else {
-        raw
-    };
-    if val.is_empty() {
-        return String::new();
-    }
-    if let Some(case) = tag.case {
-        val = match case {
-            TextCase::Upper => val.to_uppercase(),
-            TextCase::Lower => val.to_lowercase(),
-            TextCase::Title => normalize_edition(&val),
-        };
-    }
-    format!("{}{}{}", tag.prefix, val, tag.suffix)
+    pub replace: String,
 }
 
 const MAX_REPLACE_OUTPUT_BYTES: usize = 4096;
 
-fn truncate_on_char_boundary(mut s: String, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    s.truncate(end);
-    s
+/// Adds as much of `text` as there is room for. Returns whether all of it fitted.
+fn push_bounded(out: &mut String, text: &str) -> bool {
+    let room = MAX_REPLACE_OUTPUT_BYTES - out.len();
+    out.push_str(&text[..text.floor_char_boundary(room)]);
+    text.len() <= room
 }
 
-fn replace_literal_bounded(haystack: &str, needle: &str, with: &str, max_bytes: usize) -> String {
-    let mut out = String::with_capacity(haystack.len().min(max_bytes));
-    let mut rest = haystack;
-    while let Some(pos) = rest.find(needle) {
-        let prefix = &rest[..pos];
-        if out.len() + prefix.len() >= max_bytes {
-            let avail = max_bytes - out.len();
-            let mut end = avail;
-            while end > 0 && !prefix.is_char_boundary(end) {
-                end -= 1;
-            }
-            out.push_str(&prefix[..end]);
-            return out;
+/// Many rules after each other could make a short name endless, so every step has a limit.
+fn apply_replace_rules(value: String, rules: &[ReplaceRule]) -> String {
+    let mut value = value;
+    value.truncate(value.floor_char_boundary(MAX_REPLACE_OUTPUT_BYTES));
+    for rule in rules.iter().filter(|rule| !rule.find.is_empty()) {
+        let mut out = String::with_capacity(value.len());
+        let mut parts = value.split(rule.find.as_str());
+        let mut fits = parts
+            .next()
+            .is_none_or(|first| push_bounded(&mut out, first));
+        while fits && let Some(part) = parts.next() {
+            fits = push_bounded(&mut out, &rule.replace) && push_bounded(&mut out, part);
         }
-        out.push_str(prefix);
-        if out.len() + with.len() > max_bytes {
-            let avail = max_bytes - out.len();
-            let mut end = avail;
-            while end > 0 && !with.is_char_boundary(end) {
-                end -= 1;
-            }
-            out.push_str(&with[..end]);
-            return out;
-        }
-        out.push_str(with);
-        rest = &rest[pos + needle.len()..];
-    }
-    if out.len() + rest.len() > max_bytes {
-        let avail = max_bytes - out.len();
-        let mut end = avail;
-        while end > 0 && !rest.is_char_boundary(end) {
-            end -= 1;
-        }
-        out.push_str(&rest[..end]);
-    } else {
-        out.push_str(rest);
-    }
-    out
-}
-
-fn replace_regex_bounded(haystack: &str, re: &Regex, with: &str, max_bytes: usize) -> String {
-    let mut out = String::with_capacity(haystack.len().min(max_bytes));
-    let mut last_end = 0usize;
-    for caps in re.captures_iter(haystack) {
-        let Some(m) = caps.get(0) else { continue };
-        let prefix = &haystack[last_end..m.start()];
-        if out.len() + prefix.len() >= max_bytes {
-            let avail = max_bytes - out.len();
-            let mut end = avail;
-            while end > 0 && !prefix.is_char_boundary(end) {
-                end -= 1;
-            }
-            out.push_str(&prefix[..end]);
-            return out;
-        }
-        out.push_str(prefix);
-        let mut expanded = String::new();
-        caps.expand(with, &mut expanded);
-        if out.len() + expanded.len() > max_bytes {
-            let avail = max_bytes - out.len();
-            let mut end = avail;
-            while end > 0 && !expanded.is_char_boundary(end) {
-                end -= 1;
-            }
-            out.push_str(&expanded[..end]);
-            return out;
-        }
-        out.push_str(&expanded);
-        last_end = m.end();
-    }
-    let tail = &haystack[last_end..];
-    if out.len() + tail.len() > max_bytes {
-        let avail = max_bytes - out.len();
-        let mut end = avail;
-        while end > 0 && !tail.is_char_boundary(end) {
-            end -= 1;
-        }
-        out.push_str(&tail[..end]);
-    } else {
-        out.push_str(tail);
-    }
-    out
-}
-
-fn apply_replace_rules(mut value: String, rules: &[ReplaceRule]) -> String {
-    value = truncate_on_char_boundary(value, MAX_REPLACE_OUTPUT_BYTES);
-    for rule in rules {
-        if let Some(re) = &rule.regex {
-            value = replace_regex_bounded(&value, re, &rule.with, MAX_REPLACE_OUTPUT_BYTES);
-        } else if !rule.find.is_empty() {
-            value =
-                replace_literal_bounded(&value, &rule.find, &rule.with, MAX_REPLACE_OUTPUT_BYTES);
-        }
+        value = out;
     }
     value
+}
+
+/// Text for a part that is there, with the separator that waited for it.
+fn push_part(output: &mut String, separator: &mut Option<&str>, text: &str) {
+    if let Some(separator) = separator.take() {
+        output.push_str(separator);
+    }
+    output.push_str(text);
+}
+
+/// The last steps of every name, whatever style made it.
+fn finish_name(output: &str, uses_original: bool, rules: &[ReplaceRule]) -> String {
+    // The original name stays as it is, apart from its ends.
+    let clean = |text: &str| {
+        if uses_original {
+            text.trim().to_owned()
+        } else {
+            clean_formatted(text)
+        }
+    };
+    let mut name = clean(output);
+    if !rules.is_empty() {
+        name = clean(&apply_replace_rules(name, rules));
+    }
+    sanitize_filename_stem(&name)
 }
 
 #[derive(Debug)]
@@ -788,23 +608,21 @@ enum MoviePart {
     OriginalName,
     Meta(MetaField),
     Counter(u8),
-    Custom(usize),
 }
 
 #[derive(Debug)]
 pub struct MovieFormat {
     parts: Vec<MoviePart>,
-    custom_tags: Vec<CustomTag>,
     replace_rules: Vec<ReplaceRule>,
 }
 
 impl MovieFormat {
     #[cfg(test)]
     pub fn parse(pattern: &str) -> Result<Self, String> {
-        Self::parse_with_rules(pattern, &StyleRules::default())
+        Self::parse_with_rules(pattern, &[])
     }
 
-    pub fn parse_with_rules(pattern: &str, rules: &StyleRules) -> Result<Self, String> {
+    pub fn parse_with_rules(pattern: &str, rules: &[ReplaceRule]) -> Result<Self, String> {
         if pattern.len() > 512 {
             return Err("This style is too long.".into());
         }
@@ -818,8 +636,7 @@ impl MovieFormat {
         while !remaining.is_empty() {
             if let Some(after_first) = remaining.strip_prefix("[[")
                 && let Some(end) = after_first.find(']')
-                && (is_movie_tag(&after_first[..end])
-                    || rules.find_tag(&after_first[..end]).is_some())
+                && is_movie_tag(&after_first[..end])
             {
                 parts.push(MoviePart::Text("[".into()));
                 pending_literal_close += 1;
@@ -829,38 +646,28 @@ impl MovieFormat {
             if let Some(tail) = remaining.strip_prefix('[') {
                 let end = tail.find(']').ok_or("Every [ needs a ] after it.")?;
                 let token = &tail[..end];
-                if let Some(idx) = rules.find_tag(token) {
-                    if matches!(
-                        rules.tags[idx].source,
-                        TagSource::Title | TagSource::Show | TagSource::Original | TagSource::Regex
-                    ) {
+                match token {
+                    "Title" | "Movie Name" => {
+                        parts.push(MoviePart::Name);
                         has_name = true;
                     }
-                    parts.push(MoviePart::Custom(idx));
-                } else {
-                    match token {
-                        "Title" | "Movie Name" => {
-                            parts.push(MoviePart::Name);
-                            has_name = true;
-                        }
-                        "Movie" => parts.push(MoviePart::Text("Movie".into())),
-                        "Original" | "Original Name" => {
-                            parts.push(MoviePart::OriginalName);
-                            has_name = true;
-                        }
-                        "Year" => parts.push(MoviePart::Meta(MetaField::Year)),
-                        "Quality" => parts.push(MoviePart::Meta(MetaField::Quality)),
-                        "Source" => parts.push(MoviePart::Meta(MetaField::Source)),
-                        "Codec" => parts.push(MoviePart::Meta(MetaField::Codec)),
-                        "Edition" => parts.push(MoviePart::Meta(MetaField::Edition)),
-                        "Part" => parts.push(MoviePart::Meta(MetaField::Part)),
-                        "Group" => parts.push(MoviePart::Meta(MetaField::Group)),
-                        "01" => parts.push(MoviePart::Counter(2)),
-                        "Num" | "FixNum" => {}
-                        "Space" => parts.push(MoviePart::Text(" ".into())),
-                        _ => {
-                            return Err(format!("There is no tag called [{token}]."));
-                        }
+                    "Movie" => parts.push(MoviePart::Text("Movie".into())),
+                    "Original" | "Original Name" => {
+                        parts.push(MoviePart::OriginalName);
+                        has_name = true;
+                    }
+                    "Year" => parts.push(MoviePart::Meta(MetaField::Year)),
+                    "Quality" => parts.push(MoviePart::Meta(MetaField::Quality)),
+                    "Source" => parts.push(MoviePart::Meta(MetaField::Source)),
+                    "Codec" => parts.push(MoviePart::Meta(MetaField::Codec)),
+                    "Edition" => parts.push(MoviePart::Meta(MetaField::Edition)),
+                    "Part" => parts.push(MoviePart::Meta(MetaField::Part)),
+                    "Group" => parts.push(MoviePart::Meta(MetaField::Group)),
+                    "01" => parts.push(MoviePart::Counter(2)),
+                    "Num" | "FixNum" => {}
+                    "Space" => parts.push(MoviePart::Text(" ".into())),
+                    _ => {
+                        return Err(format!("There is no tag called [{token}]."));
                     }
                 }
                 remaining = &tail[end + 1..];
@@ -878,8 +685,7 @@ impl MovieFormat {
         }
         Ok(Self {
             parts,
-            custom_tags: rules.tags.clone(),
-            replace_rules: rules.replace.clone(),
+            replace_rules: rules.to_vec(),
         })
     }
 
@@ -889,24 +695,12 @@ impl MovieFormat {
     }
 
     pub fn uses_movie_name(&self) -> bool {
-        self.parts.iter().any(|part| match part {
-            MoviePart::Name => true,
-            MoviePart::Custom(idx) => {
-                matches!(
-                    self.custom_tags[*idx].source,
-                    TagSource::Title | TagSource::Show
-                )
-            }
-            _ => false,
-        })
+        self.parts.iter().any(|p| matches!(p, MoviePart::Name))
     }
 
     pub fn uses_year(&self) -> bool {
-        self.parts.iter().any(|part| match part {
-            MoviePart::Meta(MetaField::Year) => true,
-            MoviePart::Custom(idx) => matches!(self.custom_tags[*idx].source, TagSource::Year),
-            _ => false,
-        })
+        let is_year = |p: &_| matches!(p, MoviePart::Meta(MetaField::Year));
+        self.parts.iter().any(is_year)
     }
 
     #[cfg(test)]
@@ -930,10 +724,7 @@ impl MovieFormat {
                             output.push_str(prev);
                         }
                     } else {
-                        if let Some(prev) = pending_sep.take() {
-                            output.push_str(prev);
-                        }
-                        output.push_str(text);
+                        push_part(&mut output, &mut pending_sep, text);
                     }
                 }
                 MoviePart::Name => {
@@ -945,59 +736,24 @@ impl MovieFormat {
                     output.push_str(name);
                 }
                 MoviePart::OriginalName => {
-                    if let Some(prev) = pending_sep.take() {
-                        output.push_str(prev);
-                    }
-                    output.push_str(original);
+                    push_part(&mut output, &mut pending_sep, original);
                 }
                 MoviePart::Meta(field) => {
                     let value = field.get(meta);
                     if !value.is_empty() {
-                        if let Some(prev) = pending_sep.take() {
-                            output.push_str(prev);
-                        }
-                        output.push_str(value);
+                        push_part(&mut output, &mut pending_sep, value);
                     } else if !uses_original {
                         pending_sep = None;
                     }
                 }
                 MoviePart::Counter(width) => {
-                    if let Some(prev) = pending_sep.take() {
-                        output.push_str(prev);
-                    }
+                    push_part(&mut output, &mut pending_sep, "");
                     let width = usize::from(*width);
                     let _ = write!(output, "{:0width$}", meta.counter);
                 }
-                MoviePart::Custom(idx) => {
-                    let tag = &self.custom_tags[*idx];
-                    let value = eval_custom_tag(tag, "", name, original, 0, 0, meta);
-                    if !value.is_empty() {
-                        if let Some(prev) = pending_sep.take() {
-                            output.push_str(prev);
-                        }
-                        output.push_str(&value);
-                    } else if !uses_original {
-                        pending_sep = None;
-                    }
-                }
             }
         }
-        let cleaned = if uses_original {
-            output.trim().to_owned()
-        } else {
-            clean_formatted(&output)
-        };
-        let final_raw = if self.replace_rules.is_empty() {
-            cleaned
-        } else {
-            let replaced = apply_replace_rules(cleaned, &self.replace_rules);
-            if uses_original {
-                replaced.trim().to_owned()
-            } else {
-                clean_formatted(&replaced)
-            }
-        };
-        sanitize_filename_stem(&final_raw)
+        finish_name(&output, uses_original, &self.replace_rules)
     }
 }
 
@@ -1068,7 +824,6 @@ enum Part {
     OriginalName,
     Meta(MetaField),
     Counter(u8),
-    Custom(usize),
 }
 
 #[derive(Debug)]
@@ -1078,17 +833,16 @@ pub struct Format {
     season_groups: Vec<usize>,
     episode_groups: Vec<usize>,
     title_group: Option<usize>,
-    custom_tags: Vec<CustomTag>,
     replace_rules: Vec<ReplaceRule>,
 }
 
 impl Format {
     #[cfg(test)]
     pub fn parse(pattern: &str) -> Result<Self, String> {
-        Self::parse_with_rules(pattern, &StyleRules::default())
+        Self::parse_with_rules(pattern, &[])
     }
 
-    pub fn parse_with_rules(pattern: &str, rules: &StyleRules) -> Result<Self, String> {
+    pub fn parse_with_rules(pattern: &str, rules: &[ReplaceRule]) -> Result<Self, String> {
         if pattern.len() > 512 {
             return Err("This style is too long.".into());
         }
@@ -1102,8 +856,7 @@ impl Format {
         while !remaining.is_empty() {
             if let Some(after_first) = remaining.strip_prefix("[[")
                 && let Some(end) = after_first.find(']')
-                && (is_episode_tag(&after_first[..end])
-                    || rules.find_tag(&after_first[..end]).is_some())
+                && is_episode_tag(&after_first[..end])
             {
                 parts.push(Part::Text("[".into()));
                 pending_literal_close += 1;
@@ -1113,44 +866,40 @@ impl Format {
             if let Some(tail) = remaining.strip_prefix('[') {
                 let end = tail.find(']').ok_or("Every [ needs a ] after it.")?;
                 let token = &tail[..end];
-                if let Some(idx) = rules.find_tag(token) {
-                    parts.push(Part::Custom(idx));
-                } else {
-                    match token {
-                        "Show" | "Series Name" => parts.push(Part::SeriesName),
-                        "Title" | "Episode Name" => parts.push(Part::EpisodeName),
-                        "Original" | "Original Name" => parts.push(Part::OriginalName),
-                        "S01E01" => {
-                            parts.push(Part::Season("S", 2));
-                            parts.push(Part::Episode("E", 2));
-                        }
-                        "S01" => parts.push(Part::Season("", 2)),
-                        "S1" => parts.push(Part::Season("", 1)),
-                        "E01" => parts.push(Part::Episode("", 2)),
-                        "E001" => parts.push(Part::Episode("", 3)),
-                        "E1" => parts.push(Part::Episode("", 1)),
-                        "Year" => parts.push(Part::Meta(MetaField::Year)),
-                        "Quality" => parts.push(Part::Meta(MetaField::Quality)),
-                        "Source" => parts.push(Part::Meta(MetaField::Source)),
-                        "Codec" => parts.push(Part::Meta(MetaField::Codec)),
-                        "Group" => parts.push(Part::Meta(MetaField::Group)),
-                        "01" => parts.push(Part::Counter(2)),
-                        "S" | "Season" | "E" | "Episode" => parts.push(Part::Text(token.into())),
-                        "Space" => parts.push(Part::Text(" ".into())),
-                        "Num" => padded = Some(2),
-                        "FixNum" => padded = Some(1),
-                        "SeaNum" | "EpsNum" => {
-                            let width = padded
-                                .ok_or_else(|| format!("There is no tag called [{token}]."))?;
-                            parts.push(if token == "SeaNum" {
-                                Part::Season("", width)
-                            } else {
-                                Part::Episode("", width)
-                            });
-                        }
-                        _ => {
-                            return Err(format!("There is no tag called [{token}]."));
-                        }
+                match token {
+                    "Show" | "Series Name" => parts.push(Part::SeriesName),
+                    "Title" | "Episode Name" => parts.push(Part::EpisodeName),
+                    "Original" | "Original Name" => parts.push(Part::OriginalName),
+                    "S01E01" => {
+                        parts.push(Part::Season("S", 2));
+                        parts.push(Part::Episode("E", 2));
+                    }
+                    "S01" => parts.push(Part::Season("", 2)),
+                    "S1" => parts.push(Part::Season("", 1)),
+                    "E01" => parts.push(Part::Episode("", 2)),
+                    "E001" => parts.push(Part::Episode("", 3)),
+                    "E1" => parts.push(Part::Episode("", 1)),
+                    "Year" => parts.push(Part::Meta(MetaField::Year)),
+                    "Quality" => parts.push(Part::Meta(MetaField::Quality)),
+                    "Source" => parts.push(Part::Meta(MetaField::Source)),
+                    "Codec" => parts.push(Part::Meta(MetaField::Codec)),
+                    "Group" => parts.push(Part::Meta(MetaField::Group)),
+                    "01" => parts.push(Part::Counter(2)),
+                    "S" | "Season" | "E" | "Episode" => parts.push(Part::Text(token.into())),
+                    "Space" => parts.push(Part::Text(" ".into())),
+                    "Num" => padded = Some(2),
+                    "FixNum" => padded = Some(1),
+                    "SeaNum" | "EpsNum" => {
+                        let width =
+                            padded.ok_or_else(|| format!("There is no tag called [{token}]."))?;
+                        parts.push(if token == "SeaNum" {
+                            Part::Season("", width)
+                        } else {
+                            Part::Episode("", width)
+                        });
+                    }
+                    _ => {
+                        return Err(format!("There is no tag called [{token}]."));
                     }
                 }
                 remaining = &tail[end + 1..];
@@ -1163,17 +912,11 @@ impl Format {
         if pending_literal_close > 0 {
             return Err("Every [ needs a ] after it.".into());
         }
-        if !parts.iter().any(|p| match p {
-            Part::Episode(..) | Part::EpisodeName | Part::OriginalName | Part::Counter(..) => true,
-            Part::Custom(idx) => matches!(
-                rules.tags[*idx].source,
-                TagSource::Episode
-                    | TagSource::Title
-                    | TagSource::Original
-                    | TagSource::Counter
-                    | TagSource::Regex
-            ),
-            _ => false,
+        if !parts.iter().any(|p| {
+            matches!(
+                p,
+                Part::Episode(..) | Part::EpisodeName | Part::OriginalName | Part::Counter(..)
+            )
         }) {
             return Err(
                 "Add [E01], [S01E01], [Title], [Original], or [01] to identify each episode."
@@ -1203,13 +946,6 @@ impl Format {
                 | Part::Counter(_) => {
                     preceding_number = false;
                 }
-                Part::Custom(idx) => {
-                    preceding_number = matches!(
-                        rules.tags[*idx].source,
-                        TagSource::Season | TagSource::Episode
-                    ) && rules.tags[*idx].prefix.is_empty()
-                        && rules.tags[*idx].suffix.is_empty();
-                }
             }
         }
         let wildcards = parts
@@ -1234,8 +970,7 @@ impl Format {
             season_groups,
             episode_groups,
             title_group,
-            custom_tags: rules.tags.clone(),
-            replace_rules: rules.replace.clone(),
+            replace_rules: rules.to_vec(),
         })
     }
 
@@ -1267,25 +1002,15 @@ impl Format {
     }
 
     pub fn uses_series_name(&self) -> bool {
-        self.parts.iter().any(|p| match p {
-            Part::SeriesName => true,
-            Part::Custom(idx) => matches!(self.custom_tags[*idx].source, TagSource::Show),
-            _ => false,
-        })
+        self.parts.iter().any(|p| matches!(p, Part::SeriesName))
     }
 
     pub fn uses_episode_number(&self) -> bool {
         !self.episode_groups.is_empty()
-            || self.parts.iter().any(|p| {
-                matches!(p, Part::Custom(idx) if matches!(self.custom_tags[*idx].source, TagSource::Episode))
-            })
     }
 
     pub fn uses_episode_name(&self) -> bool {
         self.title_group.is_some()
-            || self.parts.iter().any(|p| {
-                matches!(p, Part::Custom(idx) if matches!(self.custom_tags[*idx].source, TagSource::Title))
-            })
     }
 
     pub fn episode_name<'a>(&self, name: &'a str) -> Option<&'a str> {
@@ -1328,10 +1053,7 @@ impl Format {
                             output.push_str(prev);
                         }
                     } else {
-                        if let Some(prev) = pending_sep.take() {
-                            output.push_str(prev);
-                        }
-                        output.push_str(text);
+                        push_part(&mut output, &mut pending_sep, text);
                     }
                 }
                 Part::SeriesName => {
@@ -1344,42 +1066,29 @@ impl Format {
                 }
                 Part::EpisodeName => {
                     if !title.is_empty() {
-                        if let Some(prev) = pending_sep.take() {
-                            output.push_str(prev);
-                        }
-                        output.push_str(title);
+                        push_part(&mut output, &mut pending_sep, title);
                     } else if !uses_original {
                         pending_sep = None;
                     }
                 }
                 Part::OriginalName => {
-                    if let Some(prev) = pending_sep.take() {
-                        output.push_str(prev);
-                    }
-                    output.push_str(original);
+                    push_part(&mut output, &mut pending_sep, original);
                 }
                 Part::Meta(field) => {
                     let value = field.get(meta);
                     if !value.is_empty() {
-                        if let Some(prev) = pending_sep.take() {
-                            output.push_str(prev);
-                        }
-                        output.push_str(value);
+                        push_part(&mut output, &mut pending_sep, value);
                     } else if !uses_original {
                         pending_sep = None;
                     }
                 }
                 Part::Counter(width) => {
-                    if let Some(prev) = pending_sep.take() {
-                        output.push_str(prev);
-                    }
+                    push_part(&mut output, &mut pending_sep, "");
                     let width = usize::from(*width);
                     let _ = write!(output, "{:0width$}", meta.counter);
                 }
                 Part::Season(label, width) | Part::Episode(label, width) => {
-                    if let Some(prev) = pending_sep.take() {
-                        output.push_str(prev);
-                    }
+                    push_part(&mut output, &mut pending_sep, "");
                     let value = if matches!(part, Part::Season(..)) {
                         season
                     } else {
@@ -1393,37 +1102,9 @@ impl Format {
                         let _ = write!(output, "-{label}{last:0width$}");
                     }
                 }
-                Part::Custom(idx) => {
-                    let tag = &self.custom_tags[*idx];
-                    let value =
-                        eval_custom_tag(tag, series, title, original, season, episode, meta);
-                    if !value.is_empty() {
-                        if let Some(prev) = pending_sep.take() {
-                            output.push_str(prev);
-                        }
-                        output.push_str(&value);
-                    } else if !uses_original {
-                        pending_sep = None;
-                    }
-                }
             }
         }
-        let cleaned = if uses_original {
-            output.trim().to_owned()
-        } else {
-            clean_formatted(&output)
-        };
-        let final_raw = if self.replace_rules.is_empty() {
-            cleaned
-        } else {
-            let replaced = apply_replace_rules(cleaned, &self.replace_rules);
-            if uses_original {
-                replaced.trim().to_owned()
-            } else {
-                clean_formatted(&replaced)
-            }
-        };
-        sanitize_filename_stem(&final_raw)
+        finish_name(&output, uses_original, &self.replace_rules)
     }
 }
 
@@ -1511,7 +1192,6 @@ fn build_episode_regex(parts: &[Part]) -> (String, Vec<usize>, Vec<usize>, Optio
                 expression.push_str(")?");
             }
             Part::Counter(_) => expression.push_str("[0-9]{1,10}"),
-            Part::Custom(_) => expression.push_str("(?:.*?)"),
             Part::Season(label, _) | Part::Episode(label, _) => {
                 expression.push_str(&regex::escape(label));
                 expression.push_str("([0-9]{1,10})");
@@ -1593,7 +1273,7 @@ fn tighten_wrappers(s: &str) -> String {
 
 fn strip_empty_wrappers(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
+    let mut chars = s.chars();
     while let Some(c) = chars.next() {
         if matches!(c, '(' | '[' | '{') {
             let close = match c {
@@ -1601,11 +1281,10 @@ fn strip_empty_wrappers(s: &str) -> String {
                 '[' => ']',
                 _ => '}',
             };
-            let look = chars.clone();
             let mut only_ws = true;
             let mut matched = false;
             let mut consumed = 0usize;
-            for nc in look {
+            for nc in chars.clone() {
                 consumed += 1;
                 if nc == close {
                     matched = true;
@@ -2026,159 +1705,50 @@ mod movie_tests {
         }
     }
 
-    #[test]
-    fn custom_tags_and_replace_rules_work_for_episodes_and_movies() {
-        let ep_rules = StyleRules {
-            tags: vec![
-                CustomTag {
-                    tag: "[title]".into(),
-                    description: "Show title uppercase".into(),
-                    source: TagSource::Show,
-                    regex: None,
-                    group: 0,
-                    pad: None,
-                    prefix: String::new(),
-                    suffix: String::new(),
-                    case: Some(TextCase::Upper),
-                    fallback: String::new(),
-                },
-                CustomTag {
-                    tag: "[ep]".into(),
-                    description: "Padded episode".into(),
-                    source: TagSource::Episode,
-                    regex: None,
-                    group: 0,
-                    pad: Some(2),
-                    prefix: "EP".into(),
-                    suffix: String::new(),
-                    case: None,
-                    fallback: String::new(),
-                },
-                CustomTag {
-                    tag: "[crc]".into(),
-                    description: "CRC tag".into(),
-                    source: TagSource::Regex,
-                    regex: Some(Regex::new(r"\[([0-9A-Fa-f]{8})\]").unwrap()),
-                    group: 1,
-                    pad: None,
-                    prefix: "[".into(),
-                    suffix: "]".into(),
-                    case: Some(TextCase::Upper),
-                    fallback: String::new(),
-                },
-            ],
-            replace: vec![ReplaceRule {
-                find: " ".into(),
-                with: ".".into(),
-                regex: None,
-            }],
-        };
-        let f = Format::parse_with_rules("[title] - [ep] [crc]", &ep_rules).unwrap();
-        assert!(f.uses_series_name());
-        assert!(f.uses_episode_number());
-        let meta = MediaMeta::extract("Frieren - 05 [abcd1234]", 1);
-        assert_eq!(
-            f.render_with_meta("Frieren", "", "Frieren - 05 [abcd1234]", 1, 5, &meta),
-            "FRIEREN.-.EP05.[ABCD1234]"
-        );
+    fn rule(find: &str, replace: &str) -> ReplaceRule {
+        ReplaceRule {
+            find: find.into(),
+            replace: replace.into(),
+        }
+    }
 
-        let mv_rules = StyleRules {
-            tags: vec![CustomTag {
-                tag: "[film]".into(),
-                description: "Film title".into(),
-                source: TagSource::Title,
-                regex: None,
-                group: 0,
-                pad: None,
-                prefix: String::new(),
-                suffix: String::new(),
-                case: Some(TextCase::Title),
-                fallback: String::new(),
-            }],
-            replace: vec![ReplaceRule {
-                find: String::new(),
-                with: " ".into(),
-                regex: Some(Regex::new(r"[-_]+").unwrap()),
-            }],
-        };
-        let mf = MovieFormat::parse_with_rules("[film] ([Year])", &mv_rules).unwrap();
-        assert!(mf.uses_movie_name());
-        assert!(mf.uses_year());
-        let mmeta = MediaMeta::extract("spirited_away (2001)", 1);
+    #[test]
+    fn replace_rules_work_for_episodes_and_movies() {
+        let dots = [rule(" ", "."), rule("", "never")];
+        let f = Format::parse_with_rules("[Show] - [E01]", &dots).unwrap();
+        assert!(f.uses_series_name() && f.uses_episode_number());
+        assert_eq!(f.render_name("Quiet Lake", "", "", 1, 5), "Quiet.Lake.-.05");
+
+        let spaces = [rule("-", " "), rule("AWAY", "Away")];
+        let f = MovieFormat::parse_with_rules("[Title] ([Year])", &spaces).unwrap();
+        assert!(f.uses_movie_name() && f.uses_year());
         assert_eq!(
-            mf.render_with_meta("spirited-away", "spirited_away (2001)", &mmeta),
-            "Spirited Away (2001)"
+            f.render_name("Far-AWAY", "far_away (2001)"),
+            "Far Away (2001)"
         );
     }
 
     #[test]
-    fn replace_expansion_dos_is_capped_and_custom_tags_are_sanitized() {
+    fn replace_expansion_dos_is_capped_and_names_are_sanitized() {
         // 32 doubling rules would blow up 1 byte -> 4 GiB without per-step capping.
-        let rules = StyleRules {
-            tags: Vec::new(),
-            replace: (0..32)
-                .map(|_| ReplaceRule {
-                    find: "a".into(),
-                    with: "aa".into(),
-                    regex: None,
-                })
-                .collect(),
-        };
-        let fmt = MovieFormat::parse_with_rules("[Title]", &rules).unwrap();
-        let out = fmt.render_with_meta("aaaa", "aaaa", &MediaMeta::default());
-        assert!(out.len() <= MAX_REPLACE_OUTPUT_BYTES);
-        assert!(!out.is_empty());
+        for (find, replace, name) in [("a", "aa", "aaaa"), ("餅", "餅餅", "餅屋")] {
+            let rules = vec![rule(find, replace); 32];
+            let fmt = MovieFormat::parse_with_rules("[Title]", &rules).unwrap();
+            let out = fmt.render_with_meta(name, name, &MediaMeta::default());
+            assert!(out.len() <= MAX_REPLACE_OUTPUT_BYTES);
+            assert!(out.starts_with(find));
+        }
 
-        // Regex replacement expansion DoS is also capped on UTF-8 char boundaries.
-        let re_rules = StyleRules {
-            tags: Vec::new(),
-            replace: (0..32)
-                .map(|_| ReplaceRule {
-                    find: String::new(),
-                    with: "$0$0".into(),
-                    regex: Some(Regex::new(".+").unwrap()),
-                })
-                .collect(),
+        // Illegal Windows chars, trailing dots/spaces, traversal ".." and reserved device names
+        // that only a rule brings in.
+        let name = |replace: &str| {
+            let fmt = MovieFormat::parse_with_rules("[Title]", &[rule("x", replace)]).unwrap();
+            fmt.render_with_meta("x", "x", &MediaMeta::default())
         };
-        let re_fmt = MovieFormat::parse_with_rules("[Title]", &re_rules).unwrap();
-        let re_out = re_fmt.render_with_meta("餅屋", "餅屋", &MediaMeta::default());
-        assert!(re_out.len() <= MAX_REPLACE_OUTPUT_BYTES);
-        assert!(re_out.starts_with("餅屋"));
-
-        // Post-custom-tag & replace sanitization strips illegal Windows chars, trailing dots/spaces,
-        // traversal "..", and prefixes Windows reserved device names.
-        let unsafe_tag_rules = StyleRules {
-            tags: vec![CustomTag {
-                tag: "[cap]".into(),
-                description: String::new(),
-                source: TagSource::Regex,
-                regex: Some(Regex::new("(.+)").unwrap()),
-                group: 1,
-                pad: None,
-                prefix: String::new(),
-                suffix: String::new(),
-                case: None,
-                fallback: String::new(),
-            }],
-            replace: Vec::new(),
-        };
-        let ep_fmt = Format::parse_with_rules("[cap]", &unsafe_tag_rules).unwrap();
-        let sanitized = ep_fmt.render_with_meta(
-            "Show",
-            "",
-            "bad:name/with\\illegal*chars?<>|.\u{202E} ",
-            1,
-            1,
-            &MediaMeta::default(),
-        );
+        let sanitized = name("bad:name/with\\illegal*chars?<>|.\u{202E} ");
         assert_eq!(sanitized, "badnamewithillegalchars");
         assert!(!has_invalid_filename_char(&sanitized));
-
-        let reserved_out = ep_fmt.render_with_meta("Show", "", "CON", 1, 1, &MediaMeta::default());
-        assert_eq!(reserved_out, "_CON");
-        assert!(!is_windows_reserved_stem(&reserved_out));
-
-        let traversal_out = ep_fmt.render_with_meta("Show", "", "..", 1, 1, &MediaMeta::default());
-        assert_eq!(traversal_out, "");
+        assert_eq!(name("CON"), "_CON");
+        assert_eq!(name(".."), "");
     }
 }

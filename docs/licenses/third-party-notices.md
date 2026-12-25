@@ -17,7 +17,7 @@
 | Supplied Ars artwork | Separate artwork notice below |
 | Installer components | [NSIS license notices](https://github.com/yaboirar/Ars/blob/main/installer/NSIS-LICENSE.txt) |
 | Rust dependencies and fallback fonts | [Dependency licenses](dependency-licenses.md) |
-| FFmpeg | GPLv3 in the Windows downloads, LGPL in the Linux archive. See FFmpeg below |
+| FFmpeg | GPLv3 in Windows downloads (`ffmpeg\`), LGPL in Linux downloads. See FFmpeg below |
 
 ---
 
@@ -31,22 +31,24 @@ The installer uses unmodified NSIS components, including Modern UI, the System p
 
 ## FFmpeg
 
-Ars runs [FFmpeg](https://ffmpeg.org) as a separate program and does not link to it. The unmodified programs are in the `ffmpeg` folder of the app (`/usr/lib/ars/ffmpeg` for the `.deb`), together with their license.
+Ars comes with unmodified [FFmpeg](https://ffmpeg.org) binaries. The MIT license of Ars does not apply to them.
 
-- **Windows downloads:** FFmpeg 9.1 essentials from [GyanD/codexffmpeg](https://github.com/GyanD/codexffmpeg), under the **GNU General Public License, version 3**. Source code: https://github.com/FFmpeg/FFmpeg, with build details in the release at that address.
-- **Linux downloads:** the LGPL build from [FFmpeg-Builds/FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds), which also has its build scripts and sources.
+- **Windows downloads (`ffmpeg\`):** one build of FFmpeg 9.1 from [FFmpeg-Builds/FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds) (`ffmpeg-n9.1-60-g6e8d120833-win64-gpl-shared-9.1.zip`, SHA-256 `44a9442aef1c470442d1fbf93a0ed764ad72365a49dfa2994f9b4637dc59f9cc`). The tools run its programs `ffmpeg.exe` and `ffprobe.exe`. The player loads its libraries (`avcodec-63.dll`, `avformat-63.dll`, `avutil-61.dll`, `swresample-7.dll`) into Ars. It is under the **GNU General Public License, version 3**, because it includes the x264 and x265 encoders. The license is in `ffmpeg\LICENSE.txt` and `docs\licenses\FFmpeg-GPLv3.txt`. You may replace the files with another build of FFmpeg 9.1.
+- **The Windows downloads as a whole** are therefore under the GPLv3 as well. The source code of Ars itself stays under the MIT license.
+- **Source code:** [Ars](https://github.com/yaboirar/Ars), [FFmpeg at commit `6e8d120833`](https://github.com/FFmpeg/FFmpeg/tree/6e8d120833), and [the scripts of that build](https://github.com/FFmpeg-Builds/FFmpeg-Builds/tree/autobuild-2026-12-25-12-42), which name the source of everything in it.
+- **Linux downloads:** the LGPL build from [FFmpeg-Builds/FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds) in `/usr/lib/ars/ffmpeg`, run as separate programs.
 
-If those programs are missing, Ars uses FFmpeg from `PATH`, or downloads the same builds and checks their SHA-256 checksum. The MIT license of Ars does not apply to FFmpeg.
+If `ffmpeg.exe` or `ffprobe.exe` is missing, Ars uses FFmpeg from `PATH`, or downloads FFmpeg 9.1 essentials from [GyanD/codexffmpeg](https://github.com/GyanD/codexffmpeg) (GPLv3) and checks its SHA-256 checksum. If the libraries are missing, the player uses `ffmpeg.exe`.
 
 ## Fonts
 
-Ars embeds four static OpenType weights of **Allo v1.2.5** (`Allo-Regular.otf`, `Allo-SemiBold.otf`, `Allo-Bold.otf`, and `Allo-ExtraBold.otf`, Text optical size, Friendly roundness `ROND=50`) from https://github.com/joshpuckett/allo for its Latin UI typography and brand wordmark.
+Ars embeds four static OpenType weights of **Allo v1.2.5** (`Allo-Regular.otf`, `Allo-SemiBold.otf`, `Allo-Bold.otf`, and `Allo-ExtraBold.otf`, Text optical size, Friendly roundness `ROND=50`) from https://github.com/joshpuckett/allo for its Latin UI typography and brand wordmark, plus two static sharp subtitle instances instantiated from `AlloVariable.ttf` (`Allo-Sharp-Regular.ttf` at `wght=450, ROND=0, opsz=20` and `Allo-Sharp-Bold.ttf` at `wght=700, ROND=0, opsz=20`, source SHA-256 `57288cb3d84ea5646abbe4b0402baa81bfab62f83b41dfd9819e0b8b4746bb0e`).
 
 - Copyright 2026 Josh Puckett (https://joshpuckett.me)
 - Copyright (c) 2016 The Inter Project Authors (https://github.com/rsms/inter)
 - Licensed under the **SIL Open Font License, Version 1.1**: see `assets/fonts/allo/OFL.txt` in the source repository and `docs/licenses/Allo-OFL.txt` in installed packages (also available at https://openfontlicense.org).
 
-Cyrillic, Devanagari (Hindi), CJK, and Arabic interfaces fall back to egui's bundled fallback fonts and suitable installed system fonts loaded only when selected. No Windows, LEMON MILK, Noto, Liberation, or DejaVu font file is included in the project or executable. Installed system fonts remain subject to their own licenses.
+Cyrillic, Devanagari (Hindi), CJK, and Arabic interfaces fall back to egui's bundled fallback fonts and suitable installed system fonts loaded only when selected. No Windows, Noto, Liberation, or DejaVu font file is included in the project or executable. Installed system fonts remain subject to their own licenses.
 
 ## Rust dependencies
 

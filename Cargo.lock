@@ -111,7 +111,7 @@ checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
 
 [[package]]
 name = "ars"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "arabic_reshaper",
  "bytemuck",
@@ -136,7 +136,7 @@ dependencies = [
 
 [[package]]
 name = "ars-maintenance"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "windows",
  "windows-sys 0.61.2",
@@ -144,7 +144,7 @@ dependencies = [
 
 [[package]]
 name = "ars-shell"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "serde",
  "serde_json",

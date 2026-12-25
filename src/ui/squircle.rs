@@ -98,17 +98,6 @@ pub fn paint_squircle_filled(painter: &Painter, rect: Rect, radius: f32, fill: C
     }
 }
 
-#[allow(dead_code)]
-pub fn paint_squircle_top_filled(painter: &Painter, rect: Rect, radius: f32, fill: Color32) {
-    if fill == Color32::TRANSPARENT || fill.a() == 0 {
-        return;
-    }
-    let pts = squircle_points_ex(rect, radius, true);
-    if pts.len() >= 3 {
-        painter.add(Shape::convex_polygon(pts, fill, Stroke::NONE));
-    }
-}
-
 pub fn paint_squircle_stroke(painter: &Painter, rect: Rect, radius: f32, stroke: Stroke) {
     if !stroke.width.is_finite()
         || stroke.width <= 0.0

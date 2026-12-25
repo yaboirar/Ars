@@ -7,6 +7,7 @@ mod leftovers;
 mod local_signing;
 mod menu;
 mod modern;
+#[path = "../../src/media/sha256.rs"]
 mod sha256;
 mod shell_locks;
 mod trust;
@@ -133,7 +134,7 @@ fn run() -> Result<i32, String> {
             modern::unregister()?;
             Ok(0)
         }
-        Some("sync-menu") | Some("classic-menu") => {
+        Some("sync-menu" | "classic-menu") => {
             let root = std::env::args_os()
                 .nth(2)
                 .map(PathBuf::from)
@@ -281,9 +282,10 @@ mod tests {
         fs::create_dir_all(&target).unwrap();
         let sentinel = target.join("keep.txt");
         fs::write(&sentinel, b"do not delete").unwrap();
-        let cmd = std::env::var_os("SystemRoot")
-            .map(|r| PathBuf::from(r).join("System32").join("cmd.exe"))
-            .unwrap_or_else(|| PathBuf::from("cmd.exe"));
+        let cmd = std::env::var_os("SystemRoot").map_or_else(
+            || PathBuf::from("cmd.exe"),
+            |r| PathBuf::from(r).join("System32").join("cmd.exe"),
+        );
         let status = std::process::Command::new(cmd)
             .args([
                 "/C",

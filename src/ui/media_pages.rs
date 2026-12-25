@@ -13,17 +13,17 @@ use crate::media::{
 const SOUND_LOST: &str = "The sound could not be recovered.";
 
 /// Where a page puts its list and its panel.
-struct Page4 {
-    list: Rect,
-    panel: Rect,
-    layout: PaneLayout,
-    short: bool,
+pub(super) struct Page4 {
+    pub(super) list: Rect,
+    pub(super) panel: Rect,
+    pub(super) layout: PaneLayout,
+    pub(super) short: bool,
     /// A short window with no files: the drop area takes all of it.
-    only_list: bool,
+    pub(super) only_list: bool,
 }
 
 impl App {
-    fn media_page(&mut self, ui: &mut Ui, id: &str, files: usize, p: Palette) -> Page4 {
+    pub(super) fn media_page(&mut self, ui: &mut Ui, id: &str, files: usize, p: Palette) -> Page4 {
         let avail = ui.available_size();
         let layout = pane_layout(avail);
         let origin = ui.cursor().min;
@@ -39,7 +39,7 @@ impl App {
     }
 
     /// Under an empty list in a short window there is only room for why nothing was loaded.
-    fn note_only(&self, ui: &mut Ui, tool: HomeTool, page: &Page4, p: Palette) {
+    pub(super) fn note_only(&self, ui: &mut Ui, tool: HomeTool, page: &Page4, p: Palette) {
         if let Some((text, color)) = self.bar_note(ui.ctx(), tool, p) {
             let mut place = ui.new_child(egui::UiBuilder::new().max_rect(page.panel));
             let text = RichText::new(text).size(11.5).color(color);
@@ -48,7 +48,12 @@ impl App {
     }
 
     /// The line above the main button: why files did not load, or that FFmpeg is still missing.
-    fn bar_note(&self, ctx: &Context, tool: HomeTool, p: Palette) -> Option<(String, Color32)> {
+    pub(super) fn bar_note(
+        &self,
+        ctx: &Context,
+        tool: HomeTool,
+        p: Palette,
+    ) -> Option<(String, Color32)> {
         if let Some(text) = self.media.notice_for(tool) {
             return Some((tr_message(ctx, text), p.text));
         }
@@ -66,7 +71,7 @@ impl App {
 
     /// Draws the bar of a tool and does what does not depend on the tool. Returns the rest.
     #[allow(clippy::too_many_arguments)]
-    fn media_bar(
+    pub(super) fn media_bar(
         &mut self,
         ui: &mut Ui,
         tool: HomeTool,
@@ -108,10 +113,16 @@ impl App {
     }
 
     /// What the bar says after a job, and which words it uses for the files that worked.
-    fn finished_state(&self, ctx: &Context, tool: HomeTool) -> Option<BarState<'static>> {
+    pub(super) fn finished_state(
+        &self,
+        ctx: &Context,
+        tool: HomeTool,
+    ) -> Option<BarState<'static>> {
         let done = self.media.finished.as_ref().filter(|f| f.tool == tool)?;
         let worked = match tool {
             HomeTool::Remux => "{count} converted",
+            HomeTool::Compress => "{count} compressed",
+            HomeTool::TrimJoin => "{count} saved",
             HomeTool::Diagnose => "{count} fixed",
             HomeTool::Recover => "{count} recovered",
             _ => "{count} done",
@@ -139,7 +150,7 @@ impl App {
     }
 
     /// "Converting 2 of 3", with the progress over all files and the time that is left.
-    fn running_state(
+    pub(super) fn running_state(
         &self,
         ctx: &Context,
         one: &str,
@@ -173,13 +184,19 @@ impl App {
     }
 
     /// What a waiting file says while others are worked on.
-    fn waiting_word(&self, ctx: &Context, idx: usize) -> Option<String> {
+    pub(super) fn waiting_word(&self, ctx: &Context, idx: usize) -> Option<String> {
         let ahead = self.media.meter.as_ref()?.ahead_of(idx)?;
         Some(tr(ctx, if ahead == 0 { "Next" } else { "Queued" }).to_owned())
     }
 
     /// Handles what every list does the same way. Returns the video picked with "Add video".
-    fn list_events(&mut self, ui: &mut Ui, tool: HomeTool, ev: &ListEvents, allow_thumb: bool) {
+    pub(super) fn list_events(
+        &mut self,
+        ui: &Ui,
+        tool: HomeTool,
+        ev: &ListEvents,
+        allow_thumb: bool,
+    ) {
         self.media
             .request_thumbs_batch(ev.thumbs.clone(), allow_thumb, ui.ctx());
         if let Some(idx) = ev.remove {
@@ -198,9 +215,12 @@ impl App {
             let ctx = ui.ctx();
             match tool {
                 HomeTool::Remux => self.load_files_for_remux(picked, ctx),
+                HomeTool::Compress => self.load_files_for_compress(picked, ctx),
+                HomeTool::TrimJoin => self.load_files_for_trim(picked, ctx),
                 HomeTool::Diagnose => self.load_files_for_diagnose(picked, ctx),
                 HomeTool::Tracks => self.load_files_for_tracks(picked, ctx),
                 HomeTool::Recover => self.load_files_for_recover(picked, ctx),
+                HomeTool::Player => self.play_files(picked, ctx),
                 HomeTool::Rename => {}
             }
         }
@@ -437,7 +457,11 @@ impl App {
         let reason = item.plan.as_ref().filter(|_| blocked && !item.done);
         let reason = reason.and_then(|plan| plan.advisories.first());
         let message = message.or_else(|| reason.map(|why| tr_message(ctx, &why.message)));
-        let meta = || item.probe.as_ref().map(|probe| probe.row_meta());
+        let meta = || {
+            item.probe
+                .as_ref()
+                .map(super::super::media::MediaProbe::row_meta)
+        };
         ListRow {
             path: &item.path,
             picture: item.now(),
@@ -658,7 +682,9 @@ impl App {
             _ => Tick::Off,
         };
         let report = item.report.as_ref();
-        let color = if item.error.is_some() || report.is_some_and(|r| r.has_errors()) {
+        let color = if item.error.is_some()
+            || report.is_some_and(super::super::media::ScanReport::has_errors)
+        {
             p.danger
         } else if report.is_some_and(|r| r.has_fixable_issues() || r.has_warnings()) {
             p.accent_ink
@@ -861,8 +887,8 @@ impl App {
             .map(|(i, _)| i)
             .collect();
         let state = if self.media.recover_running {
-            let active = self.media.recover_items.iter();
-            let frac = active.filter_map(|i| i.progress).next();
+            let mut active = self.media.recover_items.iter();
+            let frac = active.find_map(|i| i.progress);
             self.running_state(
                 &ctx,
                 "Recovering video…",
@@ -1112,7 +1138,7 @@ impl App {
         let to_apply: Vec<usize> = (0..self.media.tracks_items.len())
             .filter(|&i| {
                 self.media.tracks_ticked(i)
-                    && self.media.tracks_editable(&self.media.tracks_items[i])
+                    && MediaState::tracks_editable(&self.media.tracks_items[i])
             })
             .collect();
         let mut replace = self.media.tracks_replace;
@@ -1262,16 +1288,17 @@ impl App {
     fn tracks_row(&self, ctx: &Context, i: usize, p: Palette) -> ListRow<'_> {
         let item = &self.media.tracks_items[i];
         let ticked = self.media.tracks_ticked(i);
-        let tick =
-            if item.done && (item.ticked_here != Some(true) || !self.media.tracks_editable(item)) {
-                Tick::Done
-            } else if item.probe_error.is_some() {
-                Tick::Locked
-            } else if ticked {
-                Tick::On
-            } else {
-                Tick::Off
-            };
+        let tick = if item.done
+            && (item.ticked_here != Some(true) || !MediaState::tracks_editable(item))
+        {
+            Tick::Done
+        } else if item.probe_error.is_some() {
+            Tick::Locked
+        } else if ticked {
+            Tick::On
+        } else {
+            Tick::Off
+        };
         let word = |text: &str, color| RowEnd::Word(tr(ctx, text).to_owned(), color);
         let end = if let Some(frac) = item.progress {
             RowEnd::Bar(frac, percent_or_verify(ctx, frac, frac >= 0.985))
@@ -1797,7 +1824,7 @@ pub(super) fn files_label(
     }
 }
 
-fn percent_or_verify(ctx: &Context, frac: f32, verifying: bool) -> String {
+pub(super) fn percent_or_verify(ctx: &Context, frac: f32, verifying: bool) -> String {
     if verifying {
         tr(ctx, "Verifying…").to_owned()
     } else {
@@ -1843,7 +1870,7 @@ pub(super) fn open_error_line(ctx: &Context, error: &str) -> String {
     }
 }
 
-fn outcome_word(failed: bool, done: bool) -> Option<&'static str> {
+pub(super) fn outcome_word(failed: bool, done: bool) -> Option<&'static str> {
     if failed {
         Some("Error")
     } else {
@@ -1865,33 +1892,37 @@ pub(super) fn scan_result_label(report: &media::ScanReport, mode: ScanMode) -> &
     }
 }
 
-/// Opens the folder of a new file, with the file selected where the system can do that.
-fn show_in_folder(path: &Path) {
+/// Opens the folder of a new file, with the file selected where the system can do that. The
+/// folder can be on a computer that does not answer, so nobody waits for it.
+pub(super) fn show_in_folder(path: &Path) {
     use std::process::{Command, Stdio};
-    let Some(folder) = path.parent().filter(|dir| dir.is_dir()) else {
-        return;
-    };
-    #[cfg(windows)]
-    let mut command = {
-        use std::os::windows::process::CommandExt;
-        let mut command = Command::new(media::process::windows_program("explorer.exe"));
-        if path.is_file() {
-            // Explorer reads its command line by itself, so the quotes go around the path only.
-            command.raw_arg(format!("/select,\"{}\"", path.display()));
-        } else {
+    let path = path.to_owned();
+    std::thread::spawn(move || {
+        let Some(folder) = path.parent().filter(|dir| dir.is_dir()) else {
+            return;
+        };
+        #[cfg(windows)]
+        let mut command = {
+            use std::os::windows::process::CommandExt;
+            let mut command = Command::new(media::process::windows_program("explorer.exe"));
+            if path.is_file() {
+                // Explorer reads its command line by itself, so the quotes go around the path only.
+                command.raw_arg(format!("/select,\"{}\"", path.display()));
+            } else {
+                command.arg(folder);
+            }
+            command
+        };
+        #[cfg(not(windows))]
+        let mut command = {
+            let mut command = Command::new("xdg-open");
             command.arg(folder);
-        }
-        command
-    };
-    #[cfg(not(windows))]
-    let mut command = {
-        let mut command = Command::new("xdg-open");
-        command.arg(folder);
-        command
-    };
-    let _ = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+            command
+        };
+        let _ = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    });
 }

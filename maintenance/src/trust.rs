@@ -32,7 +32,16 @@ pub fn change(enable: bool) -> Result<(), String> {
         result
     }
 }
-unsafe fn find_cert_by_sha256(store: HCERTSTORE, expected: &[u8; 32]) -> *const CERT_CONTEXT {
+pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
+    let mut hash = crate::sha256::Sha256::new();
+    hash.update(data);
+    hash.finalize()
+}
+/// The caller has to free what it gets.
+pub(crate) unsafe fn find_cert_by_sha256(
+    store: HCERTSTORE,
+    expected: &[u8; 32],
+) -> *const CERT_CONTEXT {
     let mut prev: *const CERT_CONTEXT = std::ptr::null();
     loop {
         let cur = unsafe { CertEnumCertificatesInStore(store, prev) };
@@ -47,13 +56,16 @@ unsafe fn find_cert_by_sha256(store: HCERTSTORE, expected: &[u8; 32]) -> *const 
         let encoded = unsafe {
             std::slice::from_raw_parts((*cur).pbCertEncoded, (*cur).cbCertEncoded as usize)
         };
-        if crate::sha256::digest(encoded) == *expected {
+        if sha256(encoded) == *expected {
             let dup = unsafe { CertDuplicateCertificateContext(cur) };
             unsafe { CertFreeCertificateContext(cur) };
             return dup;
         }
         prev = cur;
     }
+}
+fn hex_upper(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02X}")).collect()
 }
 unsafe fn cert_fingerprints(
     cert: *const CERT_CONTEXT,
@@ -64,8 +76,8 @@ unsafe fn cert_fingerprints(
     let encoded = unsafe {
         std::slice::from_raw_parts((*cert).pbCertEncoded, (*cert).cbCertEncoded as usize)
     };
-    let sha256_bytes = crate::sha256::digest(encoded);
-    let sha256_hex = crate::sha256::hex_upper(encoded);
+    let sha256_bytes = sha256(encoded);
+    let sha256_hex = hex_upper(&sha256_bytes);
     let mut hash = [0u8; 20];
     let mut size = 20;
     if unsafe {
@@ -79,7 +91,7 @@ unsafe fn cert_fingerprints(
     {
         return Err("Cannot identify integration certificate.".into());
     }
-    let sha1_hex = hash.iter().map(|b| format!("{b:02X}")).collect::<String>();
+    let sha1_hex = hex_upper(&hash);
     Ok((sha256_bytes, sha256_hex, sha1_hex))
 }
 unsafe fn change_inner(cert: *const CERT_CONTEXT, enable: bool) -> Result<(), String> {

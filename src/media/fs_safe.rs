@@ -1,3 +1,4 @@
+use super::{MediaError, SavedFile};
 use crate::engine;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -39,7 +40,7 @@ fn parse_temp_pid(name: &str) -> Option<u32> {
 }
 
 #[cfg(windows)]
-fn is_pid_alive(pid: u32) -> bool {
+pub(super) fn is_pid_alive(pid: u32) -> bool {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -62,7 +63,7 @@ fn is_pid_alive(pid: u32) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn is_pid_alive(pid: u32) -> bool {
+pub(super) fn is_pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return true;
     }
@@ -493,22 +494,63 @@ fn still_free(wanted: &Path) -> PathBuf {
         .unwrap_or_else(|| wanted.to_path_buf())
 }
 
-/// Verifies `temp` before touching the source or placing `final_target`.
-/// Returns `(output_path, original_trashed, optional_trash_warning)`.
-#[cfg(test)]
-pub fn finalize_media_output(
-    temp: &Path,
-    source: &Path,
-    final_target: &Path,
-    replace_original: bool,
-    verify: impl FnOnce(&Path) -> Result<(), String>,
-) -> Result<(PathBuf, bool, Option<String>), String> {
-    let never = AtomicBool::new(false);
-    finalize_media_output_cancelable(temp, source, final_target, replace_original, &never, verify)
+/// A file beside the finished ones that is deleted again, unless it was moved to its own place.
+pub struct TempFileGuard(pub PathBuf);
+
+impl TempFileGuard {
+    pub fn new(dir: &Path, ext: &str) -> Result<Self, MediaError> {
+        create_sibling_temp_path(dir, ext)
+            .map(Self)
+            .map_err(MediaError::Failed)
+    }
+
+    pub fn with_text(dir: &Path, ext: &str, text: &str) -> Result<Self, MediaError> {
+        let guard = Self::new(dir, ext)?;
+        fs::write(engine::extended_path(&guard.0), text.as_bytes())
+            .map_err(|e| MediaError::Failed(e.to_string()))?;
+        Ok(guard)
+    }
 }
 
-/// Same as `finalize_media_output`, honoring `cancel` before committing any file move.
-pub fn finalize_media_output_cancelable(
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(engine::extended_path(&self.0));
+    }
+}
+
+/// Puts the finished file in its place, after `verify` has looked at it.
+pub fn place(
+    temp: &Path,
+    source: &Path,
+    target: &Path,
+    replace_original: bool,
+    cancel: &AtomicBool,
+    verify: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<SavedFile, MediaError> {
+    let placed = finalize_media_output(temp, source, target, replace_original, cancel, verify);
+    match placed {
+        Ok((output_path, original_trashed, trash_warning)) => Ok(SavedFile {
+            output_path,
+            original_trashed,
+            trash_warning,
+        }),
+        Err(e) if e == "Canceled." => Err(MediaError::Canceled),
+        Err(e) => Err(MediaError::Failed(e)),
+    }
+}
+
+/// The folder of a video and how big the video is.
+pub fn folder_and_size(source: &Path) -> Result<(&Path, u64), MediaError> {
+    let folder = source.parent();
+    let folder = folder.ok_or_else(|| MediaError::Failed("Invalid source path.".into()))?;
+    let meta = fs::symlink_metadata(engine::extended_path(source));
+    let meta = meta.map_err(|e| MediaError::Failed(e.to_string()))?;
+    Ok((folder, meta.len()))
+}
+
+/// Verifies `temp` before touching the source or placing `final_target`, and honors `cancel` until
+/// the first file is moved. Returns `(output_path, original_trashed, optional_trash_warning)`.
+fn finalize_media_output(
     temp: &Path,
     source: &Path,
     final_target: &Path,
@@ -648,7 +690,9 @@ mod tests {
         let out = root.join("ep.mp4");
         fs::write(&src, b"source").unwrap();
         fs::write(&tmp, b"bad").unwrap();
-        let err = finalize_media_output(&tmp, &src, &out, true, |_| Err("bad streams".into()));
+        let err = finalize_media_output(&tmp, &src, &out, true, &AtomicBool::new(false), |_| {
+            Err("bad streams".into())
+        });
         assert!(err.is_err());
         assert!(src.exists());
         assert!(!tmp.exists());
@@ -667,7 +711,9 @@ mod tests {
         fs::write(&out, b"someone else's").unwrap();
         let tmp = create_sibling_temp_path(&root, "mp4").unwrap();
         fs::write(&tmp, b"new").unwrap();
-        let (saved, ..) = finalize_media_output(&tmp, &src, &out, false, |_| Ok(())).unwrap();
+        let (saved, ..) =
+            finalize_media_output(&tmp, &src, &out, false, &AtomicBool::new(false), |_| Ok(()))
+                .unwrap();
         assert_eq!(saved, root.join("ep (2).mp4"));
         assert_eq!(fs::read(&out).unwrap(), b"someone else's");
         assert_eq!(fs::read(&saved).unwrap(), b"new");
@@ -682,7 +728,8 @@ mod tests {
         let src = root.join("ep.mkv");
         let tmp = create_sibling_temp_path(&root, "mkv").unwrap();
         fs::write(&src, b"original-bytes").unwrap();
-        let err = finalize_media_output(&tmp, &src, &src, true, |_| Ok(()));
+        let err =
+            finalize_media_output(&tmp, &src, &src, true, &AtomicBool::new(false), |_| Ok(()));
         assert!(err.is_err());
         assert_eq!(fs::read(&src).unwrap(), b"original-bytes");
         assert!(!tmp.exists());

@@ -1,6 +1,6 @@
 # Ars for Linux
 
-Unpack the download and open `ars`. It has five tools: Rename Videos, Change Format, Diagnose & Fix, Recover Video, and Audio & Subtitles. Your original videos are kept unless you turn on **Replace original**.
+Unpack the download and open `ars`. It has a video player and seven tools: Rename Videos, Change Format, Compress, Trim & Join, Diagnose & Fix, Recover Video, and Audio & Subtitles. Your original videos are kept unless you turn on **Replace original**.
 
 To add Ars to your app menu, open a terminal in this folder and run:
 

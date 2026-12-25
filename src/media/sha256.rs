@@ -1,8 +1,5 @@
-//! Streaming pure-Rust FIPS 180-4 SHA-256 hasher (zero external crates).
-
-use std::fs::File;
-use std::io::Read;
-use std::path::Path;
+//! Streaming pure-Rust FIPS 180-4 SHA-256 hasher (zero external crates). Ars and its maintenance
+//! program both use this file.
 
 const K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -123,32 +120,13 @@ impl Sha256 {
     }
 }
 
-pub fn hex_lower(bytes: &[u8; 32]) -> String {
-    use std::fmt::Write;
-    let mut s = String::with_capacity(64);
-    for b in bytes {
-        let _ = write!(s, "{b:02x}");
-    }
-    s
-}
-
-pub fn sha256_file(path: &Path) -> Result<String, String> {
-    let mut file = File::open(crate::engine::extended_path(path)).map_err(|e| e.to_string())?;
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        let n = file.read(&mut buf).map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hex_lower(&hasher.finalize()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hex_lower(bytes: &[u8; 32]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
 
     #[test]
     fn matches_nist_vectors_streaming() {
@@ -172,18 +150,6 @@ mod tests {
         assert_eq!(
             hex_lower(&h2.finalize()),
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
-        );
-    }
-
-    #[test]
-    fn hashes_file_streaming() {
-        let path = std::env::temp_dir().join(format!("ars-sha-test-{}.bin", std::process::id()));
-        std::fs::write(&path, b"abc").unwrap();
-        let got = sha256_file(&path).unwrap();
-        let _ = std::fs::remove_file(&path);
-        assert_eq!(
-            got,
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
     }
 }

@@ -4,7 +4,11 @@ use crate::{Context, StartupSelection};
 use std::{
     io,
     path::Path,
-    sync::{Arc, Mutex, OnceLock, mpsc},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -21,9 +25,14 @@ use windows_sys::Win32::{
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const PROTOCOL: usize = 0x414e0001;
 static INBOX: OnceLock<Arc<Inbox>> = OnceLock::new();
+/// What the running Ars answers.
+const ACCEPTED: usize = 1;
+const CLOSING: usize = 2;
 struct Inbox {
     receiver: Mutex<mpsc::Receiver<Option<StartupSelection>>>,
     context: Mutex<Option<Context>>,
+    /// This Ars has no window any more and only saves. The next one waits for that.
+    is_closing: AtomicBool,
 }
 struct Listener {
     sender: mpsc::SyncSender<Option<StartupSelection>>,
@@ -98,6 +107,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                     return 0;
                 }
                 let state = &*state;
+                if state.inbox.is_closing.load(Ordering::Acquire) {
+                    return CLOSING as LRESULT;
+                }
                 if state.sender.try_send(selection).is_err() {
                     return 0;
                 }
@@ -106,7 +118,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                 {
                     context.request_repaint();
                 }
-                1
+                ACCEPTED as LRESULT
             }
             WM_CLOSE => {
                 DestroyWindow(hwnd);
@@ -138,6 +150,7 @@ fn listen(profile: &Path) -> io::Result<Option<(Primary, Arc<Inbox>)>> {
     let inbox = Arc::new(Inbox {
         receiver: Mutex::new(receiver),
         context: Mutex::new(None),
+        is_closing: AtomicBool::new(false),
     });
     let worker_inbox = inbox.clone();
     let (ready, started) = mpsc::sync_channel(1);
@@ -212,30 +225,22 @@ fn listen(profile: &Path) -> io::Result<Option<(Primary, Arc<Inbox>)>> {
         inbox,
     )))
 }
-fn forward(profile: &Path, selection: Option<StartupSelection>) -> io::Result<()> {
+/// Hands `selection` to the Ars that is running. Says no when that one is just going away.
+fn forward(profile: &Path, selection: &Option<StartupSelection>) -> io::Result<bool> {
     let class = wide("Ars.Activation.Window");
     let title = wide(&name(profile));
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let window = loop {
-        let window = unsafe {
-            FindWindowExW(
-                HWND_MESSAGE,
-                std::ptr::null_mut(),
-                class.as_ptr(),
-                title.as_ptr(),
-            )
-        };
-        if !window.is_null() {
-            break window;
-        }
-        if Instant::now() >= deadline {
-            return Err(io::Error::other(
-                "The running Ars window is not responding.",
-            ));
-        }
-        thread::sleep(Duration::from_millis(40));
+    let window = unsafe {
+        FindWindowExW(
+            HWND_MESSAGE,
+            std::ptr::null_mut(),
+            class.as_ptr(),
+            title.as_ptr(),
+        )
     };
-    let bytes = serde_json::to_vec(&selection)?;
+    if window.is_null() {
+        return Ok(false);
+    }
+    let bytes = serde_json::to_vec(selection)?;
     if bytes.len() > MAX_BYTES {
         return Err(io::Error::other("Selection is too large."));
     }
@@ -272,60 +277,87 @@ fn forward(profile: &Path, selection: Option<StartupSelection>) -> io::Result<()
                 "Ars could not accept the selection. Try again after the current operation finishes.",
             ));
         }
-        if result != 1 {
+        if result == CLOSING {
+            return Ok(false);
+        }
+        if result != ACCEPTED {
             return Err(io::Error::other(
                 "Ars could not accept the selection. Try again after the current operation finishes.",
             ));
         }
     }
-    Ok(())
+    Ok(true)
 }
-pub fn start(_data: &Path, selection: Option<StartupSelection>) -> io::Result<Option<Primary>> {
+/// The player and the tools each have one window.
+///
+/// Returns what this one has to open, or nothing when another Ars has taken it over.
+pub fn start(
+    is_player: bool,
+    selection: Option<StartupSelection>,
+) -> io::Result<Option<(Primary, Option<StartupSelection>)>> {
     // USERPROFILE stays the same with and without sparse-package identity.
     // AppData filesystem paths can be redirected by Windows for packaged launches.
     let profile = std::env::var_os("USERPROFILE")
         .ok_or_else(|| io::Error::other("Windows user profile is unavailable."))?;
-    let profile = Path::new(&profile);
-    match listen(profile)? {
-        Some((primary, inbox)) => {
-            INBOX
-                .set(inbox)
-                .map_err(|_| io::Error::other("App activation already initialized."))?;
-            Ok(Some(primary))
+    let mut profile = std::path::PathBuf::from(profile);
+    if is_player {
+        profile.push("player");
+    }
+    let Some((primary, inbox, selection)) = open_or_forward(&profile, selection)? else {
+        return Ok(None);
+    };
+    INBOX
+        .set(inbox)
+        .map_err(|_| io::Error::other("App activation already initialized."))?;
+    Ok(Some((primary, selection)))
+}
+type Opened = (Primary, Arc<Inbox>, Option<StartupSelection>);
+fn open_or_forward(
+    profile: &Path,
+    mut selection: Option<StartupSelection>,
+) -> io::Result<Option<Opened>> {
+    let mut is_readable = false;
+    // The other one may be starting or closing, which can take as long as the disk is busy.
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        if let Some((primary, inbox)) = listen(profile)? {
+            return Ok(Some((primary, inbox, selection)));
         }
-        None => {
+        if !is_readable {
+            is_readable = true;
             // Consume a package-local manifest in the launching process. The existing
             // un-packaged UI cannot reliably read a path redirected by package identity.
-            let selection = match selection {
-                Some(StartupSelection::Request(path)) => Some(StartupSelection::Files(
-                    crate::selection::read_request(&path, &crate::selection::directory())
-                        .map_err(io::Error::other)?,
-                )),
-                Some(StartupSelection::RemuxRequest(path)) => Some(StartupSelection::RemuxFiles(
-                    crate::selection::read_request(&path, &crate::selection::directory())
-                        .map_err(io::Error::other)?,
-                )),
-                Some(StartupSelection::DiagnoseRequest(path)) => {
-                    Some(StartupSelection::DiagnoseFiles(
-                        crate::selection::read_request(&path, &crate::selection::directory())
-                            .map_err(io::Error::other)?,
-                    ))
-                }
-                Some(StartupSelection::RecoverRequest(path)) => {
-                    Some(StartupSelection::RecoverFiles(
-                        crate::selection::read_request(&path, &crate::selection::directory())
-                            .map_err(io::Error::other)?,
-                    ))
-                }
-                Some(StartupSelection::TracksRequest(path)) => Some(StartupSelection::TracksFiles(
-                    crate::selection::read_request(&path, &crate::selection::directory())
-                        .map_err(io::Error::other)?,
-                )),
+            use StartupSelection::*;
+            let read = |path: std::path::PathBuf| {
+                crate::selection::read_request(&path, &crate::selection::directory())
+                    .map_err(io::Error::other)
+            };
+            selection = match selection {
+                Some(Request(path)) => Some(Files(read(path)?)),
+                Some(RemuxRequest(path)) => Some(RemuxFiles(read(path)?)),
+                Some(CompressRequest(path)) => Some(CompressFiles(read(path)?)),
+                Some(TrimRequest(path)) => Some(TrimFiles(read(path)?)),
+                Some(DiagnoseRequest(path)) => Some(DiagnoseFiles(read(path)?)),
+                Some(RecoverRequest(path)) => Some(RecoverFiles(read(path)?)),
+                Some(TracksRequest(path)) => Some(TracksFiles(read(path)?)),
                 other => other,
             };
-            forward(profile, selection)?;
-            Ok(None)
         }
+        if forward(profile, &selection)? {
+            return Ok(None);
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::other(
+                "The running Ars window is not responding.",
+            ));
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+/// From here on, another start of Ars waits until this one is gone.
+pub fn close() {
+    if let Some(inbox) = INBOX.get() {
+        inbox.is_closing.store(true, Ordering::Release);
     }
 }
 pub fn attach(ctx: &Context) {
@@ -349,14 +381,34 @@ mod tests {
         let files = vec![std::path::PathBuf::from(
             r"C:\Videos\random capture 日本語.mp4",
         )];
-        forward(&profile, Some(StartupSelection::Files(files.clone()))).unwrap();
+        assert!(forward(&profile, &Some(StartupSelection::Files(files.clone()))).unwrap());
         let selection = inbox.receiver.lock().unwrap().try_recv().unwrap();
         assert!(matches!(selection, Some(StartupSelection::Files(received)) if received == files));
-        forward(&profile, None).unwrap();
+        assert!(forward(&profile, &None).unwrap());
         assert!(inbox.receiver.lock().unwrap().try_recv().unwrap().is_none());
         drop(primary);
         let (primary, _) = listen(&profile).unwrap().unwrap();
         drop(primary);
+    }
+    /// Closing one video and opening the next one right away.
+    #[test]
+    fn a_start_waits_for_the_one_that_is_closing() {
+        let profile = std::env::temp_dir().join(format!("ars-closing-{}", std::process::id()));
+        let (primary, inbox) = listen(&profile).unwrap().unwrap();
+        inbox.is_closing.store(true, Ordering::Release);
+        let files = vec![std::path::PathBuf::from(r"C:\Videos\next.mp4")];
+        let selection = Some(StartupSelection::PlayFiles(files.clone()));
+        let next = thread::spawn(move || {
+            let (_primary, _, selection) = open_or_forward(&profile, selection).unwrap().unwrap();
+            selection
+        });
+        // It is still saving. The next one may neither give up nor hand its file over.
+        thread::sleep(Duration::from_millis(300));
+        assert!(!next.is_finished());
+        assert!(inbox.receiver.lock().unwrap().try_recv().is_err());
+        drop(primary);
+        let selection = next.join().unwrap();
+        assert!(matches!(selection, Some(StartupSelection::PlayFiles(kept)) if kept == files));
     }
     #[test]
     fn separate_process_hands_off_without_starting_another_primary() {
@@ -384,12 +436,7 @@ mod tests {
         let profile =
             std::path::PathBuf::from(std::env::var_os("ARS_TEST_ACTIVATION_PROFILE").unwrap());
         assert!(listen(&profile).unwrap().is_none());
-        forward(
-            &profile,
-            Some(StartupSelection::Files(vec![std::path::PathBuf::from(
-                r"C:\Videos\2026-10-26 22-10-06.mp4",
-            )])),
-        )
-        .unwrap();
+        let file = std::path::PathBuf::from(r"C:\Videos\2026-10-26 22-10-06.mp4");
+        assert!(forward(&profile, &Some(StartupSelection::Files(vec![file]))).unwrap());
     }
 }

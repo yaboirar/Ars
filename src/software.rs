@@ -1,4 +1,5 @@
-﻿//! Native pixel-buffer integration. No GPU device, shader compiler, or web runtime.
+//! Native pixel-buffer integration. No GPU device, shader compiler, or web runtime.
+use crate::video_layer::{self, Area, VideoFrame, is_empty, overlap};
 use crate::{App, Context, StartupSelection};
 use eframe::egui::{self, ViewportId};
 use egui_software_backend::{BufferMutRef, ColorFieldOrder, EguiSoftwareRender};
@@ -18,14 +19,26 @@ use winit::{
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     window::{Window, WindowId},
 };
-struct Wake {
-    when: Instant,
-    vsync: bool,
+enum Wake {
+    /// Something asked to be drawn at this time.
+    At(Instant),
+    /// The screen starts on its next picture.
+    #[cfg(windows)]
+    Refresh,
+    /// Look whether something is due. Comes while Windows moves or resizes the window, because
+    /// the event loop has no timers then.
+    #[cfg(windows)]
+    Tick,
 }
+/// How often the app runs while nobody can see it: enough for its timers and for the next video.
+const HIDDEN_PAUSE: Duration = Duration::from_millis(30);
+/// A covered window is still drawn this often, for its preview on the taskbar.
+const COVERED_REFRESH: Duration = Duration::from_secs(1);
+#[cfg(windows)]
+const COVER_CHECK: Duration = Duration::from_millis(250);
 #[cfg(windows)]
 struct VsyncPacer {
     state: Arc<(std::sync::Mutex<(bool, bool)>, std::sync::Condvar)>,
-    thread: Option<std::thread::JoinHandle<()>>,
 }
 #[cfg(windows)]
 impl VsyncPacer {
@@ -35,15 +48,20 @@ impl VsyncPacer {
             std::sync::Condvar::new(),
         ));
         let bg = Arc::clone(&state);
-        let thread = std::thread::Builder::new()
+        // Nobody waits for this thread at the end: with the screen off, DwmFlush can take forever.
+        let _ = std::thread::Builder::new()
             .name("ars-vsync".into())
             .spawn(move || {
                 let (lock, cv) = &*bg;
                 loop {
                     {
-                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut guard = lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         while !guard.0 && !guard.1 {
-                            guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                            guard = cv
+                                .wait(guard)
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
                         }
                         if guard.1 {
                             break;
@@ -55,23 +73,18 @@ impl VsyncPacer {
                     if hr < 0 {
                         std::thread::sleep(Duration::from_millis(8));
                     }
-                    if proxy
-                        .send_event(Wake {
-                            when: Instant::now(),
-                            vsync: true,
-                        })
-                        .is_err()
-                    {
+                    if proxy.send_event(Wake::Refresh).is_err() {
                         break;
                     }
                 }
-            })
-            .ok();
-        Self { state, thread }
+            });
+        Self { state }
     }
     fn arm(&self) {
         let (lock, cv) = &*self.state;
-        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !guard.0 && !guard.1 {
             guard.0 = true;
             cv.notify_one();
@@ -81,26 +94,104 @@ impl VsyncPacer {
 #[cfg(windows)]
 impl Drop for VsyncPacer {
     fn drop(&mut self) {
-        {
-            let (lock, cv) = &*self.state;
-            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            guard.1 = true;
-            cv.notify_all();
-        }
-        if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
-        }
+        let (lock, cv) = &*self.state;
+        let mut guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.1 = true;
+        cv.notify_all();
     }
 }
+/// A picture on the graphics card, where it goes, and the part of that which is seen.
+#[cfg(windows)]
+type CardVideo = (Arc<crate::media::playback::GpuFrame>, Area, Area);
+
+#[cfg(windows)]
+struct Card {
+    presenter: crate::media::playback::Presenter,
+    /// The whole interface. Empty while nothing is on the video, which is most of the time.
+    interface: Vec<[u8; 4]>,
+    video: Option<CardVideo>,
+}
+
+#[cfg(windows)]
+impl Card {
+    fn new(window: &Window) -> Option<Self> {
+        let device = crate::media::playback::SharedDevice::create()?;
+        let size = window.inner_size();
+        let size = [size.width, size.height];
+        let handle = native_handle(window)?;
+        Some(Self {
+            presenter: crate::media::playback::Presenter::new(device, handle, size)?,
+            interface: Vec::new(),
+            video: None,
+        })
+    }
+
+    /// Gets everything ready for `present`. Returns whether anything looks different now.
+    fn draw(
+        &mut self,
+        scene: &mut Scene,
+        size: [u32; 2],
+        pieces: Vec<egui::ClippedPrimitive>,
+        pixels_per_point: f32,
+        background: [u8; 4],
+    ) -> Result<bool, String> {
+        let area = size[0] as usize * size[1] as usize;
+        let video = pieces.iter().find_map(|p| card_video(p, pixels_per_point));
+        let id = |video: &Option<CardVideo>| video.as_ref().map(|(frame, ..)| frame.id);
+        let is_other_picture = id(&self.video) != id(&video);
+        scene.start_over |= self.interface.len() != area || self.video.is_some() != video.is_some();
+        let region = scene.changes(&pieces, size, pixels_per_point, background);
+        let shown = scene.shown.iter().filter(|d| !is_empty(d.area));
+        if video.is_some() && shown.count() == 1 {
+            // Only the video: there is nothing to draw, to keep or to blend.
+            self.interface = Vec::new();
+            self.presenter.remove_overlay();
+        } else if !is_empty(region) {
+            self.interface.resize(area, [0; 4]);
+            scene.draw(&mut self.interface, pieces, region, video.is_some());
+            self.presenter.upload(size, &self.interface, region)?;
+        }
+        self.video = video;
+        Ok(!is_empty(region) || is_other_picture)
+    }
+
+    /// What `present` shows, as red, green, blue.
+    fn picture(&self, size: [u32; 2], background: [u8; 4]) -> Vec<u8> {
+        let nothing = vec![[0; 4]; size[0] as usize * size[1] as usize];
+        let interface = Some(&self.interface).filter(|i| !i.is_empty());
+        let interface = interface.unwrap_or(&nothing);
+        compose_screenshot_rgb(size, background, interface, self.video.as_ref())
+    }
+
+    fn present(&mut self, size: [u32; 2], background: [u8; 4]) -> Result<(), String> {
+        let video = self.video.as_ref().map(|(f, to, seen)| (&**f, *to, *seen));
+        let background = if video.is_some() {
+            [0, 0, 0, 255]
+        } else {
+            background
+        };
+        self.presenter.present(size, background, video)
+    }
+}
+
 struct Runner {
-    // Surface must be released before its context/window.
+    // Both must be released before the window, and the surface before its context.
+    /// Draws the window on the graphics card. Only the player does.
+    #[cfg(windows)]
+    card: Option<Card>,
+    #[cfg(windows)]
+    card_lost: Option<Instant>,
     surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
     buffer_context: Option<softbuffer::Context<Arc<Window>>>,
     input: Option<egui_winit::State>,
     window: Option<Arc<Window>>,
     ctx: Context,
     in_run: Arc<AtomicBool>,
-    painter: EguiSoftwareRender,
+    scene: Scene,
+    /// The part that the last redraw changed.
+    last_change: Area,
     app: Option<App>,
     viewport: egui::ViewportBuilder,
     smoke: Option<PathBuf>,
@@ -110,14 +201,21 @@ struct Runner {
     frame_interval: Duration,
     needs_paint: bool,
     painted_size: Option<(u32, u32)>,
-    last_frame_hash: Option<u64>,
-    last_dark_mode: Option<bool>,
+    painted_at: Option<Instant>,
     #[cfg(windows)]
     vsync: VsyncPacer,
     #[cfg(windows)]
     damage_tracked: bool,
+    /// When we last looked whether other windows cover this one, and what we saw.
+    #[cfg(windows)]
+    cover: Option<(Instant, bool)>,
+    #[cfg(windows)]
+    full_screen: bool,
     #[cfg(target_os = "linux")]
     drag_after_restore: bool,
+    /// What the X server says about other windows on top.
+    #[cfg(target_os = "linux")]
+    obscured: bool,
     events: Vec<egui::Event>,
     close_requested: bool,
     error: Option<String>,
@@ -134,62 +232,271 @@ fn monitor_frame_interval(window: &Window) -> Duration {
             .and_then(|m| m.refresh_rate_millihertz()),
     )
 }
-fn hash_primitives(primitives: &[egui::ClippedPrimitive], pixels_per_point: f32) -> u64 {
+/// What the buffer of the window shows, to find out which part of it has to be drawn again.
+struct Scene {
+    painter: EguiSoftwareRender,
+    shown: Vec<Drawn>,
+    window: Area,
+    pixels_per_point: f32,
+    background: [u8; 4],
+    /// Nothing in the buffer can be kept.
+    start_over: bool,
+    textures_changed: bool,
+}
+/// One piece of the interface, or a video picture.
+#[derive(Clone, Copy, PartialEq)]
+struct Drawn {
+    hash: u64,
+    area: Area,
+}
+const NOTHING: Area = [0; 4];
+fn join(a: Area, b: Area) -> Area {
+    if is_empty(a) {
+        return b;
+    }
+    if is_empty(b) {
+        return a;
+    }
+    [
+        a[0].min(b[0]),
+        a[1].min(b[1]),
+        a[2].max(b[2]),
+        a[3].max(b[3]),
+    ]
+}
+fn covers(outer: Area, inner: Area) -> bool {
+    overlap(outer, inner) == inner
+}
+fn video(primitive: &egui::epaint::Primitive) -> Option<(egui::Rect, &VideoFrame)> {
+    match primitive {
+        egui::epaint::Primitive::Callback(c) => Some((c.rect, c.callback.downcast_ref()?)),
+        egui::epaint::Primitive::Mesh(_) => None,
+    }
+}
+/// The renderer goes this many pixels past the end of a clip rectangle.
+const CLIP_EXTRA: f32 = 1.5;
+/// The pixels that the renderer keeps to for this clip rectangle.
+fn clip_area(clip: egui::Rect, pixels_per_point: f32) -> Area {
+    let near = |v: f32| (v * pixels_per_point + 0.5).clamp(0., 1e6) as i32;
+    let far = |v: f32| (v * pixels_per_point + CLIP_EXTRA + 0.5).clamp(0., 1e6) as i32;
+    [
+        near(clip.min.x),
+        near(clip.min.y),
+        far(clip.max.x),
+        far(clip.max.y),
+    ]
+}
+/// Makes the renderer keep to `region` as well.
+fn clip_to(clip: &mut egui::Rect, region: Area, pixels_per_point: f32) {
+    let near = |v: i32| v as f32 / pixels_per_point;
+    let far = |v: i32| (v as f32 - CLIP_EXTRA - 0.25) / pixels_per_point;
+    clip.min = clip.min.max(egui::pos2(near(region[0]), near(region[1])));
+    clip.max = clip.max.min(egui::pos2(far(region[2]), far(region[3])));
+}
+fn describe(piece: &egui::ClippedPrimitive, pixels_per_point: f32) -> Drawn {
     const OFFSET: u64 = 0xcbf29ce484222325;
     const PRIME: u64 = 0x100000001b3;
-    #[inline(always)]
-    fn mix(h: &mut u64, v: u64) {
-        *h ^= v;
-        *h = h.wrapping_mul(PRIME);
+    let mut hash = OFFSET;
+    let mut mix = |v: u64| hash = (hash ^ v).wrapping_mul(PRIME);
+    let pair = |a: f32, b: f32| u64::from(a.to_bits()) | (u64::from(b.to_bits()) << 32);
+    let clip = piece.clip_rect;
+    mix(pair(clip.min.x, clip.min.y));
+    mix(pair(clip.max.x, clip.max.y));
+    let area = match &piece.primitive {
+        egui::epaint::Primitive::Mesh(mesh) => {
+            mix(match mesh.texture_id {
+                egui::TextureId::Managed(id) => id,
+                egui::TextureId::User(id) => id ^ 0x9e3779b97f4a7c15,
+            });
+            mix(mesh.vertices.len() as u64);
+            mix(mesh.indices.len() as u64);
+            let mut bounds = egui::Rect::NOTHING;
+            for v in &mesh.vertices {
+                bounds.extend_with(v.pos);
+                mix(pair(v.pos.x, v.pos.y));
+                mix(pair(v.uv.x, v.uv.y));
+                mix(u64::from(u32::from_le_bytes(v.color.to_array())));
+            }
+            for chunk in mesh.indices.chunks(2) {
+                let hi = chunk.get(1).map_or(0, |&x| u64::from(x) << 32);
+                mix(u64::from(chunk[0]) | hi);
+            }
+            let [l, t, r, b] = video_layer::to_pixels(bounds, pixels_per_point);
+            let bounds = [l - 1, t - 1, r + 1, b + 1];
+            overlap(bounds, clip_area(clip, pixels_per_point))
+        }
+        callback => match video(callback) {
+            Some((rect, frame)) => {
+                mix(pair(rect.min.x, rect.min.y));
+                mix(pair(rect.max.x, rect.max.y));
+                // The interface stays as it is when the graphics card has another picture below it.
+                if frame.gpu.is_none() {
+                    mix(frame.id);
+                    mix(Arc::as_ptr(&frame.pixels) as u64);
+                }
+                overlap(
+                    video_layer::to_pixels(rect, pixels_per_point),
+                    video_layer::to_pixels(clip, pixels_per_point),
+                )
+            }
+            None => NOTHING,
+        },
+    };
+    Drawn { hash, area }
+}
+#[cfg(windows)]
+fn card_video(piece: &egui::ClippedPrimitive, pixels_per_point: f32) -> Option<CardVideo> {
+    let (rect, frame) = video(&piece.primitive)?;
+    let gpu = Arc::clone(frame.gpu.as_ref()?);
+    let to = video_layer::to_pixels(rect, pixels_per_point);
+    let clip = video_layer::to_pixels(piece.clip_rect, pixels_per_point);
+    Some((gpu, to, overlap(to, clip)))
+}
+fn fill(pixels: &mut [[u8; 4]], width: usize, area: Area, color: [u8; 4]) {
+    let [l, t, r, b] = area.map(|v| v.max(0) as usize);
+    for y in t..b {
+        pixels[y * width + l..y * width + r.max(l)].fill(color);
     }
-    let mut h = OFFSET;
-    mix(&mut h, u64::from(pixels_per_point.to_bits()));
-    mix(&mut h, primitives.len() as u64);
-    for cp in primitives {
-        mix(
-            &mut h,
-            u64::from(cp.clip_rect.min.x.to_bits())
-                | (u64::from(cp.clip_rect.min.y.to_bits()) << 32),
-        );
-        mix(
-            &mut h,
-            u64::from(cp.clip_rect.max.x.to_bits())
-                | (u64::from(cp.clip_rect.max.y.to_bits()) << 32),
-        );
-        match &cp.primitive {
-            egui::epaint::Primitive::Mesh(mesh) => {
-                mix(
-                    &mut h,
-                    match mesh.texture_id {
-                        egui::TextureId::Managed(id) => id,
-                        egui::TextureId::User(id) => id ^ 0x9e3779b97f4a7c15,
-                    },
-                );
-                mix(&mut h, mesh.vertices.len() as u64);
-                mix(&mut h, mesh.indices.len() as u64);
-                for v in &mesh.vertices {
-                    mix(
-                        &mut h,
-                        u64::from(v.pos.x.to_bits()) | (u64::from(v.pos.y.to_bits()) << 32),
-                    );
-                    mix(
-                        &mut h,
-                        u64::from(v.uv.x.to_bits()) | (u64::from(v.uv.y.to_bits()) << 32),
-                    );
-                    mix(&mut h, u64::from(u32::from_le_bytes(v.color.to_array())));
-                }
-                for chunk in mesh.indices.chunks(2) {
-                    let lo = u64::from(chunk[0]);
-                    let hi = chunk.get(1).map_or(0, |&x| u64::from(x) << 32);
-                    mix(&mut h, lo | hi);
-                }
-            }
-            egui::epaint::Primitive::Callback(_) => {
-                mix(&mut h, 0x55aa55aa);
-            }
+}
+impl Scene {
+    fn new() -> Self {
+        Self {
+            // Direct rendering avoids per-frame multi-MB cached primitive allocations and
+            // triple-pass full-screen alpha blending during scrolling and animations.
+            painter: EguiSoftwareRender::new(ColorFieldOrder::Bgra).with_caching(false),
+            shown: Vec::new(),
+            window: NOTHING,
+            pixels_per_point: 1.,
+            background: [0; 4],
+            start_over: true,
+            textures_changed: false,
         }
     }
-    h
+    /// Takes in new textures and forgets old ones, without drawing anything.
+    fn textures(&mut self, delta: &egui::TexturesDelta) {
+        if delta.is_empty() {
+            return;
+        }
+        self.textures_changed |= !delta.set.is_empty();
+        let nowhere = &mut [[0; 4]];
+        self.painter
+            .render(&mut BufferMutRef::new(nowhere, 1, 1), &[], delta, 1.);
+    }
+    /// Which part of the window looks different from what was drawn last. `draw` has to follow.
+    fn changes(
+        &mut self,
+        pieces: &[egui::ClippedPrimitive],
+        size: [u32; 2],
+        pixels_per_point: f32,
+        background: [u8; 4],
+    ) -> Area {
+        let window = [0, 0, size[0] as i32, size[1] as i32];
+        self.start_over |= self.window != window
+            || self.pixels_per_point != pixels_per_point
+            || self.background != background;
+        self.window = window;
+        self.pixels_per_point = pixels_per_point;
+        self.background = background;
+        let new: Vec<Drawn> = pieces
+            .iter()
+            .map(|p| describe(p, pixels_per_point))
+            .collect();
+        let old = std::mem::replace(&mut self.shown, new);
+        if std::mem::take(&mut self.textures_changed) || self.start_over {
+            return window;
+        }
+        let new = &self.shown;
+        let changed = if old.len() == new.len() {
+            old.iter()
+                .zip(new)
+                .filter(|(a, b)| a != b)
+                .fold(NOTHING, |all, (a, b)| join(all, join(a.area, b.area)))
+        } else {
+            // Something came or went: everything before and after it is still the same.
+            let same = |(a, b): &(&Drawn, &Drawn)| a == b;
+            let before = old.iter().zip(new).take_while(same).count();
+            let rest = old.len().min(new.len()) - before;
+            let ends = old.iter().rev().zip(new.iter().rev());
+            let after = ends.take(rest).take_while(same).count();
+            old[before..old.len() - after]
+                .iter()
+                .chain(&new[before..new.len() - after])
+                .fold(NOTHING, |all, d| join(all, d.area))
+        };
+        overlap(changed, window)
+    }
+    /// Draws `region` again and leaves every other pixel alone. `pieces` are the ones that
+    /// `changes` has seen. What has nothing on it is left see-through when it is drawn `over_video`.
+    fn draw(
+        &mut self,
+        pixels: &mut [[u8; 4]],
+        pieces: Vec<egui::ClippedPrimitive>,
+        region: Area,
+        over_video: bool,
+    ) {
+        let [_, _, w, h] = self.window;
+        let (width, height) = (w as usize, h as usize);
+        let pixels_per_point = self.pixels_per_point;
+        // What a video picture hides does not have to be drawn.
+        let first = pieces.iter().zip(&self.shown).rposition(|(p, d)| {
+            let video = video(&p.primitive).filter(|(_, frame)| frame.gpu.is_none());
+            video.is_some() && covers(d.area, region)
+        });
+        if over_video {
+            fill(pixels, width, overlap(region, self.window), [0; 4]);
+        } else if first.is_none() {
+            let edges = [
+                [0, 0, w, 2],
+                [0, h - 2, w, h],
+                [0, 0, 2, h],
+                [w - 2, 0, w, h],
+            ];
+            let areas = if self.start_over {
+                &[self.window][..]
+            } else {
+                &edges
+            };
+            for &area in areas {
+                fill(pixels, width, overlap(area, region), self.background);
+            }
+        }
+        self.start_over = false;
+        let mut batch = Vec::with_capacity(pieces.len());
+        let mut flush = |batch: &mut Vec<egui::ClippedPrimitive>, pixels: &mut [[u8; 4]]| {
+            if !batch.is_empty() {
+                self.painter.render(
+                    &mut BufferMutRef::new(pixels, width, height),
+                    batch,
+                    &egui::TexturesDelta::default(),
+                    pixels_per_point,
+                );
+                batch.clear();
+            }
+        };
+        let pieces = pieces.into_iter().zip(&self.shown);
+        for (mut piece, drawn) in pieces.skip(first.unwrap_or(0)) {
+            if is_empty(overlap(drawn.area, region)) {
+                continue;
+            }
+            if let Some((rect, frame)) = video(&piece.primitive) {
+                flush(&mut batch, pixels);
+                let seen = overlap(drawn.area, region);
+                if frame.gpu.is_some() {
+                    // The graphics card puts it there.
+                    fill(pixels, width, seen, [0; 4]);
+                } else {
+                    let to = video_layer::to_pixels(rect, pixels_per_point);
+                    video_layer::draw(pixels, width, to, seen, frame);
+                }
+            } else {
+                if region != self.window {
+                    clip_to(&mut piece.clip_rect, region, pixels_per_point);
+                }
+                batch.push(piece);
+            }
+        }
+        flush(&mut batch, pixels);
+    }
 }
 fn next_due(
     requested: Instant,
@@ -211,18 +518,57 @@ impl Runner {
             self.due,
         ));
     }
+    /// Runs the app again together with the next picture of the screen.
+    fn schedule_refresh(&mut self) {
+        #[cfg(windows)]
+        {
+            self.needs_paint = true;
+            self.vsync.arm();
+            // That signal may never come: the screen can be off or locked.
+            let late = Instant::now() + self.frame_interval * 3;
+            self.due = Some(self.due.map_or(late, |due| due.min(late)));
+        }
+        #[cfg(not(windows))]
+        self.schedule(Instant::now());
+    }
+    /// Whether other windows hide this one completely.
+    fn is_covered(&mut self) -> bool {
+        #[cfg(windows)]
+        {
+            let known = self.cover.filter(|(at, _)| at.elapsed() < COVER_CHECK);
+            let (at, covered) = known.unwrap_or_else(|| {
+                let window = self.window.as_ref().and_then(|w| native_handle(w));
+                (Instant::now(), window.is_some_and(is_covered))
+            });
+            self.cover = Some((at, covered));
+            covered
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.obscured
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        false
+    }
     fn paint_if_due(&mut self, el: &ActiveEventLoop) {
-        if self.due.is_some_and(|due| due <= Instant::now()) {
-            self.due = None;
-            if let Err(e) = self.paint(el, false) {
-                self.error = Some(e);
-                el.exit();
-            }
+        if self.due.is_some_and(|due| due <= Instant::now())
+            && let Err(e) = self.paint(el, false)
+        {
+            self.error = Some(e);
+            el.exit();
+        }
+    }
+    fn background(&self) -> [u8; 4] {
+        if self.app.as_ref().is_some_and(|a| a.settings.dark_mode) {
+            [20, 20, 20, 255]
+        } else {
+            // BGRA of warm brownish Mondstadt parchment background #ECE6DA
+            [0xDA, 0xE6, 0xEC, 0xFF]
         }
     }
     fn paint(&mut self, el: &ActiveEventLoop, exposed: bool) -> Result<(), String> {
         let started = Instant::now();
-        let window = self.window.as_ref().unwrap();
+        let window = &self.window.clone().unwrap();
         #[cfg(target_os = "linux")]
         if self.drag_after_restore && !window.is_maximized() {
             self.drag_after_restore = false;
@@ -241,41 +587,53 @@ impl Runner {
             }
         }
         let size = window.inner_size();
-        if size.width == 0 || size.height == 0 || window.is_minimized() == Some(true) {
+        let sides = [size.width, size.height].map(NonZeroU32::new);
+        let [Some(width), Some(height)] = sides else {
+            return Ok(());
+        };
+        let minimized = window.is_minimized() == Some(true);
+        if !self.needs_paint && minimized {
             return Ok(());
         }
         if !self.needs_paint && self.painted_size == Some((size.width, size.height)) {
-            let buffer = self
-                .surface
-                .as_mut()
-                .unwrap()
-                .buffer_mut()
-                .map_err(|e| e.to_string())?;
-            // Windows and X11 retain the previous pixels. An expose/move can
-            // present them directly without rebuilding or rasterizing the UI.
-            if buffer.age() == 1 {
-                #[cfg(windows)]
-                {
-                    let damage = if self.damage_tracked {
-                        take_damage(size.width, size.height)
-                    } else {
-                        Some(softbuffer::Rect {
-                            x: 0,
-                            y: 0,
-                            width: NonZeroU32::new(size.width).unwrap(),
-                            height: NonZeroU32::new(size.height).unwrap(),
-                        })
-                    };
-                    buffer
-                        .present_with_damage(damage.as_slice())
-                        .map_err(|e| e.to_string())?;
+            #[cfg(windows)]
+            let background = self.background();
+            #[cfg(windows)]
+            if let Some(card) = &mut self.card {
+                if card.present([size.width, size.height], background).is_err() {
+                    self.replace_card(window)?;
                 }
-                #[cfg(not(windows))]
-                buffer.present().map_err(|e| e.to_string())?;
                 return Ok(());
+            }
+            if let Some(surface) = self.surface.as_mut() {
+                let buffer = surface.buffer_mut().map_err(|e| e.to_string())?;
+                // Windows and X11 retain the previous pixels. An expose/move can
+                // present them directly without rebuilding or rasterizing the UI.
+                if buffer.age() == 1 {
+                    #[cfg(windows)]
+                    {
+                        let damage = if self.damage_tracked {
+                            take_damage(size.width, size.height)
+                        } else {
+                            Some(softbuffer::Rect {
+                                x: 0,
+                                y: 0,
+                                width,
+                                height,
+                            })
+                        };
+                        buffer
+                            .present_with_damage(damage.as_slice())
+                            .map_err(|e| e.to_string())?;
+                    }
+                    #[cfg(not(windows))]
+                    buffer.present().map_err(|e| e.to_string())?;
+                    return Ok(());
+                }
             }
         }
         self.needs_paint = false;
+        self.due = None;
         self.last_frame_start = Some(started);
         let input = self.input.as_mut().unwrap();
         let mut raw = input.take_egui_input(window);
@@ -313,14 +671,21 @@ impl Runner {
             out.shapes = second.shapes;
             out.pixels_per_point = second.pixels_per_point;
             out.platform_output = second.platform_output;
-            out.viewport_output = second.viewport_output;
-            self.last_frame_hash = None;
+            // What the first pass asked for still has to happen.
+            for (id, mut new) in second.viewport_output {
+                if let Some(old) = out.viewport_output.remove(&id) {
+                    new.commands.splice(0..0, old.commands);
+                    new.repaint_delay = new.repaint_delay.min(old.repaint_delay);
+                }
+                out.viewport_output.insert(id, new);
+            }
         }
         self.in_run.store(false, Ordering::Release);
         input.handle_platform_output(window, out.platform_output);
         let mut actions = Vec::new();
         let mut close = self.close_requested;
         let mut repaint_delay = Duration::MAX;
+        let mut told_window = false;
         if let Some(v) = out.viewport_output.get(&ViewportId::ROOT) {
             repaint_delay = v.repaint_delay;
             let mut info = egui::ViewportInfo::default();
@@ -332,6 +697,7 @@ impl Runner {
                 }
             }
             let commands = v.commands.clone();
+            told_window = !commands.is_empty();
             #[cfg(target_os = "linux")]
             let commands = {
                 let mut commands = commands;
@@ -378,114 +744,99 @@ impl Runner {
         }
         self.close_requested = false;
         if close {
-            self.app.as_mut().unwrap().save_settings();
+            // A busy disk can take seconds to save. Nobody has to look at a dead window until then.
+            window.set_visible(false);
+            crate::instance::close();
+            self.app.as_mut().unwrap().leave();
             el.exit();
             return Ok(());
         }
-        let surface = self.surface.as_mut().unwrap();
-        let resized = self.painted_size != Some((size.width, size.height));
-        if resized {
-            surface
-                .resize(
-                    NonZeroU32::new(size.width).unwrap(),
-                    NonZeroU32::new(size.height).unwrap(),
-                )
-                .map_err(|e| e.to_string())?;
-            self.last_frame_hash = None;
-        }
-        let mut buffer = surface.buffer_mut().map_err(|e| e.to_string())?;
-        let primitives = self.ctx.tessellate(out.shapes, out.pixels_per_point);
-        let frame_hash = hash_primitives(&primitives, out.pixels_per_point);
-        let unchanged = !resized
-            && out.textures_delta.is_empty()
-            && buffer.age() == 1
-            && self.last_frame_hash == Some(frame_hash)
-            && actions.is_empty();
-        if unchanged {
-            #[cfg(windows)]
-            if self.damage_tracked {
-                if let Some(damage) = take_damage(size.width, size.height) {
-                    buffer
-                        .present_with_damage(&[damage])
-                        .map_err(|e| e.to_string())?;
-                }
-            } else if exposed {
-                buffer.present().map_err(|e| e.to_string())?;
+        #[cfg(windows)]
+        self.follow_full_screen(window);
+        // Nobody would see it, or a command above has just changed the size, which leads straight
+        // to the next redraw.
+        let too_early = !minimized && told_window && window.inner_size() != size;
+        let covered = !minimized
+            && actions.is_empty()
+            && self
+                .painted_at
+                .is_some_and(|at| at.elapsed() < COVERED_REFRESH)
+            && self.is_covered();
+        if minimized || covered || too_early {
+            self.scene.textures(&out.textures_delta);
+            if too_early {
+                self.schedule(started);
+            } else if repaint_delay < Duration::MAX {
+                self.schedule(started + repaint_delay.max(HIDDEN_PAUSE));
             }
-            #[cfg(not(windows))]
-            if exposed {
-                buffer.present().map_err(|e| e.to_string())?;
+            if let Some(at) = self.painted_at.filter(|_| covered) {
+                self.schedule(at + COVERED_REFRESH);
+            }
+            return Ok(());
+        }
+        self.painted_at = Some(started);
+        let background = self.background();
+        let free = std::mem::take(&mut out.textures_delta.free);
+        self.scene.textures(&out.textures_delta);
+        let pieces = self.ctx.tessellate(out.shapes, out.pixels_per_point);
+        let is_picture = |a: &_| matches!(a, egui_winit::ActionRequested::Screenshot(_));
+        let shot = actions.iter().any(is_picture);
+        #[cfg(windows)]
+        let rgb = if self.card.is_some() {
+            let shown = self.show_on_card(
+                [width, height],
+                pieces,
+                out.pixels_per_point,
+                background,
+                exposed,
+                shot,
+            );
+            match shown {
+                Ok(rgb) => rgb,
+                Err(_) => {
+                    self.replace_card(window)?;
+                    None
+                }
             }
         } else {
-            let pixels: &mut [[u8; 4]] = bytemuck::cast_slice_mut(&mut buffer);
-            let dark_mode = self.app.as_ref().is_some_and(|a| a.settings.dark_mode);
-            let bg = if dark_mode {
-                [20, 20, 20, 255]
-            } else {
-                // BGRA of warm brownish Mondstadt parchment background #ECE6DA
-                [0xDA, 0xE6, 0xEC, 0xFF]
-            };
-            let w = size.width as usize;
-            let h = size.height as usize;
-            let expected = w
-                .checked_mul(h)
-                .ok_or_else(|| "Window dimensions overflow".to_owned())?;
-            if pixels.len() < expected {
-                return Err("Surface buffer smaller than window dimensions".to_owned());
-            }
-            if resized || zoom_changed || self.last_dark_mode != Some(dark_mode) {
-                pixels.fill(bg);
-            } else {
-                for y in 0..h.min(2) {
-                    pixels[y * w..(y + 1) * w].fill(bg);
-                }
-                for y in h.saturating_sub(2)..h {
-                    pixels[y * w..(y + 1) * w].fill(bg);
-                }
-                for y in 0..h {
-                    let row = y * w;
-                    pixels[row..row + w.min(2)].fill(bg);
-                    pixels[row + w.saturating_sub(2)..row + w].fill(bg);
-                }
-            }
-            self.last_dark_mode = Some(dark_mode);
-            self.painter.render(
-                &mut BufferMutRef::new(pixels, w, h),
-                &primitives,
-                &out.textures_delta,
+            self.show_on_surface(
+                [width, height],
+                pieces,
                 out.pixels_per_point,
-            );
+                background,
+                exposed,
+                shot,
+            )?
+        };
+        #[cfg(not(windows))]
+        let rgb = self.show_on_surface(
+            [width, height],
+            pieces,
+            out.pixels_per_point,
+            background,
+            exposed,
+            shot,
+        )?;
+        if let Some(rgb) = rgb {
+            let size = [size.width as usize, size.height as usize];
+            let image = Arc::new(egui::ColorImage::from_rgb(size, &rgb));
             for action in actions {
                 if let egui_winit::ActionRequested::Screenshot(user_data) = action {
-                    let rgb: Vec<u8> = pixels.iter().flat_map(|p| [p[2], p[1], p[0]]).collect();
                     self.events.push(egui::Event::Screenshot {
                         viewport_id: ViewportId::ROOT,
                         user_data,
-                        image: Arc::new(egui::ColorImage::from_rgb(
-                            [size.width as usize, size.height as usize],
-                            &rgb,
-                        )),
+                        image: Arc::clone(&image),
                     });
-                    repaint_delay = Duration::ZERO;
                 }
             }
-            #[cfg(windows)]
-            if self.damage_tracked {
-                let _ = take_damage(size.width, size.height);
-            }
-            buffer.present().map_err(|e| e.to_string())?;
-            self.painted_size = Some((size.width, size.height));
-            self.last_frame_hash = Some(frame_hash);
+            repaint_delay = Duration::ZERO;
         }
+        self.scene.textures(&egui::TexturesDelta {
+            set: Vec::new(),
+            free,
+        });
         if repaint_delay == Duration::ZERO {
-            #[cfg(windows)]
-            {
-                self.needs_paint = true;
-                self.due = None;
-                self.vsync.arm();
-            }
-            #[cfg(not(windows))]
-            self.schedule(started + self.frame_interval);
+            self.schedule_refresh();
         } else if repaint_delay < Duration::MAX {
             self.schedule(Instant::now() + repaint_delay);
         }
@@ -493,6 +844,68 @@ impl Runner {
             self.paint_ms.push(started.elapsed().as_secs_f64() * 1000.);
         }
         Ok(())
+    }
+    /// Draws what has changed and shows it. Returns the window as red, green, blue for a `shot`.
+    fn show_on_surface(
+        &mut self,
+        size: [NonZeroU32; 2],
+        pieces: Vec<egui::ClippedPrimitive>,
+        pixels_per_point: f32,
+        background: [u8; 4],
+        exposed: bool,
+        shot: bool,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let [width, height] = size.map(NonZeroU32::get);
+        let changed = (self.scene).changes(&pieces, [width, height], pixels_per_point, background);
+        if is_empty(changed) && !exposed && !shot {
+            return Ok(None);
+        }
+        let surface = self.surface.as_mut().unwrap();
+        if self.painted_size != Some((width, height)) {
+            surface
+                .resize(size[0], size[1])
+                .map_err(|e| e.to_string())?;
+        }
+        let mut buffer = surface.buffer_mut().map_err(|e| e.to_string())?;
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or_else(|| "Window dimensions overflow".to_owned())?;
+        if buffer.len() < expected {
+            return Err("Surface buffer smaller than window dimensions".to_owned());
+        }
+        // The buffer may hold an older picture than the one on the screen.
+        let region = match buffer.age() {
+            1 => changed,
+            2 => join(changed, self.last_change),
+            _ => {
+                self.scene.start_over = true;
+                self.scene.window
+            }
+        };
+        self.last_change = changed;
+        let pixels: &mut [[u8; 4]] = &mut bytemuck::cast_slice_mut(&mut buffer)[..expected];
+        if !is_empty(region) {
+            self.scene.draw(pixels, pieces, region, false);
+        }
+        let rgb = shot.then(|| pixels.iter().flat_map(|p| [p[2], p[1], p[0]]).collect());
+        #[cfg(windows)]
+        let region = if self.damage_tracked {
+            let exposed = PAINT_DAMAGE.with(std::cell::Cell::take);
+            overlap(join(region, exposed.unwrap_or(NOTHING)), self.scene.window)
+        } else if exposed {
+            self.scene.window
+        } else {
+            region
+        };
+        #[cfg(not(windows))]
+        let region = if exposed { self.scene.window } else { region };
+        if let Some(damage) = clipped_damage(region, width, height) {
+            buffer
+                .present_with_damage(&[damage])
+                .map_err(|e| e.to_string())?;
+        }
+        self.painted_size = Some((width, height));
+        Ok(rgb)
     }
 }
 
@@ -534,11 +947,211 @@ fn instant_wheel_events(events: Vec<egui::Event>, ctx: &egui::Context) -> Vec<eg
 
 #[cfg(windows)]
 thread_local! {
-    static PAINT_DAMAGE: std::cell::Cell<Option<[i32; 4]>> = const { std::cell::Cell::new(None) };
+    static PAINT_DAMAGE: std::cell::Cell<Option<Area>> = const { std::cell::Cell::new(None) };
+    static TICKER: std::cell::RefCell<Option<winit::event_loop::EventLoopProxy<Wake>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(windows)]
-unsafe extern "system" fn track_damage(
+impl Runner {
+    /// The same on the graphics card. After an error everything on it is lost.
+    fn show_on_card(
+        &mut self,
+        size: [NonZeroU32; 2],
+        pieces: Vec<egui::ClippedPrimitive>,
+        pixels_per_point: f32,
+        background: [u8; 4],
+        exposed: bool,
+        shot: bool,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let size = size.map(NonZeroU32::get);
+        let card = self.card.as_mut().ok_or("No graphics card")?;
+        let is_resized = self.painted_size != Some((size[0], size[1]));
+        if card.draw(&mut self.scene, size, pieces, pixels_per_point, background)?
+            || exposed
+            || is_resized
+        {
+            card.present(size, background)?;
+        }
+        self.painted_size = Some((size[0], size[1]));
+        Ok(shot.then(|| card.picture(size, background)))
+    }
+
+    /// The graphics card was reset or got another driver, so everything on it is gone. The player
+    /// notices that it has another device and opens the video again at the same place.
+    fn replace_card(&mut self, window: &Arc<Window>) -> Result<(), String> {
+        // A window can only have one at a time.
+        self.card = None;
+        let last = self.card_lost.replace(Instant::now());
+        if last.is_none_or(|last| last.elapsed() > Duration::from_secs(10)) {
+            for wait in [0, 100, 400] {
+                std::thread::sleep(Duration::from_millis(wait));
+                self.card = Card::new(window);
+                if self.card.is_some() {
+                    break;
+                }
+            }
+        }
+        let device = self.card.as_ref().map(|card| card.presenter.device());
+        video_layer::set_d3d11_device(&self.ctx, device);
+        if self.card.is_none() && self.surface.is_none() {
+            let context = softbuffer::Context::new(window.clone()).map_err(|e| e.to_string())?;
+            let surface = softbuffer::Surface::new(&context, window.clone());
+            self.surface = Some(surface.map_err(|e| e.to_string())?);
+            self.buffer_context = Some(context);
+        }
+        self.painted_size = None;
+        self.scene.start_over = true;
+        self.schedule(Instant::now());
+        Ok(())
+    }
+
+    /// Windows rounds the corners of the window, but a video on the full screen needs them all.
+    fn follow_full_screen(&mut self, window: &Window) {
+        let full_screen = window.fullscreen().is_some();
+        if std::mem::replace(&mut self.full_screen, full_screen) != full_screen
+            && let Some(window) = native_handle(window)
+        {
+            round_corners(window, !full_screen);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn compose_screenshot_rgb(
+    size: [u32; 2],
+    background: [u8; 4],
+    ui: &[[u8; 4]],
+    video: Option<&CardVideo>,
+) -> Vec<u8> {
+    let (w, h) = (size[0] as usize, size[1] as usize);
+    let mut base = vec![background; w * h];
+    if let Some((frame, dst, clip)) = video
+        && let Some(bgra) = frame.snapshot_bgra()
+    {
+        let tmp = VideoFrame {
+            id: 0,
+            width: frame.width,
+            height: frame.height,
+            pixels: Arc::new(bgra),
+            gpu: None,
+        };
+        base.fill([0, 0, 0, 255]);
+        video_layer::draw(&mut base, w, *dst, *clip, &tmp);
+    }
+    let mut rgb = Vec::with_capacity(w * h * 3);
+    for (bg, fg) in base.iter().zip(ui.iter().take(w * h)) {
+        let inv = 255 - u16::from(fg[3]);
+        let blend = |f: u8, b: u8| f.saturating_add(((u16::from(b) * inv + 127) / 255) as u8);
+        rgb.push(blend(fg[2], bg[2]));
+        rgb.push(blend(fg[1], bg[1]));
+        rgb.push(blend(fg[0], bg[0]));
+    }
+    rgb
+}
+
+#[cfg(windows)]
+fn native_handle(window: &Window) -> Option<windows_sys::Win32::Foundation::HWND> {
+    match window.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(w) => Some(w.hwnd.get() as _),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+fn round_corners(window: windows_sys::Win32::Foundation::HWND, round: bool) {
+    use windows_sys::Win32::Graphics::Dwm::{
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND, DwmSetWindowAttribute,
+    };
+    let preference = if round {
+        DWMWCP_ROUND
+    } else {
+        DWMWCP_DONOTROUND
+    };
+    // Our own window; DWM copies the value.
+    unsafe {
+        DwmSetWindowAttribute(
+            window,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            (&preference as *const i32).cast(),
+            std::mem::size_of_val(&preference) as u32,
+        );
+    }
+}
+
+/// Whether one window in front hides all of this one, or it is on another virtual desktop. Any
+/// doubt counts as visible.
+#[cfg(windows)]
+fn is_covered(window: windows_sys::Win32::Foundation::HWND) -> bool {
+    use windows_sys::Win32::{
+        Foundation::RECT,
+        Graphics::{
+            Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
+            Gdi::GetWindowRgnBox,
+        },
+        UI::WindowsAndMessaging::{
+            GW_HWNDPREV, GWL_EXSTYLE, GetSystemMetrics, GetWindow, GetWindowLongPtrW, IsIconic,
+            IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+            SM_YVIRTUALSCREEN, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TRANSPARENT,
+        },
+    };
+    const SEE_THROUGH: u32 = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP;
+    // Only asks Windows about windows; a handle that is gone by now makes a call fail.
+    unsafe {
+        let cloaked = |w| {
+            let mut value = 0_u32;
+            let to = (&mut value as *mut u32).cast();
+            DwmGetWindowAttribute(w, DWMWA_CLOAKED as u32, to, 4) == 0 && value != 0
+        };
+        let bounds = |w| {
+            let mut r = RECT::default();
+            let to = (&mut r as *mut RECT).cast();
+            let size = std::mem::size_of::<RECT>() as u32;
+            (DwmGetWindowAttribute(w, DWMWA_EXTENDED_FRAME_BOUNDS as u32, to, size) == 0)
+                .then_some([r.left, r.top, r.right, r.bottom])
+        };
+        if cloaked(window) {
+            return true;
+        }
+        let Some(own) = bounds(window) else {
+            return false;
+        };
+        let (left, top) = (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+        );
+        let screens = [
+            left,
+            top,
+            left + GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            top + GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        ];
+        let own = overlap(own, screens);
+        if is_empty(own) {
+            return false;
+        }
+        let mut above = window;
+        for _ in 0..1000 {
+            above = GetWindow(above, GW_HWNDPREV);
+            if above.is_null() {
+                return false;
+            }
+            if IsWindowVisible(above) != 0
+                && IsIconic(above) == 0
+                && GetWindowLongPtrW(above, GWL_EXSTYLE) as u32 & SEE_THROUGH == 0
+                && bounds(above).is_some_and(|b| covers(b, own))
+                && GetWindowRgnBox(above, &mut RECT::default()) == 0
+                && !cloaked(above)
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn watch_window(
     hwnd: windows_sys::Win32::Foundation::HWND,
     message: u32,
     w: usize,
@@ -546,16 +1159,20 @@ unsafe extern "system" fn track_damage(
     id: usize,
     _data: usize,
 ) -> isize {
+    const TICK: usize = 0x4152;
     use windows_sys::Win32::{
         Foundation::RECT,
         Graphics::Gdi::GetUpdateRect,
         UI::{
             Shell::{DefSubclassProc, RemoveWindowSubclass},
-            WindowsAndMessaging::{WM_NCDESTROY, WM_PAINT},
+            WindowsAndMessaging::{
+                KillTimer, SetTimer, WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_EXITMENULOOP,
+                WM_EXITSIZEMOVE, WM_NCDESTROY, WM_PAINT, WM_TIMER,
+            },
         },
     };
     // Capture before winit validates WM_PAINT, including paints it defers during
-    // native move/resize loops. No app pointers, allocations, or timers retained.
+    // native move/resize loops. No app pointers or allocations retained.
     unsafe {
         if message == WM_PAINT {
             let mut r = RECT::default();
@@ -567,8 +1184,19 @@ unsafe extern "system" fn track_damage(
                     )))
                 });
             }
+        } else if message == WM_ENTERSIZEMOVE || message == WM_ENTERMENULOOP {
+            SetTimer(hwnd, TICK, 10, None);
+        } else if message == WM_EXITSIZEMOVE || message == WM_EXITMENULOOP {
+            KillTimer(hwnd, TICK);
+        } else if message == WM_TIMER && w == TICK {
+            TICKER.with_borrow(|ticker| {
+                if let Some(ticker) = ticker {
+                    let _ = ticker.send_event(Wake::Tick);
+                }
+            });
+            return 0;
         } else if message == WM_NCDESTROY {
-            RemoveWindowSubclass(hwnd, Some(track_damage), id);
+            RemoveWindowSubclass(hwnd, Some(watch_window), id);
             PAINT_DAMAGE.with(|pending| pending.set(None));
         }
         DefSubclassProc(hwnd, message, w, l)
@@ -592,7 +1220,6 @@ fn merge_damage(previous: Option<[i32; 4]>, next: [i32; 4]) -> [i32; 4] {
     })
 }
 
-#[cfg(any(windows, test))]
 fn clipped_damage(rect: [i32; 4], width: u32, height: u32) -> Option<softbuffer::Rect> {
     let left = i64::from(rect[0]).clamp(0, i64::from(width));
     let top = i64::from(rect[1]).clamp(0, i64::from(height));
@@ -627,24 +1254,12 @@ impl ApplicationHandler<Wake> for Runner {
                 self.damage_tracked = unsafe {
                     windows_sys::Win32::UI::Shell::SetWindowSubclass(
                         hwnd as _,
-                        Some(track_damage),
+                        Some(watch_window),
                         0x414e5054,
                         0,
                     ) != 0
                 };
-                use windows_sys::Win32::Graphics::Dwm::{
-                    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
-                };
-                let preference = DWMWCP_ROUND;
-                // This is the window just created by this UI thread; DWM copies the value.
-                unsafe {
-                    DwmSetWindowAttribute(
-                        hwnd as _,
-                        DWMWA_WINDOW_CORNER_PREFERENCE as u32,
-                        (&preference as *const i32).cast(),
-                        std::mem::size_of_val(&preference) as u32,
-                    );
-                }
+                round_corners(hwnd as _, true);
                 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
                 use windows_sys::Win32::UI::WindowsAndMessaging::{
                     GetSystemMetrics, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED,
@@ -678,10 +1293,26 @@ impl ApplicationHandler<Wake> for Runner {
                     }
                 }
             }
-            let buffer_context =
-                softbuffer::Context::new(window.clone()).map_err(|e| e.to_string())?;
-            let surface = softbuffer::Surface::new(&buffer_context, window.clone())
-                .map_err(|e| e.to_string())?;
+            #[cfg(windows)]
+            let is_on_card = {
+                self.card = if crate::IS_PLAYER.load(Ordering::Relaxed) {
+                    Card::new(&window)
+                } else {
+                    None
+                };
+                let device = self.card.as_ref().map(|card| card.presenter.device());
+                video_layer::set_d3d11_device(&self.ctx, device);
+                self.card.is_some()
+            };
+            #[cfg(not(windows))]
+            let is_on_card = false;
+            if !is_on_card {
+                let context =
+                    softbuffer::Context::new(window.clone()).map_err(|e| e.to_string())?;
+                let surface = softbuffer::Surface::new(&context, window.clone());
+                self.surface = Some(surface.map_err(|e| e.to_string())?);
+                self.buffer_context = Some(context);
+            }
             let input = egui_winit::State::new(
                 self.ctx.clone(),
                 ViewportId::ROOT,
@@ -697,18 +1328,18 @@ impl ApplicationHandler<Wake> for Runner {
                 hwnd,
             );
             if let Some(dir) = &self.smoke {
-                let _ = std::fs::write(
-                    dir.join("graphics.json"),
-                    r#"{"adapter":"Native pixel buffer","backend":"CPU rasterizer","type":"Cpu"}"#,
-                );
+                let info = if is_on_card {
+                    r#"{"adapter":"D3D11 VideoProcessor","backend":"D3D11 zero-copy","type":"Hardware"}"#
+                } else {
+                    r#"{"adapter":"Native pixel buffer","backend":"CPU rasterizer","type":"Cpu"}"#
+                };
+                let _ = std::fs::write(dir.join("graphics.json"), info);
             }
             if let Some(selection) = self.selection.take() {
                 app.request_selection(selection, &self.ctx);
             }
             self.app = Some(app);
             self.input = Some(input);
-            self.surface = Some(surface);
-            self.buffer_context = Some(buffer_context);
             window.request_redraw();
             self.window = Some(window);
             Ok(())
@@ -719,17 +1350,13 @@ impl ApplicationHandler<Wake> for Runner {
         }
     }
     fn user_event(&mut self, el: &ActiveEventLoop, event: Wake) {
-        if event.vsync {
-            if self.needs_paint {
-                self.due = None;
-                if let Err(e) = self.paint(el, false) {
-                    self.error = Some(e);
-                    el.exit();
-                }
-            }
-            return;
+        match event {
+            Wake::At(when) => self.schedule(when),
+            #[cfg(windows)]
+            Wake::Refresh if self.needs_paint => self.due = Some(Instant::now()),
+            #[cfg(windows)]
+            Wake::Refresh | Wake::Tick => {}
         }
-        self.schedule(event.when);
         self.paint_if_due(el);
     }
     fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
@@ -739,8 +1366,15 @@ impl ApplicationHandler<Wake> for Runner {
         if window.id() != id {
             return;
         }
+        #[cfg(windows)]
+        {
+            self.cover = None;
+        }
+        #[cfg(target_os = "linux")]
+        if let WindowEvent::Occluded(obscured) = event {
+            self.obscured = obscured;
+        }
         if matches!(event, WindowEvent::RedrawRequested) {
-            self.due = None;
             if let Err(e) = self.paint(el, true) {
                 self.error = Some(e);
                 el.exit();
@@ -770,26 +1404,21 @@ impl ApplicationHandler<Wake> for Runner {
                 .is_none_or(|start| now.duration_since(start) >= self.frame_interval);
             if due_now || self.close_requested {
                 self.needs_paint = true;
-                self.due = None;
                 if let Err(e) = self.paint(el, false) {
                     self.error = Some(e);
                     el.exit();
                 }
             } else {
-                #[cfg(windows)]
-                {
-                    self.needs_paint = true;
-                    self.due = None;
-                    self.vsync.arm();
-                }
-                #[cfg(not(windows))]
-                self.schedule(now);
+                self.schedule_refresh();
             }
         }
     }
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         self.paint_if_due(el);
-        if let Some(due) = self.due {
+        if el.exiting() {
+            // On Windows, winit only looks at this after its next wait, which could be endless.
+            el.set_control_flow(ControlFlow::Poll);
+        } else if let Some(due) = self.due {
             el.set_control_flow(ControlFlow::WaitUntil(due));
         } else {
             el.set_control_flow(ControlFlow::Wait);
@@ -798,6 +1427,11 @@ impl ApplicationHandler<Wake> for Runner {
     fn exiting(&mut self, _el: &ActiveEventLoop) {
         if let Some(app) = &mut self.app {
             app.save_settings();
+        }
+        #[cfg(windows)]
+        {
+            self.card = None;
+            video_layer::set_d3d11_device(&self.ctx, None);
         }
         if let Some(dir) = &self.smoke {
             self.paint_ms.sort_by(f64::total_cmp);
@@ -828,28 +1462,36 @@ pub fn run(
     let proxy = event_loop.create_proxy();
     #[cfg(windows)]
     let vsync = VsyncPacer::start(event_loop.create_proxy());
+    #[cfg(windows)]
+    TICKER.set(Some(event_loop.create_proxy()));
     let in_run = Arc::new(AtomicBool::new(false));
     let in_run_cb = Arc::clone(&in_run);
     let ctx = Context::default();
+    video_layer::draw_directly(&ctx);
+    let ui_thread = std::thread::current().id();
     ctx.set_request_repaint_callback(move |r| {
-        if in_run_cb.load(Ordering::Acquire) {
+        // The interface reads its own requests right after it has run. One from another thread
+        // could come too late for that, and egui does not repeat it.
+        if in_run_cb.load(Ordering::Acquire) && std::thread::current().id() == ui_thread {
             return;
         }
-        let _ = proxy.send_event(Wake {
-            when: Instant::now() + r.delay,
-            vsync: false,
-        });
+        if let Some(when) = Instant::now().checked_add(r.delay) {
+            let _ = proxy.send_event(Wake::At(when));
+        }
     });
     let mut runner = Runner {
+        #[cfg(windows)]
+        card: None,
+        #[cfg(windows)]
+        card_lost: None,
         surface: None,
         buffer_context: None,
         input: None,
         window: None,
         ctx,
         in_run,
-        // Direct rendering avoids per-frame multi-MB cached primitive allocations and
-        // triple-pass full-screen alpha blending during scrolling and animations.
-        painter: EguiSoftwareRender::new(ColorFieldOrder::Bgra).with_caching(false),
+        scene: Scene::new(),
+        last_change: NOTHING,
         app: None,
         viewport,
         smoke,
@@ -859,14 +1501,19 @@ pub fn run(
         frame_interval: frame_interval_from_mhz(None),
         needs_paint: true,
         painted_size: None,
-        last_frame_hash: None,
-        last_dark_mode: None,
+        painted_at: None,
         #[cfg(windows)]
         vsync,
         #[cfg(windows)]
         damage_tracked: false,
+        #[cfg(windows)]
+        cover: None,
+        #[cfg(windows)]
+        full_screen: false,
         #[cfg(target_os = "linux")]
         drag_after_restore: false,
+        #[cfg(target_os = "linux")]
+        obscured: false,
         events: Vec::new(),
         close_requested: false,
         error: None,
@@ -958,5 +1605,414 @@ mod damage_tests {
             ),
             start + interval
         );
+    }
+}
+
+#[cfg(test)]
+mod scene_tests {
+    use super::*;
+    use egui::{Color32, Pos2, Rect, Vec2, pos2, vec2};
+
+    fn picture(id: u64, width: u32, height: u32) -> VideoFrame {
+        let pixels = (0..height)
+            .flat_map(|y| (0..width).flat_map(move |x| [x as u8 ^ id as u8, y as u8, 77, 255]))
+            .collect();
+        VideoFrame {
+            id,
+            width,
+            height,
+            pixels: Arc::new(pixels),
+            gpu: None,
+        }
+    }
+
+    /// One window, drawn only where it changes, next to the same window drawn in full every time.
+    struct Pair {
+        ctx: Context,
+        scenes: [Scene; 2],
+        buffers: [Vec<[u8; 4]>; 2],
+        size: [u32; 2],
+        scale: f32,
+        events: Vec<egui::Event>,
+        time: f64,
+    }
+    impl Pair {
+        fn new(size: [u32; 2], scale: f32) -> Self {
+            let ctx = Context::default();
+            video_layer::draw_directly(&ctx);
+            Self {
+                ctx,
+                scenes: [Scene::new(), Scene::new()],
+                buffers: [Vec::new(), Vec::new()],
+                size,
+                scale,
+                events: Vec::new(),
+                time: 0.,
+            }
+        }
+        /// Returns what the first window had to draw.
+        fn frame(&mut self, ui: impl FnMut(&Context)) -> Area {
+            self.time += 0.01;
+            let points = vec2(self.size[0] as f32, self.size[1] as f32) / self.scale;
+            let mut raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, points)),
+                time: Some(self.time),
+                events: std::mem::take(&mut self.events),
+                ..Default::default()
+            };
+            let info = raw.viewports.entry(ViewportId::ROOT).or_default();
+            info.native_pixels_per_point = Some(self.scale);
+            let mut out = self.ctx.run(raw, ui);
+            let free = std::mem::take(&mut out.textures_delta.free);
+            let pieces = self.ctx.tessellate(out.shapes, out.pixels_per_point);
+            let mut drawn = NOTHING;
+            for (i, scene) in self.scenes.iter_mut().enumerate() {
+                scene.textures(&out.textures_delta);
+                let count = (self.size[0] * self.size[1]) as usize;
+                let buffer = &mut self.buffers[i];
+                scene.start_over |= i == 1;
+                let area =
+                    scene.changes(&pieces, self.size, out.pixels_per_point, [20, 20, 20, 255]);
+                buffer.resize(count, [0; 4]);
+                if !is_empty(area) {
+                    scene.draw(buffer, pieces.clone(), area, false);
+                }
+                scene.textures(&egui::TexturesDelta {
+                    set: Vec::new(),
+                    free: free.clone(),
+                });
+                if i == 0 {
+                    drawn = area;
+                }
+            }
+            let [part, full] = &self.buffers;
+            let wrong = part.iter().zip(full).position(|(a, b)| a != b);
+            if let Some(i) = wrong {
+                let (x, y) = (i % self.size[0] as usize, i / self.size[0] as usize);
+                panic!(
+                    "{x},{y} is {:?} instead of {:?} after drawing {drawn:?} at scale {}",
+                    part[i], full[i], self.scale
+                );
+            }
+            drawn
+        }
+        fn pixel(&self, x: u32, y: u32) -> [u8; 4] {
+            self.buffers[0][(y * self.size[0] + x) as usize]
+        }
+    }
+
+    /// In full screen nothing but the video is there until the mouse moves.
+    #[cfg(windows)]
+    #[test]
+    fn the_interface_leaves_the_card_and_comes_back() {
+        use crate::media::playback::native::{d3d11::hidden_window, tests::one_picture};
+        let Some(device) = crate::media::playback::SharedDevice::create() else {
+            return;
+        };
+        let Some(frame) = one_picture(&device) else {
+            return;
+        };
+        let size = [320, 180];
+        let window = hidden_window();
+        let presenter = crate::media::playback::Presenter::new(device, window.0, size);
+        let mut card = Card {
+            presenter: presenter.expect("a presenter"),
+            interface: Vec::new(),
+            video: None,
+        };
+        let mut scene = Scene::new();
+        let ctx = Context::default();
+        video_layer::draw_directly(&ctx);
+        let all = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320., 180.));
+        let button = egui::Rect::from_min_size(egui::pos2(20., 20.), egui::vec2(40., 30.));
+        let mut show = |has_video: bool, has_button: bool| {
+            let input = egui::RawInput {
+                screen_rect: Some(all),
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| {
+                let frameless = egui::CentralPanel::default().frame(egui::Frame::NONE);
+                frameless.show(ctx, |ui| {
+                    if has_video {
+                        video_layer::show(ui, all, &frame);
+                    } else {
+                        ui.painter().rect_filled(all, 0., egui::Color32::BLUE);
+                    }
+                    if has_button {
+                        ui.painter().rect_filled(button, 0., egui::Color32::GREEN);
+                    }
+                });
+            });
+            scene.textures(&out.textures_delta);
+            let pieces = ctx.tessellate(out.shapes, 1.);
+            let changed = card.draw(&mut scene, size, pieces, 1., [20, 20, 20, 255]);
+            card.present(size, [20, 20, 20, 255]).unwrap();
+            let picture = card.picture(size, [20, 20, 20, 255]);
+            (changed.unwrap(), card.interface.len(), picture)
+        };
+        let at = |picture: &[u8], x: usize, y: usize| {
+            let i = (y * 320 + x) * 3;
+            [picture[i], picture[i + 1], picture[i + 2]]
+        };
+        let whole = 320 * 180;
+        let (_, kept, bare) = show(true, false);
+        assert_eq!(kept, 0);
+        assert_ne!(at(&bare, 40, 35), [0, 255, 0]);
+        assert!(bare.iter().any(|v| *v > 60), "the video itself is missing");
+        let (changed, kept, with_button) = show(true, true);
+        assert!(changed && kept == whole);
+        assert_eq!(at(&with_button, 40, 35), [0, 255, 0]);
+        assert_eq!(at(&with_button, 200, 100), at(&bare, 200, 100));
+        // Nothing moved, so nothing is drawn.
+        assert!(!show(true, true).0);
+        assert!(show(true, false).2 == bare, "something was left behind");
+        assert!(show(true, true).2 == with_button);
+        // The video is closed.
+        let (_, _, empty) = show(false, true);
+        assert_eq!(
+            [at(&empty, 40, 35), at(&empty, 200, 100)],
+            [[0, 255, 0], [0, 0, 255]]
+        );
+        assert!(show(true, false).2 == bare);
+    }
+
+    #[test]
+    fn drawing_only_the_changes_looks_the_same_as_drawing_everything() {
+        for (size, scale) in [([400, 260], 1.), ([441, 283], 1.25), ([520, 380], 1.7)] {
+            let mut pair = Pair::new(size, scale);
+            let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+            let mut random = |below: u64| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed % below
+            };
+            let (mut volume, mut subtitle, mut popup) = (0.5_f32, 0_u64, false);
+            let (mut video, mut controls, mut moved) = (true, 1., 0.);
+            let mut partial = 0;
+            for step in 0..150_u64 {
+                match random(9) {
+                    0 => subtitle = random(4),
+                    1 => volume = random(100) as f32 / 100.,
+                    2 => popup = !popup,
+                    3 => controls = random(5) as f32 / 4.,
+                    4 => moved = random(300) as f32 / 7.,
+                    5 if random(8) == 0 => video = !video,
+                    6 => pair.events.push(egui::Event::PointerMoved(pos2(
+                        random(320) as f32,
+                        random(230) as f32,
+                    ))),
+                    _ => {}
+                }
+                // The picture stays the same now and then, and is not always the right size.
+                let id = step - step % (1 + random(2));
+                let area = pair.frame(|ctx| {
+                    egui::TopBottomPanel::top("title").show(ctx, |ui| ui.heading("Ars"));
+                    egui::SidePanel::left("side")
+                        .exact_width(90.)
+                        .show(ctx, |ui| {
+                            for name in ["Rename", "Remux", "Play"] {
+                                let _ = ui.button(name);
+                            }
+                        });
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let rect = ui.max_rect().shrink2(vec2(3.3, 20.7));
+                        if video {
+                            let [w, h] = video_layer::pixel_size(ctx, rect);
+                            let (w, h) = if id % 3 == 0 { (w / 2, h / 3) } else { (w, h) };
+                            video_layer::show(ui, rect, &picture(id, w, h));
+                        }
+                        let painter = ui.painter();
+                        let bar = Rect::from_min_max(
+                            pos2(rect.left(), rect.bottom() - 40.),
+                            rect.max + vec2(0., 6.),
+                        );
+                        painter.rect_filled(
+                            bar.translate(vec2(0., -moved)),
+                            8.,
+                            Color32::from_black_alpha(150).gamma_multiply(controls),
+                        );
+                        painter.circle_stroke(
+                            rect.min + vec2(moved * 5., 30.),
+                            12.5,
+                            (2.5, Color32::LIGHT_BLUE),
+                        );
+                        if subtitle > 0 {
+                            painter.text(
+                                rect.center_bottom() - vec2(0., 60.),
+                                egui::Align2::CENTER_BOTTOM,
+                                format!("Subtitle {subtitle}\nwith two lines"),
+                                egui::FontId::proportional(21.),
+                                Color32::WHITE,
+                            );
+                        }
+                        ui.add(egui::Slider::new(&mut volume, 0.0..=1.0));
+                    });
+                    if popup {
+                        egui::Window::new("Tracks")
+                            .fixed_pos(pos2(130. + moved, 90.))
+                            .show(ctx, |ui| ui.label("Japanese"));
+                    }
+                });
+                partial += u32::from(area != [0, 0, size[0] as i32, size[1] as i32]);
+            }
+            assert!(partial > 110, "only {partial} of 150 were partial");
+        }
+    }
+
+    #[test]
+    fn a_new_picture_touches_only_its_own_place_and_stays_below_the_controls() {
+        let mut pair = Pair::new([400, 300], 1.);
+        let show = |pair: &mut Pair, frame: &VideoFrame| {
+            pair.frame(|ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE.fill(Color32::RED))
+                    .show(ctx, |ui| {
+                        let rect = Rect::from_min_size(pos2(50., 40.), Vec2::new(200., 100.));
+                        ui.painter()
+                            .rect_filled(rect.expand(5.), 0., Color32::GREEN);
+                        video_layer::show(ui, rect, frame);
+                        let bar = Rect::from_min_max(pos2(50., 120.), pos2(250., 160.));
+                        ui.painter().rect_filled(bar, 0., Color32::BLUE);
+                    });
+            })
+        };
+        let (first, second) = (picture(1, 200, 100), picture(2, 200, 100));
+        // The fonts arrive with the first ones, which means drawing everything.
+        show(&mut pair, &first);
+        show(&mut pair, &first);
+        assert_eq!(show(&mut pair, &first), NOTHING);
+        assert_eq!(show(&mut pair, &second), [50, 40, 250, 140]);
+        assert_eq!(pair.pixel(60, 50), [10 ^ 2, 10, 77, 255], "the picture");
+        assert_eq!(pair.pixel(60, 130), [255, 0, 0, 255], "the bar on top");
+        assert_eq!(pair.pixel(60, 150), [255, 0, 0, 255], "the bar below");
+        assert_eq!(pair.pixel(47, 50), [0, 255, 0, 255], "the frame around it");
+        assert_eq!(pair.pixel(300, 50), [0, 0, 255, 255], "the page");
+    }
+
+    #[test]
+    fn a_picture_larger_than_its_place_stays_inside_it() {
+        let mut pair = Pair::new([300, 200], 1.);
+        for id in 1..4 {
+            pair.frame(|ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE.fill(Color32::RED))
+                    .show(ctx, |ui| {
+                        let place = Rect::from_min_max(pos2(40., 30.), pos2(140., 90.));
+                        let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(place));
+                        inside.set_clip_rect(place);
+                        video_layer::show(&inside, place.expand(35.), &picture(id, 170, 130));
+                    });
+            });
+        }
+        for y in 0..200 {
+            for x in 0..300 {
+                let inside = (40..140).contains(&x) && (30..90).contains(&y);
+                let red = pair.pixel(x, y) == [0, 0, 255, 255];
+                assert_eq!(red, !inside, "at {x},{y}");
+            }
+        }
+    }
+
+    #[test]
+    fn areas_join_and_clip_exactly() {
+        assert_eq!(join(NOTHING, [3, 4, 5, 6]), [3, 4, 5, 6]);
+        assert_eq!(join([3, 4, 5, 6], [9, 9, 9, 20]), [3, 4, 5, 6]);
+        assert_eq!(join([3, 4, 5, 6], [1, 5, 4, 9]), [1, 4, 5, 9]);
+        for scale in [0.8, 1., 1.25, 1.5, 1.7, 2.25, 3.] {
+            for left in 0..90 {
+                let region = [left, left / 2, left + 1 + left % 13, 60 + left * 41];
+                let mut clip = Rect::EVERYTHING;
+                clip_to(&mut clip, region, scale);
+                assert_eq!(clip_area(clip, scale), region, "at scale {scale}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "measures, with --release"]
+    fn drawing_speed() {
+        for size in [[1920_u32, 1080], [2560, 1440], [3840, 2160]] {
+            for (name, bar, subtitles, half) in [
+                ("(a) only the picture", false, false, false),
+                ("(b) with a control bar", true, false, false),
+                ("(c) with other subtitles every time", true, true, false),
+                ("(d) picture of half the size", false, false, true),
+            ] {
+                let ctx = Context::default();
+                video_layer::draw_directly(&ctx);
+                let mut scene = Scene::new();
+                let mut buffer = vec![[0; 4]; (size[0] * size[1]) as usize];
+                let by = 1 + u32::from(half);
+                let frames: Vec<_> = (0..12)
+                    .map(|id| picture(id, size[0] / by, size[1] / by))
+                    .collect();
+                let mut parts = [const { Vec::new() }; 3];
+                for step in 0..240 {
+                    let screen = vec2(size[0] as f32, size[1] as f32);
+                    let raw = egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, screen)),
+                        ..Default::default()
+                    };
+                    let start = Instant::now();
+                    let out = ctx.run(raw, |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let rect = ctx.content_rect();
+                            video_layer::show(ui, rect, &frames[step % frames.len()]);
+                            let bottom = rect.center_bottom();
+                            if bar {
+                                ui.painter().rect_filled(
+                                    Rect::from_min_max(pos2(0., bottom.y - 110.), rect.max),
+                                    0.,
+                                    Color32::from_black_alpha(160),
+                                );
+                                for i in 0..8 {
+                                    ui.painter().text(
+                                        pos2(60. + i as f32 * 150., bottom.y - 40.),
+                                        egui::Align2::LEFT_CENTER,
+                                        "01:23:45",
+                                        egui::FontId::proportional(18.),
+                                        Color32::WHITE,
+                                    );
+                                }
+                            }
+                            if subtitles {
+                                ui.painter().text(
+                                    bottom - vec2(0., 130.),
+                                    egui::Align2::CENTER_BOTTOM,
+                                    format!("Subtitle number {}\nwith a second line", step % 100),
+                                    egui::FontId::proportional(48.),
+                                    Color32::WHITE,
+                                );
+                            }
+                        });
+                    });
+                    let ran = Instant::now();
+                    scene.textures(&out.textures_delta);
+                    let pieces = ctx.tessellate(out.shapes, out.pixels_per_point);
+                    let background = [20, 20, 20, 255];
+                    let area = scene.changes(&pieces, size, out.pixels_per_point, background);
+                    let compared = Instant::now();
+                    scene.draw(&mut buffer, pieces, area, false);
+                    if step >= 120 {
+                        for (part, time) in
+                            parts
+                                .iter_mut()
+                                .zip([ran - start, compared - ran, compared.elapsed()])
+                        {
+                            part.push(time.as_secs_f64() * 1000.);
+                        }
+                    }
+                }
+                let [ui, compare, draw] = parts.map(|mut p| {
+                    p.sort_by(f64::total_cmp);
+                    (p[p.len() / 2], p[p.len() * 95 / 100])
+                });
+                println!(
+                    "{}x{} {name}: interface {:.2} ms, compare {:.2} ms, draw {:.2} ms (95%: {:.2})",
+                    size[0], size[1], ui.0, compare.0, draw.0, draw.1
+                );
+            }
+        }
     }
 }

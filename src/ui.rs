@@ -1,16 +1,21 @@
 use super::*;
 use crate::i18n::tr;
+mod compress_page;
 mod icons;
 mod media_pages;
 mod media_parts;
 mod media_views;
+mod player_page;
 mod squircle;
+mod timeline;
+mod trim_page;
 mod views;
 use egui::{
     Align2, FontId, Id, Layout, Pos2, Rect, Response, RichText, Sense, Stroke, Ui, Vec2,
     ViewportCommand,
 };
 pub(crate) use media_views::{HomeTool, MediaState};
+pub(crate) use player_page::{Player, window_size as player_window_size};
 
 /// One About-page FAQ answer. Most answers are plain text; `example` is shown only
 /// where a concrete before/after says more than words (empty = none).
@@ -31,9 +36,12 @@ const fn faq(question: &'static str, answer: &'static str) -> FaqItem {
 pub(crate) const FAQ_GROUPS: &[(&str, HomeTool, std::ops::Range<usize>)] = &[
     ("Rename Videos", HomeTool::Rename, 0..4),
     ("Change Format", HomeTool::Remux, 4..7),
-    ("Diagnose & Fix", HomeTool::Diagnose, 7..10),
-    ("Recover Video", HomeTool::Recover, 10..12),
-    ("Audio & Subtitles", HomeTool::Tracks, 12..15),
+    ("Compress", HomeTool::Compress, 7..10),
+    ("Trim & Join", HomeTool::TrimJoin, 10..13),
+    ("Diagnose & Fix", HomeTool::Diagnose, 13..16),
+    ("Recover Video", HomeTool::Recover, 16..18),
+    ("Audio & Subtitles", HomeTool::Tracks, 18..21),
+    ("Video Player", HomeTool::Player, 21..24),
 ];
 
 /// Answers the Configuration (i) icons open; see `FaqTopic::item`.
@@ -75,6 +83,31 @@ pub(crate) const FAQ_ITEMS: &[FaqItem] = &[
         "Yes. Ars verifies the new file first, then moves your original to the Recycle Bin.",
     ),
     faq(
+        "What do High, Medium, and Small mean?",
+        "High keeps the best picture. Medium balances size and sharpness. Small shrinks files more and caps them at 720p.",
+    ),
+    FaqItem {
+        question: "How does Target size work?",
+        answer: "Type a size limit and Ars calculates the bitrate to fit underneath it. You see the estimate before starting.",
+        example: "under 10 MB or 1.5 GB",
+    },
+    faq(
+        "Why does Ars refuse some target sizes?",
+        "A tiny limit on a long or high-resolution video leaves too little bitrate to watch. Ars blocks it and suggests a realistic minimum.",
+    ),
+    faq(
+        "Fast vs. Exact when trimming?",
+        "Fast snaps to the nearest keyframe with zero quality loss. Exact re-encodes so the cut lands on the exact second you picked.",
+    ),
+    faq(
+        "Keep part vs. Cut out?",
+        "Keep part saves only what is between Start and End. Cut out removes that section and keeps the rest.",
+    ),
+    faq(
+        "When can Join skip re-encoding?",
+        "Only when every clip shares the same codec, size, frame rate, and audio tracks. Otherwise Ars switches to Exact so the clips still join cleanly.",
+    ),
+    faq(
         "Quick check vs. Deep Scan?",
         "Quick check finishes in a second. Deep Scan checks the entire video for hidden freezes or glitches.",
     ),
@@ -107,11 +140,35 @@ pub(crate) const FAQ_ITEMS: &[FaqItem] = &[
         "What do the subtitle and file info options do?",
         "Subtitle timing moves early or late subtitles in 0.5s steps. Plain text subtitles drops custom fonts for TVs and phones. The two Remove switches clear leftover titles, tags, and chapters.",
     ),
+    faq(
+        "What can Video Player open?",
+        "Nearly every video and music file. Drop one in, and the rest of its folder goes into the playlist.",
+    ),
+    faq(
+        "How do I show subtitles from a file?",
+        "A subtitle file with the same name as the video is used by itself. You can also drop one on the picture.",
+    ),
+    faq(
+        "Where do saved pictures go?",
+        "Into the Ars folder inside your Pictures folder.",
+    ),
 ];
 
 #[cfg(test)]
 mod title_bar_tests {
     use super::*;
+    /// The mouse goes there, presses the button and lets it go.
+    fn clicks(pos: Pos2, button: egui::PointerButton) -> [Vec<egui::Event>; 2] {
+        [true, false].map(|pressed| {
+            let press = egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            vec![egui::Event::PointerMoved(pos), press]
+        })
+    }
 
     fn drag_commands(start: Pos2) -> Vec<ViewportCommand> {
         let ctx = Context::default();
@@ -268,7 +325,7 @@ mod title_bar_tests {
             let events = if step == 0 {
                 vec![]
             } else {
-                vec![egui::Event::PointerMoved(app.sidebar_rects[1].center())]
+                vec![egui::Event::PointerMoved(app.sidebar_rects[0].center())]
             };
             let _ = ctx.run(
                 egui::RawInput {
@@ -289,8 +346,8 @@ mod title_bar_tests {
                 first_rects = Some(app.sidebar_rects);
             }
         }
-        assert!(app.sidebar_rects[..5].iter().all(|r| r.width() > 120.));
-        assert!(app.sidebar_rects[5..7].iter().all(|r| r.width() > 60.));
+        assert!(app.sidebar_rects[..7].iter().all(|r| r.width() > 120.));
+        assert!(app.sidebar_rects[7..].iter().all(|r| r.width() > 60.));
         app.navigate(Page::Configuration, &ctx);
         assert!(app.page == Page::Configuration);
         // Narrow viewport collapses to icon-only rail.
@@ -679,20 +736,8 @@ mod title_bar_tests {
             .unwrap()
             .rect
             .center();
-        for pressed in [true, false] {
-            let _ = render(
-                &ctx,
-                &mut app,
-                vec![
-                    egui::Event::PointerMoved(row),
-                    egui::Event::PointerButton {
-                        pos: row,
-                        button: egui::PointerButton::Secondary,
-                        pressed,
-                        modifiers: Modifiers::NONE,
-                    },
-                ],
-            );
+        for events in clicks(row, egui::PointerButton::Secondary) {
+            let _ = render(&ctx, &mut app, events);
         }
         let menu = render(&ctx, &mut app, vec![]);
         let button = menu
@@ -705,20 +750,8 @@ mod title_bar_tests {
                 _ => None,
             })
             .expect("right-click movie action");
-        for pressed in [true, false] {
-            let _ = render(
-                &ctx,
-                &mut app,
-                vec![
-                    egui::Event::PointerMoved(button),
-                    egui::Event::PointerButton {
-                        pos: button,
-                        button: egui::PointerButton::Primary,
-                        pressed,
-                        modifiers: Modifiers::NONE,
-                    },
-                ],
-            );
+        for events in clicks(button, egui::PointerButton::Primary) {
+            let _ = render(&ctx, &mut app, events);
         }
         assert_eq!(app.rows[0].kind, engine::MediaKind::Movie);
         assert_eq!(app.rows[0].output, "Unmarked film.mp4");
@@ -875,20 +908,8 @@ mod title_bar_tests {
             .unwrap()
             .rect
             .center();
-        for pressed in [true, false] {
-            let _ = render(
-                &ctx,
-                &mut app,
-                vec![
-                    egui::Event::PointerMoved(row),
-                    egui::Event::PointerButton {
-                        pos: row,
-                        button: egui::PointerButton::Secondary,
-                        pressed,
-                        modifiers: Modifiers::NONE,
-                    },
-                ],
-            );
+        for events in clicks(row, egui::PointerButton::Secondary) {
+            let _ = render(&ctx, &mut app, events);
         }
         let output = render(&ctx, &mut app, vec![]);
         let point = |output: &egui::FullOutput, text: &str| {
@@ -904,40 +925,16 @@ mod title_bar_tests {
                 .unwrap()
         };
         let button = point(&output, "Mark as episode");
-        for pressed in [true, false] {
-            let _ = render(
-                &ctx,
-                &mut app,
-                vec![
-                    egui::Event::PointerMoved(button),
-                    egui::Event::PointerButton {
-                        pos: button,
-                        button: egui::PointerButton::Primary,
-                        pressed,
-                        modifiers: Modifiers::NONE,
-                    },
-                ],
-            );
+        for events in clicks(button, egui::PointerButton::Primary) {
+            let _ = render(&ctx, &mut app, events);
         }
         let dialog = app.episode_dialog.as_mut().unwrap();
         dialog.season = 2;
         dialog.first_episode = 23;
         let output = render(&ctx, &mut app, vec![]);
         let button = point(&output, "Apply");
-        for pressed in [true, false] {
-            let _ = render(
-                &ctx,
-                &mut app,
-                vec![
-                    egui::Event::PointerMoved(button),
-                    egui::Event::PointerButton {
-                        pos: button,
-                        button: egui::PointerButton::Primary,
-                        pressed,
-                        modifiers: Modifiers::NONE,
-                    },
-                ],
-            );
+        for events in clicks(button, egui::PointerButton::Primary) {
+            let _ = render(&ctx, &mut app, events);
         }
         assert!(app.episode_dialog.is_none());
         assert_eq!(app.rows[0].kind, engine::MediaKind::Episode);
@@ -1045,7 +1042,9 @@ fn lighten_for_contrast(c: Color32, bg: Color32, min_ratio: f32) -> Color32 {
 
 impl App {
     fn palette(&self) -> Palette {
-        let d = self.settings.dark_mode;
+        Self::palette_of(self.settings.dark_mode)
+    }
+    fn palette_of(d: bool) -> Palette {
         let accent = DEFAULT_ACCENT;
         if d {
             let bg = Color32::from_gray(20);
@@ -1188,7 +1187,11 @@ impl App {
         ui.painter().text(
             Pos2::new(logo_rect.right() + 8., rect.center().y),
             Align2::LEFT_CENTER,
-            APP_NAME,
+            if self.is_player {
+                PLAYER_NAME
+            } else {
+                APP_NAME
+            },
             font,
             p.text,
         );
@@ -1202,9 +1205,11 @@ impl App {
         );
 
         let title = Rect::from_min_max(rect.min + Vec2::new(5., 3.), rect.max - Vec2::new(5., 0.));
+        // The tools have one more button here, which opens the player.
+        let controls_w = if self.is_player { 132. } else { 176. };
         let controls = Rect::from_min_size(
-            Pos2::new(rect.right() - 132., rect.top()),
-            Vec2::new(132., rect.height().min(34.)),
+            Pos2::new(rect.right() - controls_w, rect.top()),
+            Vec2::new(controls_w, rect.height().min(34.)),
         );
         let drag = ui.ctx().input(|i| {
             i.pointer
@@ -1227,12 +1232,29 @@ impl App {
                 self.start_window_drag(ui.ctx());
             }
         }
-        let maximized = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
         let ctrl_h = rect.height().min(34.);
+        if !self.is_player {
+            let r = Rect::from_min_size(controls.min, Vec2::new(44., ctrl_h));
+            let resp = ui.interact(r, Id::new("open_player"), Sense::click());
+            if resp.hovered() {
+                ui.painter().rect_filled(r, 0, p.button);
+            }
+            icons::window_player(ui.painter(), r.center(), p.text);
+            let resp = resp.on_hover_text(tr(ui.ctx(), "Open the player"));
+            if resp.clicked() {
+                crate::open_other_window("--play", Vec::new());
+            }
+        }
+        Self::window_buttons(ui, rect.right_top(), ctrl_h, p);
+    }
+
+    /// Minimize, maximize and close. The player draws them on the picture.
+    fn window_buttons(ui: &mut Ui, right_top: Pos2, height: f32, p: Palette) {
+        let maximized = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
         for i in 0..3 {
             let r = Rect::from_min_size(
-                Pos2::new(rect.right() - 132. + i as f32 * 44., rect.top()),
-                Vec2::new(44., ctrl_h),
+                Pos2::new(right_top.x - 132. + i as f32 * 44., right_top.y),
+                Vec2::new(44., height),
             );
             let response = ui.interact(r, Id::new(("window_control", i)), Sense::click());
             let hovered = response.hovered();
@@ -1294,8 +1316,6 @@ impl App {
         );
 
         let pad_x = if icon_only { 6. } else { 8. };
-        let row_h = if compact { 32. } else { 36. };
-        let gap = 4.;
         let header_y = rect.top() + if compact { 16. } else { 19. };
         if !icon_only {
             ui.painter().text(
@@ -1424,65 +1444,50 @@ impl App {
         };
 
         let mut clicked = None;
-        let top_items: [(usize, &str, bool); 5] = [
-            (
-                0,
-                "Rename Videos",
-                (self.page == Page::Home && self.home_tool == HomeTool::Rename)
-                    || self.page == Page::Configuration,
-            ),
-            (
-                1,
-                "Change Format",
-                self.page == Page::Home && self.home_tool == HomeTool::Remux,
-            ),
-            (
-                2,
-                "Diagnose & Fix",
-                self.page == Page::Home && self.home_tool == HomeTool::Diagnose,
-            ),
-            (
-                3,
-                "Recover Video",
-                self.page == Page::Home && self.home_tool == HomeTool::Recover,
-            ),
-            (
-                4,
-                "Audio & Subtitles",
-                self.page == Page::Home && self.home_tool == HomeTool::Tracks,
-            ),
+        type Icon = fn(&egui::Painter, Pos2, Color32);
+        let tools: [(HomeTool, &str, Icon); 7] = [
+            (HomeTool::Rename, "Rename Videos", icons::rename_tool),
+            (HomeTool::Remux, "Change Format", icons::remux_tool),
+            (HomeTool::Compress, "Compress", icons::compress_tool),
+            (HomeTool::TrimJoin, "Trim & Join", icons::trim_tool),
+            (HomeTool::Diagnose, "Diagnose & Fix", icons::diagnose_tool),
+            (HomeTool::Recover, "Recover Video", icons::recover_tool),
+            (HomeTool::Tracks, "Audio & Subtitles", icons::tracks_tool),
         ];
-        for (i, (idx, label, active)) in top_items.into_iter().enumerate() {
+        let count = tools.len() as f32;
+        let util_h = if compact { 24. } else { 26. };
+        let bottom_pad = 5.;
+        let bottom_reserve = if icon_only {
+            util_h * 2. + bottom_pad + 12.
+        } else {
+            util_h + bottom_pad + 10.
+        };
+        let avail_tools = (rect.height() - top_pad - bottom_reserve).max(166.);
+        let base_row_h = if compact { 32. } else { 36. };
+        let base_gap = 4.;
+        let (row_h, gap) = if count * (base_row_h + base_gap) - base_gap <= avail_tools {
+            (base_row_h, base_gap)
+        } else {
+            let g = 2.;
+            let rh = ((avail_tools + g) / count - g).clamp(18., base_row_h);
+            (rh, g)
+        };
+        for (idx, (tool, label, icon)) in tools.into_iter().enumerate() {
             let r = Rect::from_min_size(
                 Pos2::new(
                     rect.left() + pad_x,
-                    rect.top() + top_pad + (row_h + gap) * i as f32,
+                    rect.top() + top_pad + (row_h + gap) * idx as f32,
                 ),
                 Vec2::new(row_w, row_h),
             );
             self.sidebar_rects[idx] = r;
-            let hit = draw_row(
-                ui,
-                r,
-                idx,
-                label,
-                active,
-                13.0,
-                &|painter, c, col| match idx {
-                    0 => icons::rename_tool(painter, c, col),
-                    1 => icons::remux_tool(painter, c, col),
-                    2 => icons::diagnose_tool(painter, c, col),
-                    3 => icons::recover_tool(painter, c, col),
-                    _ => icons::tracks_tool(painter, c, col),
-                },
-            );
-            if hit {
+            let active = (self.page == Page::Home && self.home_tool == tool)
+                || (self.page == Page::Configuration && tool == HomeTool::Rename);
+            if draw_row(ui, r, idx, label, active, 13.0, &icon) {
                 clicked = Some(idx);
             }
         }
 
-        let util_h = if compact { 24. } else { 26. };
-        let bottom_pad = 5.;
         let bottom_y = rect.bottom() - bottom_pad;
         let util_font = FontId::new(
             11.5,
@@ -1590,59 +1595,43 @@ impl App {
             ],
             Stroke::new(1.0_f32, p.line.gamma_multiply(0.45)),
         );
-        self.sidebar_rects[5] = settings_rect;
-        self.sidebar_rects[6] = about_rect;
+        let (settings_idx, about_idx) = (tools.len(), tools.len() + 1);
+        self.sidebar_rects[settings_idx] = settings_rect;
+        self.sidebar_rects[about_idx] = about_rect;
         if draw_util(
             ui,
             settings_rect,
-            5,
+            settings_idx,
             "Settings",
             Page::Settings,
             self.page == Page::Settings,
             show_util_text,
         ) {
-            clicked = Some(5);
+            clicked = Some(settings_idx);
         }
         if draw_util(
             ui,
             about_rect,
-            6,
+            about_idx,
             "About",
             Page::About,
             self.page == Page::About,
             show_util_text,
         ) {
-            clicked = Some(6);
+            clicked = Some(about_idx);
         }
 
         match clicked {
-            Some(0) => {
-                self.home_tool = HomeTool::Rename;
+            Some(idx) if idx == settings_idx => self.navigate(Page::Settings, ui.ctx()),
+            Some(idx) if idx == about_idx => self.navigate(Page::About, ui.ctx()),
+            Some(idx) => {
+                self.home_tool = tools[idx].0;
+                if self.home_tool != HomeTool::Rename {
+                    self.media.ensure_ffmpeg_checked(&self.data);
+                }
                 self.navigate(Page::Home, ui.ctx());
             }
-            Some(1) => {
-                self.home_tool = HomeTool::Remux;
-                self.media.ensure_ffmpeg_checked(&self.data);
-                self.navigate(Page::Home, ui.ctx());
-            }
-            Some(2) => {
-                self.home_tool = HomeTool::Diagnose;
-                self.media.ensure_ffmpeg_checked(&self.data);
-                self.navigate(Page::Home, ui.ctx());
-            }
-            Some(3) => {
-                self.home_tool = HomeTool::Recover;
-                self.media.ensure_ffmpeg_checked(&self.data);
-                self.navigate(Page::Home, ui.ctx());
-            }
-            Some(4) => {
-                self.home_tool = HomeTool::Tracks;
-                self.media.ensure_ffmpeg_checked(&self.data);
-                self.navigate(Page::Home, ui.ctx());
-            }
-            Some(5) => self.navigate(Page::Settings, ui.ctx()),
-            Some(6) => self.navigate(Page::About, ui.ctx()),
-            _ => {}
+            None => {}
         }
     }
     pub(super) fn rename_subbar(&mut self, ui: &mut Ui) {
@@ -1724,7 +1713,7 @@ impl App {
         }
         ui.add_space(if compact { 6. } else { 10. });
     }
-    fn brand_label(&mut self, ui: &mut Ui) {
+    fn brand_label(&self, ui: &mut Ui) {
         let p = self.palette();
         let rect = ui.max_rect();
         let zoom = ui.ctx().zoom_factor();
@@ -2123,7 +2112,7 @@ impl App {
         (edit, button.clicked())
     }
     /// The dropdown that picks how new names are built, each with an example.
-    fn name_style(&mut self, ui: &mut Ui, rect: Rect, p: Palette) {
+    fn name_style(&mut self, ui: &Ui, rect: Rect, p: Palette) {
         // A folder with only movies is named by the movie style.
         let movies =
             !self.rows.is_empty() && self.rows.iter().all(|r| r.kind == engine::MediaKind::Movie);
@@ -3307,88 +3296,42 @@ fn toggle_inner(ui: &mut Ui, label: &str, value: &mut bool, show_info: bool, p: 
         Sense::click(),
     );
     let popup_open = egui::Popup::is_any_open(ui.ctx());
-    let info_clicked = if show_info {
-        let info_rect = Rect::from_center_size(
+    let info = show_info.then(|| {
+        let place = Rect::from_center_size(
             Pos2::new(rect.left() + label_size.x + 15., rect.center().y),
             Vec2::splat(18.),
         );
-        let info_resp = ui.interact(
-            info_rect,
-            Id::new(("faq_info_toggle", label)),
-            Sense::click(),
-        );
-        let hovered = !popup_open && info_resp.hovered();
-        if hovered {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        if !popup_open && (response.hovered() || hovered) {
-            squircle::paint_squircle_filled(
-                ui.painter(),
-                rect.expand2(Vec2::new(6., 0.)),
-                8.0,
-                blend(p.text, p.bg, 0.04),
-            );
-        }
-        ui.painter().galley(
-            Pos2::new(rect.left(), rect.center().y - label_size.y / 2.),
-            galley,
-            p.text,
-        );
-        icons::info_circle(
+        ui.interact(place, Id::new(("faq_info_toggle", label)), Sense::click())
+    });
+    let on_info = !popup_open && info.as_ref().is_some_and(Response::hovered);
+    if on_info || (!popup_open && response.hovered()) {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        squircle::paint_squircle_filled(
             ui.painter(),
-            info_rect.center(),
-            6.0,
-            if hovered { p.accent_ink } else { p.muted },
+            rect.expand2(Vec2::new(6., 0.)),
+            8.0,
+            blend(p.text, p.bg, 0.04),
         );
-        info_resp
-            .on_hover_text(tr(ui.ctx(), "Learn what this does"))
+    }
+    ui.painter().galley(
+        Pos2::new(rect.left(), rect.center().y - label_size.y / 2.),
+        galley,
+        p.text,
+    );
+    let info_clicked = info.is_some_and(|info| {
+        let ink = if on_info { p.accent_ink } else { p.muted };
+        icons::info_circle(ui.painter(), info.rect.center(), 6.0, ink);
+        info.on_hover_text(tr(ui.ctx(), "Learn what this does"))
             .clicked()
-    } else {
-        if !popup_open && response.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            squircle::paint_squircle_filled(
-                ui.painter(),
-                rect.expand2(Vec2::new(6., 0.)),
-                8.0,
-                blend(p.text, p.bg, 0.04),
-            );
-        }
-        ui.painter().galley(
-            Pos2::new(rect.left(), rect.center().y - label_size.y / 2.),
-            galley,
-            p.text,
-        );
-        false
-    };
+    });
     if !popup_open && !info_clicked && response.clicked() {
         *value = !*value
     }
-    let t = ui.ctx().animate_bool_with_time(response.id, *value, 0.12);
     let track = Rect::from_center_size(
         Pos2::new(rect.right() - 19., rect.center().y),
         Vec2::new(38., 22.),
     );
-    let off_track = if p.bg.r() < 128 {
-        Color32::from_gray(76)
-    } else {
-        Color32::from_rgb(0xC2, 0xB7, 0xA4)
-    };
-    let knob_off = if p.bg.r() < 128 {
-        p.text
-    } else {
-        Color32::from_rgb(0xFC, 0xFA, 0xF5)
-    };
-    // True circular semicircular pill ends for toggle switches.
-    ui.painter()
-        .rect_filled(track, 11, blend(p.accent_control, off_track, t));
-    ui.painter().circle_filled(
-        Pos2::new(
-            egui::lerp((track.left() + 11.)..=(track.right() - 11.), t),
-            track.center().y,
-        ),
-        7.8,
-        blend(p.on_control, knob_off, t),
-    );
+    paint_switch(ui, track, response.id, *value, p);
     info_clicked
 }
 

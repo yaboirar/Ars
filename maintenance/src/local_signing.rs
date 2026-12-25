@@ -55,29 +55,6 @@ fn fingerprint(value: &str) -> Result<Fingerprint, String> {
         _ => Err("Invalid recorded local certificate fingerprint.".into()),
     }
 }
-unsafe fn find_cert_by_sha256(store: HCERTSTORE, expected: &[u8; 32]) -> *const CERT_CONTEXT {
-    let mut prev: *const CERT_CONTEXT = std::ptr::null();
-    loop {
-        let cur = unsafe { CertEnumCertificatesInStore(store, prev) };
-        if cur.is_null() {
-            return std::ptr::null();
-        }
-        let is_empty = unsafe { (*cur).pbCertEncoded.is_null() || (*cur).cbCertEncoded == 0 };
-        if is_empty {
-            prev = cur;
-            continue;
-        }
-        let encoded = unsafe {
-            std::slice::from_raw_parts((*cur).pbCertEncoded, (*cur).cbCertEncoded as usize)
-        };
-        if crate::sha256::digest(encoded) == *expected {
-            let dup = unsafe { CertDuplicateCertificateContext(cur) };
-            unsafe { CertFreeCertificateContext(cur) };
-            return dup;
-        }
-        prev = cur;
-    }
-}
 fn remove_certificate(store_name: &str, fp: &mut Fingerprint) -> Result<(), String> {
     let name = wide(store_name);
     unsafe {
@@ -101,7 +78,7 @@ fn remove_certificate(store_name: &str, fp: &mut Fingerprint) -> Result<(), Stri
             ));
         }
         let certificate = match fp {
-            Fingerprint::Sha256(expected) => find_cert_by_sha256(store, expected),
+            Fingerprint::Sha256(expected) => crate::trust::find_cert_by_sha256(store, expected),
             Fingerprint::LegacySha1(hash) => {
                 let blob = CRYPT_INTEGER_BLOB {
                     cbData: hash.len() as u32,

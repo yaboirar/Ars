@@ -1,6 +1,7 @@
 //! Local interface translations. Filename indexes and user-entered paths stay literal.
 use eframe::egui::{Context, FontData, FontDefinitions, FontFamily, FontTweak, Id};
 use std::{
+    borrow::Cow,
     collections::HashMap,
     path::PathBuf,
     sync::{Arc, LazyLock, Mutex},
@@ -35,7 +36,11 @@ fn mirror_bidi_bracket(c: char) -> char {
     }
 }
 fn arabic_display_line(shaped: &str) -> String {
-    let bidi = unicode_bidi::BidiInfo::new(shaped, Some(unicode_bidi::Level::rtl()));
+    display_line(shaped, Some(unicode_bidi::Level::rtl()))
+}
+/// `direction` is the one of the whole line. Without it the first letter decides.
+fn display_line(shaped: &str, direction: Option<unicode_bidi::Level>) -> String {
+    let bidi = unicode_bidi::BidiInfo::new(shaped, direction);
     let mut lines = Vec::with_capacity(bidi.paragraphs.len());
     for p in &bidi.paragraphs {
         let (levels, runs) = bidi.visual_runs(p, p.range.clone());
@@ -100,6 +105,51 @@ fn devanagari_display(text: &str) -> String {
     }
     out
 }
+pub fn is_rtl_text(text: &str) -> bool {
+    text.chars().any(|c| {
+        matches!(c, '\u{0590}'..='\u{08FF}' | '\u{FB1D}'..='\u{FDFF}' | '\u{FE70}'..='\u{FEFF}')
+    })
+}
+/// Text out of a file, like a name or a subtitle, the way it has to be drawn.
+pub fn display(text: &str) -> Cow<'_, str> {
+    if is_rtl_text(text) {
+        display_line(&arabic_reshape(text), None).into()
+    } else if text.chars().any(|c| ('\u{0900}'..='\u{097F}').contains(&c)) {
+        devanagari_display(text).into()
+    } else {
+        text.into()
+    }
+}
+/// The same for a line of right-to-left text that is too long: broken into lines that `fits`
+/// accepts. The words have to be shared out before they are put in the order they are drawn in.
+pub fn display_lines(text: &str, fits: impl Fn(&str) -> bool) -> Vec<String> {
+    wrap_rtl(&arabic_reshape(text), None, fits)
+}
+fn wrap_rtl(
+    logical: &str,
+    direction: Option<unicode_bidi::Level>,
+    fits: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    for paragraph in logical.split('\n') {
+        let mut current = String::new();
+        for word in paragraph.split_whitespace() {
+            if current.is_empty() {
+                current.push_str(word);
+                continue;
+            }
+            let longer = format!("{current} {word}");
+            if fits(&display_line(&longer, direction)) {
+                current = longer;
+            } else {
+                lines.push(display_line(&current, direction));
+                current = word.to_owned();
+            }
+        }
+        lines.push(display_line(&current, direction));
+    }
+    lines
+}
 /// Reads the translations. In them `{@Clear}` stands for what the Clear button is called in that
 /// language, so a text that mentions a button always says what is on the screen.
 fn translations() -> HashMap<String, Vec<String>> {
@@ -158,39 +208,11 @@ pub fn tr_wrapped(
     let Some(logical) = ARABIC_LOGICAL.get(key) else {
         return painter.layout(key.to_owned(), font, color, max_width);
     };
-    let mut visual_lines = Vec::new();
-    for para in logical.split('\n') {
-        let words: Vec<&str> = para.split_whitespace().collect();
-        if words.is_empty() {
-            visual_lines.push(String::new());
-            continue;
-        }
-        let mut current = String::new();
-        for word in words {
-            if current.is_empty() {
-                current.push_str(word);
-                continue;
-            }
-            let mut candidate = String::with_capacity(current.len() + 1 + word.len());
-            candidate.push_str(&current);
-            candidate.push(' ');
-            candidate.push_str(word);
-            let visual_candidate = arabic_display_line(&candidate);
-            let width = painter
-                .layout_no_wrap(visual_candidate, font.clone(), color)
-                .size()
-                .x;
-            if width <= max_width {
-                current = candidate;
-            } else {
-                visual_lines.push(arabic_display_line(&current));
-                current = word.to_owned();
-            }
-        }
-        if !current.is_empty() {
-            visual_lines.push(arabic_display_line(&current));
-        }
-    }
+    let fits = |line: &str| {
+        let galley = painter.layout_no_wrap(line.to_owned(), font.clone(), color);
+        galley.size().x <= max_width
+    };
+    let visual_lines = wrap_rtl(logical, Some(unicode_bidi::Level::rtl()), fits);
     painter.layout(visual_lines.join("\n"), font, color, f32::INFINITY)
 }
 pub fn language_name(code: &str) -> &'static str {
@@ -209,11 +231,10 @@ pub fn tr<'a>(ctx: &Context, key: &'a str) -> &'a str {
     }
     TEXT.get(key)
         .and_then(|v| v.get(language - 1))
-        .map(String::as_str)
-        .unwrap_or(key)
+        .map_or(key, String::as_str)
 }
 /// Messages the video tools fill in before the app shows them.
-const FILLED_IN: [&str; 20] = [
+const FILLED_IN: [&str; 31] = [
     "Subtitles will be adjusted for {format}.",
     "This file ends in .{ext}, but the video inside is a different type. Fix saves it properly.",
     "{format} can't hold this video. Try {other}.",
@@ -234,6 +255,17 @@ const FILLED_IN: [&str; 20] = [
     "There is no tag called [{name}].",
     "{name} was changed or moved since, so nothing was undone.",
     "{name} is gone. Click refresh to update the list.",
+    "Fast moved the cut by {count} s. Use Exact for an exact cut.",
+    "Already smaller than {size} ({name}).",
+    "Too small ({count} kbps total for {name}). Try at least {size}.",
+    "Too small ({count} kbps video for {name}). Try at least {size}.",
+    "Clip {count} has no video track.",
+    "Clip {count} uses a different codec ({name} vs {other}).",
+    "Clip {count} has a different resolution ({name} vs {other}).",
+    "Clip {count} has a different frame rate ({name} vs {other} fps).",
+    "Clip {count} has a different or unknown frame rate.",
+    "Clip {count} has different audio tracks.",
+    "Clip {count} has different audio settings.",
 ];
 
 /// Translates a message that may already have a name or a number in it.
@@ -246,6 +278,11 @@ pub fn tr_message(ctx: &Context, message: &str) -> String {
             }
             return text;
         }
+    }
+    if message.contains('\n') {
+        // Several messages at once.
+        let lines: Vec<String> = message.lines().map(|line| tr_message(ctx, line)).collect();
+        return lines.join(" ");
     }
     tr(ctx, message).to_owned()
 }
@@ -276,6 +313,8 @@ fn values_in<'a>(template: &'a str, message: &'a str) -> Option<Vec<(&'a str, &'
 pub const FAMILY_BRAND: &str = "brand";
 pub const FAMILY_HEADING: &str = "heading";
 pub const FAMILY_SEMIBOLD: &str = "semibold";
+pub const FAMILY_SUBTITLE: &str = "subtitle";
+pub const FAMILY_SUBTITLE_BOLD: &str = "subtitle-bold";
 
 static ALLO_REGULAR: LazyLock<Arc<FontData>> = LazyLock::new(|| {
     Arc::new(FontData::from_static(include_bytes!(
@@ -297,17 +336,30 @@ static ALLO_EXTRABOLD: LazyLock<Arc<FontData>> = LazyLock::new(|| {
         "../assets/fonts/allo/Allo-ExtraBold.otf"
     )))
 });
+static ALLO_SHARP_REGULAR: LazyLock<Arc<FontData>> = LazyLock::new(|| {
+    Arc::new(FontData::from_static(include_bytes!(
+        "../assets/fonts/allo/Allo-Sharp-Regular.ttf"
+    )))
+});
+static ALLO_SHARP_BOLD: LazyLock<Arc<FontData>> = LazyLock::new(|| {
+    Arc::new(FontData::from_static(include_bytes!(
+        "../assets/fonts/allo/Allo-Sharp-Bold.ttf"
+    )))
+});
+#[derive(Clone)]
 struct CachedScriptFonts {
     key: &'static str,
     regular: Arc<FontData>,
     bold: Option<Arc<FontData>>,
 }
 static SCRIPT_FONT: Mutex<Option<CachedScriptFonts>> = Mutex::new(None);
+/// Fonts for scripts that only came up in a file name or a subtitle. `None` while one is being
+/// read, or when this computer has none.
+static MORE_FONTS: Mutex<Vec<(&'static str, Option<CachedScriptFonts>)>> = Mutex::new(Vec::new());
 fn load_font_candidate(candidates: &[(&str, u32)], tweak: FontTweak) -> Option<Arc<FontData>> {
     #[cfg(windows)]
     let root = std::env::var_os("WINDIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from)
         .join("Fonts");
     candidates.iter().find_map(|(name, index)| {
         #[cfg(windows)]
@@ -321,14 +373,176 @@ fn load_font_candidate(candidates: &[(&str, u32)], tweak: FontTweak) -> Option<A
         Some(Arc::new(data))
     })
 }
+/// The regular and bold font of this computer for a script.
+fn read_script_fonts(key: &'static str) -> Option<CachedScriptFonts> {
+    let tweak = match key {
+        "zh-Hans" => FontTweak {
+            scale: 1.03,
+            y_offset_factor: -0.01,
+            y_offset: 0.0,
+        },
+        "ja" | "ko" | "hi" | "ar" => FontTweak {
+            scale: 1.05,
+            y_offset_factor: -0.02,
+            y_offset: 0.0,
+        },
+        _ => FontTweak::default(),
+    };
+    type FontCandidates = &'static [(&'static str, u32)];
+    #[cfg(windows)]
+    let (reg_cands, bold_cands): (FontCandidates, FontCandidates) = match key {
+        "ja" => (
+            &[("YuGothM.ttc", 1), ("meiryo.ttc", 0), ("YuGothR.ttc", 0)],
+            &[("YuGothB.ttc", 1), ("YuGothB.ttc", 2), ("meiryob.ttc", 0)],
+        ),
+        "ko" => (&[("malgun.ttf", 0)], &[("malgunbd.ttf", 0)]),
+        "zh-Hans" => (
+            &[("msyh.ttc", 1), ("msyh.ttc", 0)],
+            &[("msyhbd.ttc", 1), ("msyhbd.ttc", 0)],
+        ),
+        "hi" => (
+            &[("Nirmala.ttc", 0), ("mangal.ttf", 0)],
+            &[("Nirmala.ttc", 1), ("mangalb.ttf", 0)],
+        ),
+        "th" => (&[("leelawui.ttf", 0)], &[("leelauib.ttf", 0)]),
+        "ar" => (
+            &[("segoeui.ttf", 0), ("arial.ttf", 0)],
+            &[("segoeuib.ttf", 0), ("arialbd.ttf", 0)],
+        ),
+        _ => (&[], &[]),
+    };
+    #[cfg(target_os = "linux")]
+    let (reg_cands, bold_cands): (FontCandidates, FontCandidates) = match key {
+        "ja" | "ko" | "zh-Hans" => (
+            &[
+                ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0),
+                ("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc", 0),
+            ],
+            &[
+                ("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc", 0),
+                ("/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc", 0),
+            ],
+        ),
+        "hi" => (
+            &[
+                (
+                    "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
+                    0,
+                ),
+                ("/usr/share/fonts/truetype/freefont/FreeSans.ttf", 0),
+            ],
+            &[
+                (
+                    "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Bold.ttf",
+                    0,
+                ),
+                ("/usr/share/fonts/truetype/freefont/FreeSansBold.ttf", 0),
+            ],
+        ),
+        "th" => (
+            &[("/usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf", 0)],
+            &[("/usr/share/fonts/truetype/noto/NotoSansThai-Bold.ttf", 0)],
+        ),
+        "ar" | "ru" => (
+            &[("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0)],
+            &[("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 0)],
+        ),
+        _ => (&[], &[]),
+    };
+    Some(CachedScriptFonts {
+        key,
+        regular: load_font_candidate(reg_cands, tweak)?,
+        bold: load_font_candidate(bold_cands, tweak),
+    })
+}
+fn add_script_fonts(fonts: &mut FontDefinitions, script: &CachedScriptFonts) {
+    let regular = format!("{}-regular", script.key);
+    let bold = format!("{}-bold", script.key);
+    let bold_data = script.bold.as_ref().unwrap_or(&script.regular);
+    fonts
+        .font_data
+        .insert(regular.clone(), Arc::clone(&script.regular));
+    fonts.font_data.insert(bold.clone(), Arc::clone(bold_data));
+    for (family, chain) in &mut fonts.families {
+        let name = match family {
+            FontFamily::Proportional | FontFamily::Monospace => &regular,
+            FontFamily::Name(n) if n.as_ref() == FAMILY_SUBTITLE => &regular,
+            FontFamily::Name(_) => &bold,
+        };
+        chain.push(name.clone());
+    }
+}
+/// The scripts in a text that the built-in fonts have no letters for.
+fn scripts_in(text: &str) -> Vec<&'static str> {
+    let mut found = Vec::new();
+    let mut has_kana = false;
+    for c in text.chars() {
+        let key = match c {
+            '\u{0530}'..='\u{08FF}' | '\u{10A0}'..='\u{10FF}' | '\u{FB13}'..='\u{FEFC}' => "ar",
+            '\u{0900}'..='\u{0DFF}' => "hi",
+            '\u{0E00}'..='\u{0E7F}' => "th",
+            '\u{3040}'..='\u{30FF}' | '\u{31F0}'..='\u{31FF}' => {
+                has_kana = true;
+                "ja"
+            }
+            '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}' | '\u{AC00}'..='\u{D7AF}' => "ko",
+            '\u{2E80}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}' | '\u{FF00}'..='\u{FFEF}' => {
+                "zh-Hans"
+            }
+            _ => continue,
+        };
+        if !found.contains(&key) {
+            found.push(key);
+        }
+    }
+    // A Japanese font has the signs of a Japanese text in the shapes used there.
+    if has_kana {
+        found.retain(|key| *key != "zh-Hans");
+    }
+    found
+}
+/// Makes sure the letters of a file name or a subtitle can be drawn, whatever the language of the
+/// app is. The fonts are read on another thread and show up a moment later.
+pub fn load_fonts_for(ctx: &Context, text: &str) {
+    if text.chars().all(|c| c < '\u{0530}') {
+        return;
+    }
+    let language = ctx.data(|d| d.get_temp::<usize>(Id::new("interface_language")));
+    let code = language
+        .and_then(|l| l.checked_sub(1))
+        .and_then(|l| CODES.get(l));
+    let mut more = MORE_FONTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for key in scripts_in(text) {
+        if code == Some(&key) || more.iter().any(|(known, _)| *known == key) {
+            continue;
+        }
+        more.push((key, None));
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let fonts = read_script_fonts(key);
+            let mut more = MORE_FONTS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(slot) = more.iter_mut().find(|(known, _)| *known == key) {
+                slot.1 = fonts;
+            }
+            drop(more);
+            ctx.request_repaint();
+        });
+    }
+    let ready = more.iter().filter(|(_, fonts)| fonts.is_some()).count();
+    drop(more);
+    let installed = ctx.data(|d| d.get_temp::<usize>(Id::new("more_fonts")));
+    if ready != installed.unwrap_or(0) {
+        configure(ctx, code.copied().unwrap_or("en-US"));
+    }
+}
 pub fn configure(ctx: &Context, code: &str) {
     let index = LANGUAGES.iter().position(|(c, _)| *c == code).unwrap_or(0);
     // Dictionary columns follow CODES, independently of chooser order.
-    let language = CODES
-        .iter()
-        .position(|c| *c == code)
-        .map(|i| i + 1)
-        .unwrap_or(0);
+    let language = CODES.iter().position(|c| *c == code).map_or(0, |i| i + 1);
     ctx.data_mut(|d| d.insert_temp(Id::new("interface_language"), language));
     let mut fonts = FontDefinitions::default();
     let fallback = fonts.families[&FontFamily::Proportional].clone();
@@ -344,6 +558,12 @@ pub fn configure(ctx: &Context, code: &str) {
     fonts
         .font_data
         .insert("allo-extrabold".into(), Arc::clone(&ALLO_EXTRABOLD));
+    fonts
+        .font_data
+        .insert("allo-sharp-regular".into(), Arc::clone(&ALLO_SHARP_REGULAR));
+    fonts
+        .font_data
+        .insert("allo-sharp-bold".into(), Arc::clone(&ALLO_SHARP_BOLD));
 
     let make_chain = |primary: &str| {
         let mut chain = Vec::with_capacity(fallback.len() + 1);
@@ -366,6 +586,15 @@ pub fn configure(ctx: &Context, code: &str) {
         FontFamily::Name(FAMILY_BRAND.into()),
         make_chain("allo-extrabold"),
     );
+    // Keep subtitles strictly on Allo using sharp (ROND=0, opsz=20) instances for neutral legibility.
+    fonts.families.insert(
+        FontFamily::Name(FAMILY_SUBTITLE.into()),
+        make_chain("allo-sharp-regular"),
+    );
+    fonts.families.insert(
+        FontFamily::Name(FAMILY_SUBTITLE_BOLD.into()),
+        make_chain("allo-sharp-bold"),
+    );
     // Load one script font pair (regular + bold) only when needed.
     let script_key = match LANGUAGES[index].0 {
         "ja" => Some("ja"),
@@ -377,125 +606,22 @@ pub fn configure(ctx: &Context, code: &str) {
         "ru" => Some("ru"),
         _ => None,
     };
-    let mut cached_script = SCRIPT_FONT.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(key) = script_key {
-        let reuse = cached_script
-            .as_ref()
-            .filter(|c| c.key == key)
-            .map(|c| (Arc::clone(&c.regular), c.bold.as_ref().map(Arc::clone)));
-        let loaded = reuse.or_else(|| {
-            let tweak = match key {
-                "zh-Hans" => FontTweak {
-                    scale: 1.03,
-                    y_offset_factor: -0.01,
-                    y_offset: 0.0,
-                },
-                "ja" | "ko" | "hi" | "ar" => FontTweak {
-                    scale: 1.05,
-                    y_offset_factor: -0.02,
-                    y_offset: 0.0,
-                },
-                _ => FontTweak::default(),
-            };
-            type FontCandidates = &'static [(&'static str, u32)];
-            #[cfg(windows)]
-            let (reg_cands, bold_cands): (FontCandidates, FontCandidates) = match key {
-                "ja" => (
-                    &[("YuGothM.ttc", 1), ("meiryo.ttc", 0), ("YuGothR.ttc", 0)],
-                    &[("YuGothB.ttc", 1), ("YuGothB.ttc", 2), ("meiryob.ttc", 0)],
-                ),
-                "ko" => (&[("malgun.ttf", 0)], &[("malgunbd.ttf", 0)]),
-                "zh-Hans" => (
-                    &[("msyh.ttc", 1), ("msyh.ttc", 0)],
-                    &[("msyhbd.ttc", 1), ("msyhbd.ttc", 0)],
-                ),
-                "hi" => (
-                    &[("Nirmala.ttc", 0), ("mangal.ttf", 0)],
-                    &[("Nirmala.ttc", 1), ("mangalb.ttf", 0)],
-                ),
-                "ar" => (
-                    &[("segoeui.ttf", 0), ("arial.ttf", 0)],
-                    &[("segoeuib.ttf", 0), ("arialbd.ttf", 0)],
-                ),
-                _ => (&[], &[]),
-            };
-            #[cfg(target_os = "linux")]
-            let (reg_cands, bold_cands): (FontCandidates, FontCandidates) = match key {
-                "ja" | "ko" | "zh-Hans" => (
-                    &[
-                        ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0),
-                        ("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc", 0),
-                    ],
-                    &[
-                        ("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc", 0),
-                        ("/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc", 0),
-                    ],
-                ),
-                "hi" => (
-                    &[
-                        (
-                            "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
-                            0,
-                        ),
-                        ("/usr/share/fonts/truetype/freefont/FreeSans.ttf", 0),
-                    ],
-                    &[
-                        (
-                            "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Bold.ttf",
-                            0,
-                        ),
-                        ("/usr/share/fonts/truetype/freefont/FreeSansBold.ttf", 0),
-                    ],
-                ),
-                "ar" | "ru" => (
-                    &[("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0)],
-                    &[("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 0)],
-                ),
-                _ => (&[], &[]),
-            };
-            let regular = load_font_candidate(reg_cands, tweak)?;
-            let bold = load_font_candidate(bold_cands, tweak);
-            Some((regular, bold))
-        });
-        if let Some((regular, bold)) = loaded {
-            *cached_script = Some(CachedScriptFonts {
-                key,
-                regular: Arc::clone(&regular),
-                bold: bold.as_ref().map(Arc::clone),
-            });
-            fonts
-                .font_data
-                .insert("interface-script-regular".into(), regular);
-            for family in [FontFamily::Proportional, FontFamily::Monospace] {
-                fonts
-                    .families
-                    .get_mut(&family)
-                    .unwrap()
-                    .push("interface-script-regular".into());
-            }
-            let bold_name = if let Some(b) = bold {
-                fonts.font_data.insert("interface-script-bold".into(), b);
-                "interface-script-bold"
-            } else {
-                "interface-script-regular"
-            };
-            for family in [
-                FontFamily::Name(FAMILY_SEMIBOLD.into()),
-                FontFamily::Name(FAMILY_HEADING.into()),
-                FontFamily::Name(FAMILY_BRAND.into()),
-            ] {
-                fonts
-                    .families
-                    .get_mut(&family)
-                    .unwrap()
-                    .push(bold_name.into());
-            }
-        } else {
-            *cached_script = None;
-        }
-    } else {
-        *cached_script = None;
+    let mut cached_script = SCRIPT_FONT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let loaded = cached_script.take().filter(|c| Some(c.key) == script_key);
+    *cached_script = loaded.or_else(|| read_script_fonts(script_key?));
+    if let Some(script) = &*cached_script {
+        add_script_fonts(&mut fonts, script);
     }
+    let more = MORE_FONTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let more: Vec<_> = more.iter().filter_map(|(_, f)| f.as_ref()).collect();
+    for script in more.iter().filter(|f| Some(f.key) != script_key) {
+        add_script_fonts(&mut fonts, script);
+    }
+    ctx.data_mut(|d| d.insert_temp(Id::new("more_fonts"), more.len()));
     ctx.set_fonts(fonts);
     ctx.request_repaint();
 }
@@ -677,6 +803,10 @@ mod tests {
         );
         assert!(gone.starts_with("Episode 01.mkv ist weg."), "{gone}");
         assert_eq!(tr_message(&ctx, "Something new."), "Something new.");
+        let two = "Fast moved the cut by 1.5 s. Use Exact for an exact cut.\n\
+                   Some tracks couldn't be kept in this format.";
+        let two = tr_message(&ctx, two);
+        assert!(two.contains("1.5 s") && two.contains("Spuren") && !two.contains('\n'));
         for template in FILLED_IN {
             let names: Vec<&str> = values_in(template, template)
                 .unwrap()
@@ -754,6 +884,12 @@ mod tests {
             ("src/ui/media_views.rs", include_str!("ui/media_views.rs")),
             ("src/ui/media_pages.rs", include_str!("ui/media_pages.rs")),
             ("src/ui/media_parts.rs", include_str!("ui/media_parts.rs")),
+            (
+                "src/ui/compress_page.rs",
+                include_str!("ui/compress_page.rs"),
+            ),
+            ("src/ui/trim_page.rs", include_str!("ui/trim_page.rs")),
+            ("src/ui/player_page.rs", include_str!("ui/player_page.rs")),
         ] {
             for cap in call_re.captures_iter(src) {
                 let key = if let Some(m) = cap.name("raw1") {
@@ -777,6 +913,24 @@ mod tests {
         for (file, src) in [
             ("src/ui/media_pages.rs", include_str!("ui/media_pages.rs")),
             ("src/ui/media_parts.rs", include_str!("ui/media_parts.rs")),
+            (
+                "src/ui/compress_page.rs",
+                include_str!("ui/compress_page.rs"),
+            ),
+            ("src/ui/trim_page.rs", include_str!("ui/trim_page.rs")),
+            ("player_page.rs", include_str!("ui/player_page.rs")),
+            (
+                "player_page/controls.rs",
+                include_str!("ui/player_page/controls.rs"),
+            ),
+            (
+                "player_page/list.rs",
+                include_str!("ui/player_page/list.rs"),
+            ),
+            (
+                "player_page/menus.rs",
+                include_str!("ui/player_page/menus.rs"),
+            ),
         ] {
             let code = src.lines().filter(|l| !l.trim_start().starts_with("//"));
             for line in code {
@@ -789,6 +943,10 @@ mod tests {
             }
         }
         check("recover.rs", crate::media::recover::NEEDS_GOOD_VIDEO);
+        let shortcut = regex::Regex::new(r#"\("([A-Z][^"]+)", ""#).unwrap();
+        for cap in shortcut.captures_iter(include_str!("ui/player_page/keys.rs")) {
+            check("player_page/keys.rs", &cap[1]);
+        }
 
         // Errors and row texts are kept in English and translated when they are shown. In the
         // engine only the row texts count: its errors are reasons shown after a plain sentence.

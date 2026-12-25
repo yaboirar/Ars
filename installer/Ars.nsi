@@ -112,17 +112,27 @@ Section "Ars" Core
   SetOutPath "$INSTDIR\ffmpeg"
   File "${FFMPEG_DIR}\ffmpeg.exe"
   File "${FFMPEG_DIR}\ffprobe.exe"
+  File "${FFMPEG_DIR}\avcodec-63.dll"
+  File "${FFMPEG_DIR}\avdevice-63.dll"
+  File "${FFMPEG_DIR}\avfilter-12.dll"
+  File "${FFMPEG_DIR}\avformat-63.dll"
+  File "${FFMPEG_DIR}\avutil-61.dll"
+  File "${FFMPEG_DIR}\swresample-7.dll"
+  File "${FFMPEG_DIR}\swscale-10.dll"
   File "${FFMPEG_DIR}\LICENSE.txt"
   SetOutPath "$INSTDIR\docs"
-  File "..\docs\*.md"
+  ; Notes for whoever works on Ars, not for whoever uses it.
+  File /x "compress-and-trim-join.md" "..\docs\*.md"
   SetOutPath "$INSTDIR\docs\licenses"
   File "..\docs\licenses\*.md"
   File /oname=Allo-OFL.txt "..\assets\fonts\allo\OFL.txt"
+  File /oname=FFmpeg-GPLv3.txt "${FFMPEG_DIR}\LICENSE.txt"
   SetOutPath "$INSTDIR\assets\screenshots"
   File "..\assets\screenshots\home.png"
   File "..\assets\screenshots\light.png"
   File "..\assets\screenshots\settings.png"
   File "..\assets\screenshots\naming-rules.png"
+  File "..\assets\screenshots\player.png"
   SetOutPath "$INSTDIR"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   CreateDirectory "$SMPROGRAMS\Ars"
@@ -172,6 +182,18 @@ Section -ExplorerIntegration
     SetErrorLevel 1
     Abort
   ${EndIf}
+  ; "Open with" and the default apps in the Windows settings.
+  WriteRegStr HKCU "Software\Classes\Ars.Video" "" "Video"
+  WriteRegStr HKCU "Software\Classes\Ars.Video\DefaultIcon" "" "$INSTDIR\Ars.exe,0"
+  WriteRegStr HKCU "Software\Classes\Ars.Video\Application" "ApplicationName" "Ars Player"
+  WriteRegStr HKCU "Software\Classes\Ars.Video\Application" "ApplicationIcon" "$INSTDIR\Ars.exe,0"
+  WriteRegStr HKCU "Software\Classes\Ars.Video\shell\open" "FriendlyAppName" "Ars Player"
+  WriteRegStr HKCU "Software\Classes\Ars.Video\shell\open\command" "" '$\"$INSTDIR\Ars.exe$\" --play $\"%1$\"'
+  WriteRegStr HKCU "Software\Ars\Capabilities" "ApplicationName" "Ars Player"
+  WriteRegStr HKCU "Software\Ars\Capabilities" "ApplicationDescription" "Plays videos."
+  WriteRegStr HKCU "Software\Ars\Capabilities" "ApplicationIcon" "$INSTDIR\Ars.exe,0"
+  !include "${REGISTER_INCLUDE}"
+  WriteRegStr HKCU "Software\RegisteredApplications" "Ars" "Software\Ars\Capabilities"
   System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
 SectionEnd
 

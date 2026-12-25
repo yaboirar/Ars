@@ -225,14 +225,23 @@ fn runtime_directory() -> io::Result<PathBuf> {
     }
     Ok(std::env::temp_dir().join(format!("ars-{uid}")))
 }
-pub fn start(_data: &Path, selection: Option<StartupSelection>) -> io::Result<Option<Primary>> {
-    let dir = runtime_directory()?;
+/// The player and the tools each have one window.
+///
+/// Returns what this one has to open, or nothing when another Ars has taken it over.
+pub fn start(
+    is_player: bool,
+    selection: Option<StartupSelection>,
+) -> io::Result<Option<(Primary, Option<StartupSelection>)>> {
+    let mut dir = runtime_directory()?;
+    if is_player {
+        dir.as_mut_os_string().push("-player");
+    }
     match listen(&dir)? {
         Some((primary, inbox)) => {
             INBOX
                 .set(inbox)
                 .map_err(|_| io::Error::other("Activation already initialized."))?;
-            Ok(Some(primary))
+            Ok(Some((primary, selection)))
         }
         None => {
             forward(&dir, selection)?;
@@ -240,6 +249,7 @@ pub fn start(_data: &Path, selection: Option<StartupSelection>) -> io::Result<Op
         }
     }
 }
+pub fn close() {}
 pub fn attach(ctx: &Context) {
     if let Some(inbox) = INBOX.get()
         && let Ok(mut context) = inbox.context.lock()

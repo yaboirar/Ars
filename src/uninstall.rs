@@ -54,7 +54,7 @@ const NOT_OPENED: &str = "The uninstaller did not open. Run the Ars setup again.
 pub fn launch(path: &Path, parent_pid: u32) -> Result<(), String> {
     if !path.is_absolute()
         || !crate::selection::is_regular_file(path)
-        || !trusted_install_root().is_some_and(|dir| path == dir.join("Uninstall.exe"))
+        || trusted_install_root().is_none_or(|dir| path != dir.join("Uninstall.exe"))
     {
         return Err(NOT_OPENED.into());
     }

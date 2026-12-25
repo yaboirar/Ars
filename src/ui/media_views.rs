@@ -26,6 +26,19 @@ type CollectedPaths = (
 
 const THUMB_CACHE_CAP: usize = 200;
 const PREVIEW_CACHE_CAP: usize = 32;
+const TIMELINE_CACHE_CAP: usize = 16;
+
+type TimelineSlot = Arc<(std::sync::Mutex<Option<(PathBuf, f64)>>, std::sync::Condvar)>;
+type TimelineTile = (PathBuf, usize, usize, media::ThumbnailImage);
+type ScrubSlot = Arc<(std::sync::Mutex<Option<(PathBuf, f64)>>, std::sync::Condvar)>;
+type ScrubFrame = (PathBuf, f64, media::ThumbnailImage);
+
+pub(crate) enum TimelineState {
+    Pending,
+    Streaming {
+        frames: Vec<Option<egui::TextureHandle>>,
+    },
+}
 
 pub(crate) enum ThumbState {
     Pending,
@@ -43,11 +56,88 @@ pub(crate) enum PreviewFramesState {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HomeTool {
+    Player,
     Rename,
     Remux,
+    Compress,
+    TrimJoin,
     Diagnose,
     Recover,
     Tracks,
+}
+
+pub(crate) struct CompressItem {
+    pub path: PathBuf,
+    pub ticked: bool,
+    pub probe: Option<MediaProbe>,
+    pub probe_error: Option<String>,
+    pub plan: Option<media::compress::CompressPlan>,
+    pub progress: Option<f32>,
+    pub secs_left: Option<f64>,
+    pub status: String,
+    pub done: bool,
+    pub failed: bool,
+    pub output_path: Option<PathBuf>,
+    pub output_size_bytes: Option<u64>,
+    pub original_trashed: bool,
+}
+
+impl CompressItem {
+    fn new(path: PathBuf, status: String) -> Self {
+        Self {
+            path,
+            ticked: true,
+            probe: None,
+            probe_error: None,
+            plan: None,
+            progress: None,
+            secs_left: None,
+            status,
+            done: false,
+            failed: false,
+            output_path: None,
+            output_size_bytes: None,
+            original_trashed: false,
+        }
+    }
+}
+
+pub(crate) struct TrimItem {
+    pub path: PathBuf,
+    pub ticked: bool,
+    pub probe: Option<MediaProbe>,
+    pub probe_error: Option<String>,
+    pub start_secs: f64,
+    pub end_secs: f64,
+    pub progress: Option<f32>,
+    pub secs_left: Option<f64>,
+    pub status: String,
+    pub done: bool,
+    pub failed: bool,
+    pub output_path: Option<PathBuf>,
+    pub output_duration_secs: Option<f64>,
+    pub original_trashed: bool,
+}
+
+impl TrimItem {
+    pub(super) fn new(path: PathBuf, status: String) -> Self {
+        Self {
+            path,
+            ticked: true,
+            probe: None,
+            probe_error: None,
+            start_secs: 0.0,
+            end_secs: 0.0,
+            progress: None,
+            secs_left: None,
+            status,
+            done: false,
+            failed: false,
+            output_path: None,
+            output_duration_secs: None,
+            original_trashed: false,
+        }
+    }
 }
 
 pub(crate) struct RemuxItem {
@@ -123,12 +213,20 @@ impl DiagnoseItem {
     }
 
     pub(super) fn can_fix(&self) -> bool {
-        self.fixed_output.is_none() && self.report.as_ref().is_some_and(|r| r.can_be_fixed())
+        self.fixed_output.is_none()
+            && self
+                .report
+                .as_ref()
+                .is_some_and(super::super::media::ScanReport::can_be_fixed)
     }
 
     /// Something is wrong that Fix can put right.
     pub(super) fn needs_fix(&self) -> bool {
-        self.fixed_output.is_none() && self.report.as_ref().is_some_and(|r| r.has_fixable_issues())
+        self.fixed_output.is_none()
+            && self
+                .report
+                .as_ref()
+                .is_some_and(super::super::media::ScanReport::has_fixable_issues)
     }
 }
 
@@ -305,10 +403,14 @@ pub(super) trait Listed {
     fn path(&self) -> &Path;
     /// Where the file is now: once its original is in the Recycle Bin, it lives on as the new one.
     fn now(&self) -> &Path;
+    /// Nobody knows yet what is in it.
+    fn is_unread(&self) -> bool;
+    fn say(&mut self, status: &str);
+    fn progress(&mut self, done: Option<f32>, secs_left: Option<f64>);
 }
 
 macro_rules! listed {
-    ($item:ty, $output:ident) => {
+    ($item:ty, $output:ident, $content:ident, $error:ident) => {
         impl Listed for $item {
             fn path(&self) -> &Path {
                 &self.path
@@ -318,24 +420,66 @@ macro_rules! listed {
                 let output = self.$output.as_deref().filter(|_| self.original_trashed);
                 output.unwrap_or(&self.path)
             }
+
+            fn is_unread(&self) -> bool {
+                self.$content.is_none() && self.$error.is_none()
+            }
+
+            fn say(&mut self, status: &str) {
+                status.clone_into(&mut self.status);
+            }
+
+            fn progress(&mut self, done: Option<f32>, secs_left: Option<f64>) {
+                (self.progress, self.secs_left) = (done, secs_left);
+            }
         }
     };
 }
-listed!(RemuxItem, output_path);
-listed!(DiagnoseItem, fixed_output);
-listed!(TracksItem, output_path);
+listed!(RemuxItem, output_path, probe, probe_error);
+listed!(CompressItem, output_path, probe, probe_error);
+listed!(TrimItem, output_path, probe, probe_error);
+listed!(DiagnoseItem, fixed_output, report, error);
+listed!(TracksItem, output_path, probe, probe_error);
+
+/// Adds the files that are not in the list yet.
+fn add_new<T: Listed>(items: &mut Vec<T>, files: Vec<PathBuf>, new: impl Fn(PathBuf) -> T) {
+    let mut known: std::collections::HashSet<String> =
+        items.iter().map(|i| engine::key(i.path())).collect();
+    let files = files.into_iter().filter(|f| known.insert(engine::key(f)));
+    items.extend(files.map(new));
+}
+
+/// Every file that has not been read yet, including files added before FFmpeg was installed and
+/// files whose first check was canceled.
+fn unread<T: Listed>(items: &mut [T]) -> Vec<(usize, PathBuf)> {
+    let unread = items.iter_mut().enumerate().filter(|(_, i)| i.is_unread());
+    let queued = unread.map(|(idx, item)| {
+        item.say("Queued");
+        (idx, item.path().to_owned())
+    });
+    queued.collect()
+}
+
+/// A step of a job on one file of a list.
+fn show_step<T: Listed>(items: &mut [T], idx: usize, step: (Option<f32>, Option<f64>, String)) {
+    if let Some(item) = items.get_mut(idx) {
+        item.progress(step.0, step.1);
+        item.say(&step.2);
+    }
+}
 
 fn places<T: Listed>(items: &[T]) -> Vec<(&Path, &Path)> {
     items.iter().map(|i| (i.path(), i.now())).collect()
 }
 
-/// The place of a tool in the lists that Change Format, Diagnose and Audio & Subtitles share.
+/// The place of a tool in the lists that Change Format, Compress, Diagnose and Audio & Subtitles share.
 fn shared_slot(tool: HomeTool) -> Option<usize> {
     match tool {
         HomeTool::Remux => Some(0),
         HomeTool::Diagnose => Some(1),
         HomeTool::Tracks => Some(2),
-        HomeTool::Rename | HomeTool::Recover => None,
+        HomeTool::Compress => Some(3),
+        HomeTool::Player | HomeTool::Rename | HomeTool::TrimJoin | HomeTool::Recover => None,
     }
 }
 
@@ -349,13 +493,24 @@ pub(crate) enum MediaEvent {
     },
     FfmpegDownloaded(Result<install::FfmpegPaths, String>),
     FfmpegDownloadStatus(String),
+    EncodersProbed(media::compress::EncoderCaps),
     RemuxProbed(usize, Result<MediaProbe, String>),
     RemuxProgress(usize, Option<f32>, Option<f64>, String),
-    RemuxDone(usize, Result<media::RemuxOutcome, MediaError>),
+    RemuxDone(usize, Result<media::SavedFile, MediaError>),
     RemuxBatchFinished,
+    CompressProbed(usize, Result<MediaProbe, String>),
+    CompressProgress(usize, Option<f32>, Option<f64>, String),
+    CompressDone(usize, Result<media::compress::CompressOutcome, MediaError>),
+    CompressBatchFinished,
+    TrimProbed(usize, Result<MediaProbe, String>),
+    TrimProgress(usize, Option<f32>, Option<f64>, String),
+    TrimDone(usize, Result<media::trim::TrimOutcome, MediaError>),
+    JoinProgress(Option<f32>, Option<f64>, String),
+    JoinDone(Result<media::trim::JoinOutcome, MediaError>),
+    TrimBatchFinished,
     DiagnoseProgress(usize, Option<f32>, Option<f64>, String),
     DiagnoseScanned(usize, ScanMode, Result<ScanReport, MediaError>),
-    DiagnoseFixed(usize, Result<media::FixOutcome, MediaError>),
+    DiagnoseFixed(usize, Result<media::SavedFile, MediaError>),
     DiagnoseBatchFinished,
     RecoverChecked {
         idx: usize,
@@ -368,9 +523,62 @@ pub(crate) enum MediaEvent {
     RecoverBatchFinished,
     TracksProbed(usize, Result<MediaProbe, String>),
     TracksProgress(usize, Option<f32>, Option<f64>, String),
-    TracksDone(usize, Result<media::tracks::TrackOutcome, MediaError>),
+    TracksDone(usize, Result<media::SavedFile, MediaError>),
     TracksExtracted(usize, Result<Vec<PathBuf>, MediaError>),
     TracksBatchFinished,
+}
+
+/// Work in the background, as seen by the thread that does it.
+struct Job {
+    id: u64,
+    tx: mpsc::Sender<(u64, MediaEvent)>,
+    cancel: Arc<AtomicBool>,
+    repaint: Context,
+}
+
+impl Job {
+    fn send(&self, event: MediaEvent) {
+        let _ = self.tx.send((self.id, event));
+        self.repaint.request_repaint();
+    }
+
+    fn is_canceled(&self) -> bool {
+        self.cancel.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Reads what is in every file, several at once.
+    fn probe_all(
+        self,
+        ffmpeg: install::FfmpegPaths,
+        files: Vec<(usize, PathBuf)>,
+        probed: fn(usize, Result<MediaProbe, String>) -> MediaEvent,
+        finished: MediaEvent,
+    ) {
+        std::thread::spawn(move || {
+            let backend = FfmpegBackend::new(ffmpeg);
+            run_parallel_pool(files, &self.cancel, |(idx, path)| {
+                match backend.probe_with_cancel(&path, &self.cancel) {
+                    Err(MediaError::Canceled) => {}
+                    result => self.send(probed(idx, result.map_err(|e| e.message().to_owned()))),
+                }
+            });
+            self.send(finished);
+        });
+    }
+
+    /// The encoders of this computer. They are looked for once, which takes a moment.
+    fn encoders(
+        &self,
+        known: Option<media::compress::EncoderCaps>,
+        ffmpeg: &Path,
+    ) -> Result<media::compress::EncoderCaps, String> {
+        if let Some(known) = known {
+            return Ok(known);
+        }
+        let found = media::compress::probe_encoders(ffmpeg)?;
+        self.send(MediaEvent::EncodersProbed(found.clone()));
+        Ok(found)
+    }
 }
 
 /// One line above a tool's main button that says why the files just sent to it did not load.
@@ -439,7 +647,7 @@ impl JobMeter {
         let (before, now, after) = self.bytes();
         let read = before + now * f64::from(frac.clamp(0., 1.));
         let spent = self.started.elapsed().as_secs_f64();
-        let per_byte = (spent >= 2. && read > 0.).then(|| spent / read);
+        let per_byte = (spent >= 2. && read > 0.).then_some(spent / read);
         match current {
             Some(secs) if after <= 0. => Some(secs),
             Some(secs) => Some(secs + after * per_byte?),
@@ -457,13 +665,13 @@ pub(crate) struct Finished {
     pub(super) folder: Option<PathBuf>,
 }
 
-#[derive(Default)]
 pub(crate) struct MediaState {
     pub ffmpeg_paths: Option<install::FfmpegPaths>,
     pub ffmpeg_checked: bool,
     pub ffmpeg_downloading: bool,
     pub ffmpeg_status: String,
     pub ffmpeg_error: Option<String>,
+    pub encoder_caps: Option<media::compress::EncoderCaps>,
     pub remux_items: Vec<RemuxItem>,
     pub remux_selected: Option<usize>,
     pub remux_target: Option<TargetContainer>,
@@ -471,6 +679,48 @@ pub(crate) struct MediaState {
     pub remux_running: bool,
     pub remux_probing: bool,
     pub remux_active_idx: Option<usize>,
+    pub compress_items: Vec<CompressItem>,
+    pub compress_selected: Option<usize>,
+    pub compress_preset: media::compress::CompressPreset,
+    pub compress_target_text: String,
+    pub compress_parse_error: Option<String>,
+    pub compress_replace: bool,
+    pub compress_running: bool,
+    pub compress_probing: bool,
+    pub compress_active_idx: Option<usize>,
+    pub trim_items: Vec<TrimItem>,
+    pub trim_selected: Option<usize>,
+    pub trim_join_tab: bool,
+    pub trim_start_text: String,
+    pub trim_end_text: String,
+    pub trim_time_error: Option<String>,
+    pub trim_mode: media::trim::CutMode,
+    pub trim_accuracy: media::trim::CutAccuracy,
+    pub trim_replace: bool,
+    pub trim_running: bool,
+    pub trim_probing: bool,
+    pub trim_active_idx: Option<usize>,
+    pub join_accuracy: media::trim::CutAccuracy,
+    pub join_progress: Option<f32>,
+    pub join_output: Option<PathBuf>,
+    pub join_duration_secs: Option<f64>,
+    pub join_error: Option<String>,
+    pub join_note: Option<String>,
+    pub timelines: HashMap<PathBuf, TimelineState>,
+    timeline_order: VecDeque<PathBuf>,
+    timeline_slot: Option<TimelineSlot>,
+    timeline_rx: Option<mpsc::Receiver<TimelineTile>>,
+    pub(super) trim_view: super::timeline::TimeView,
+    pub(super) zoom_tiles: super::timeline::ZoomTiles,
+    pub trim_playhead_secs: f64,
+    pub trim_muted: bool,
+    pub trim_player: Option<media::player::PreviewPlayer>,
+    pub trim_player_tex: Option<(PathBuf, f64, egui::TextureHandle)>,
+    pub trim_player_error: Option<String>,
+    pub scrub_frame: Option<(PathBuf, f64, egui::TextureHandle)>,
+    pub(super) scrub_pending: Option<(PathBuf, f64, Instant)>,
+    scrub_slot: Option<ScrubSlot>,
+    scrub_rx: Option<mpsc::Receiver<ScrubFrame>>,
     pub diagnose_items: Vec<DiagnoseItem>,
     pub diagnose_selected: Option<usize>,
     pub diagnose_batch_tab: bool,
@@ -491,10 +741,10 @@ pub(crate) struct MediaState {
     pub tracks_active_idx: Option<usize>,
     pub meter: Option<JobMeter>,
     pub finished: Option<Finished>,
-    /// Counts up when files are added to Change Format, Diagnose or Audio & Subtitles. They show
-    /// the same files, and each tool picks up the new ones when it is opened.
+    /// Counts up when files are added to Change Format, Compress, Diagnose or Audio & Subtitles.
+    /// They show the same files, and each tool picks up the new ones when it is opened.
     files_added: u64,
-    files_seen: [u64; 3],
+    files_seen: [u64; 4],
     pub(super) notice: Option<ToolNotice>,
     /// Tools whose files still need their first check now that FFmpeg is installed.
     waiting_tools: Vec<HomeTool>,
@@ -516,6 +766,108 @@ pub(crate) struct MediaState {
     pub cancel: Arc<AtomicBool>,
 }
 
+impl Default for MediaState {
+    fn default() -> Self {
+        Self {
+            ffmpeg_paths: None,
+            ffmpeg_checked: false,
+            ffmpeg_downloading: false,
+            ffmpeg_status: String::new(),
+            ffmpeg_error: None,
+            encoder_caps: None,
+            remux_items: Vec::new(),
+            remux_selected: None,
+            remux_target: None,
+            remux_replace: false,
+            remux_running: false,
+            remux_probing: false,
+            remux_active_idx: None,
+            compress_items: Vec::new(),
+            compress_selected: None,
+            compress_preset: media::compress::CompressPreset::Medium,
+            compress_target_text: "25 MB".into(),
+            compress_parse_error: None,
+            compress_replace: false,
+            compress_running: false,
+            compress_probing: false,
+            compress_active_idx: None,
+            trim_items: Vec::new(),
+            trim_selected: None,
+            trim_join_tab: false,
+            trim_start_text: String::new(),
+            trim_end_text: String::new(),
+            trim_time_error: None,
+            trim_mode: media::trim::CutMode::Keep,
+            trim_accuracy: media::trim::CutAccuracy::Fast,
+            trim_replace: false,
+            trim_running: false,
+            trim_probing: false,
+            trim_active_idx: None,
+            join_accuracy: media::trim::CutAccuracy::Fast,
+            join_progress: None,
+            join_output: None,
+            join_duration_secs: None,
+            join_error: None,
+            join_note: None,
+            timelines: HashMap::new(),
+            timeline_order: VecDeque::new(),
+            timeline_slot: None,
+            timeline_rx: None,
+            trim_view: Default::default(),
+            zoom_tiles: Default::default(),
+            trim_playhead_secs: 0.0,
+            trim_muted: false,
+            trim_player: None,
+            trim_player_tex: None,
+            trim_player_error: None,
+            scrub_frame: None,
+            scrub_pending: None,
+            scrub_slot: None,
+            scrub_rx: None,
+            diagnose_items: Vec::new(),
+            diagnose_selected: None,
+            diagnose_batch_tab: false,
+            diagnose_replace: false,
+            diagnose_running: false,
+            diagnose_active_idx: None,
+            recover_items: Vec::new(),
+            recover_selected: None,
+            recover_running: false,
+            recover_checking: false,
+            tracks_items: Vec::new(),
+            tracks_selected: None,
+            tracks_batch_tab: false,
+            tracks_batch: Default::default(),
+            tracks_replace: false,
+            tracks_running: false,
+            tracks_probing: false,
+            tracks_active_idx: None,
+            meter: None,
+            finished: None,
+            files_added: 0,
+            files_seen: [0; 4],
+            notice: None,
+            waiting_tools: Vec::new(),
+            inspector_width: 0.0,
+            thumbs: HashMap::new(),
+            thumb_order: VecDeque::new(),
+            thumb_queue: None,
+            thumb_rx: None,
+            previews: HashMap::new(),
+            preview_order: VecDeque::new(),
+            preview_slot: None,
+            preview_rx: None,
+            loading_paths: false,
+            pending_paths: None,
+            dir_entries_cache: HashMap::new(),
+            next_job_id: 0,
+            active_job_id: 0,
+            rx: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
 const THUMB_QUEUE_CAP: usize = 32;
 
 impl MediaState {
@@ -526,13 +878,20 @@ impl MediaState {
     pub fn has_running_mutating_job(&self) -> bool {
         self.ffmpeg_downloading
             || self.remux_running
+            || self.compress_running
+            || self.trim_running
             || self.diagnose_running
             || self.recover_running
             || self.tracks_running
     }
 
     pub fn is_checking(&self) -> bool {
-        self.loading_paths || self.remux_probing || self.recover_checking || self.tracks_probing
+        self.loading_paths
+            || self.remux_probing
+            || self.compress_probing
+            || self.trim_probing
+            || self.recover_checking
+            || self.tracks_probing
     }
 
     pub fn is_busy(&self) -> bool {
@@ -554,6 +913,345 @@ impl MediaState {
             && !self.remux_already(item)
     }
 
+    pub(super) fn compress_runnable(item: &CompressItem) -> bool {
+        !item.done
+            && item.probe.is_some()
+            && item.probe_error.is_none()
+            && item.plan.as_ref().is_some_and(|plan| !plan.blocked)
+    }
+
+    pub(super) fn trim_item_ready(&self, idx: usize) -> bool {
+        let Some(item) = self.trim_items.get(idx) else {
+            return false;
+        };
+        let Some(dur) = item
+            .probe
+            .as_ref()
+            .and_then(|p| p.duration_secs)
+            .filter(|d| d.is_finite() && *d > 0.2)
+        else {
+            return false;
+        };
+        if item.probe_error.is_some() || self.trim_time_error.is_some() {
+            return false;
+        }
+        let s = item.start_secs;
+        let e = item.end_secs;
+        s >= 0.0 && e <= dur && s < e - 0.1 && !(s <= 0.05 && e >= dur - 0.05)
+    }
+
+    pub(super) fn sync_trim_inputs_for_selected(&mut self) {
+        self.stop_trim_playback();
+        self.trim_time_error = None;
+        self.trim_view = Default::default();
+        if let Some(item) = self.trim_selected.and_then(|i| self.trim_items.get(i)) {
+            self.trim_start_text = media::trim::format_timestamp(item.start_secs);
+            self.trim_end_text = media::trim::format_timestamp(item.end_secs);
+            self.trim_playhead_secs = item.start_secs;
+            if self
+                .scrub_frame
+                .as_ref()
+                .is_some_and(|(p, ..)| p != item.now())
+            {
+                self.scrub_frame = None;
+            }
+            if self
+                .trim_player_tex
+                .as_ref()
+                .is_some_and(|(p, ..)| p != item.now())
+            {
+                self.trim_player_tex = None;
+            }
+        } else {
+            self.trim_start_text.clear();
+            self.trim_end_text.clear();
+            self.trim_playhead_secs = 0.0;
+            self.scrub_frame = None;
+            self.trim_player_tex = None;
+        }
+        self.scrub_pending = None;
+    }
+
+    pub(super) fn trim_is_playing(&self) -> bool {
+        self.trim_player
+            .as_ref()
+            .is_some_and(|p| !p.paused && !p.ended)
+    }
+
+    pub(super) fn pause_trim_playback(&mut self, allow_spawn: bool, ctx: &Context) {
+        let paused_at = if let Some(player) = self.trim_player.as_mut() {
+            player.set_paused(true);
+            self.trim_playhead_secs = player.last_pts;
+            Some((player.path.clone(), player.last_pts))
+        } else {
+            None
+        };
+        if let Some((path, pts)) = paused_at {
+            // Upgrade the frozen playback frame seamlessly to a sharp accurate-seek frame.
+            self.request_scrub_frame(&path, pts, true, allow_spawn, ctx);
+        }
+    }
+
+    pub(super) fn stop_trim_playback(&mut self) {
+        if let Some(player) = self.trim_player.take() {
+            self.trim_playhead_secs = player.last_pts;
+            drop(player);
+        }
+    }
+
+    pub(super) fn resume_or_start_trim_playback(
+        &mut self,
+        idx: usize,
+        from_secs: f64,
+        stop_at: Option<f64>,
+        ctx: &Context,
+    ) {
+        let target_path = self.trim_items.get(idx).map(|i| i.now().to_path_buf());
+        if let (Some(player), Some(tp)) = (self.trim_player.as_mut(), target_path.as_ref())
+            && player.paused
+            && !player.ended
+            && &player.path == tp
+            && (player.last_pts - from_secs).abs() < 0.08
+            && player.stop_at_secs == stop_at
+        {
+            player.set_paused(false);
+            ctx.request_repaint();
+            return;
+        }
+        self.start_trim_playback(idx, from_secs, stop_at, ctx);
+    }
+
+    pub(super) fn start_trim_playback(
+        &mut self,
+        idx: usize,
+        from_secs: f64,
+        stop_at: Option<f64>,
+        ctx: &Context,
+    ) {
+        self.stop_trim_playback();
+        self.trim_player_error = None;
+        let Some(ff_paths) = self.ffmpeg_paths.clone() else {
+            return;
+        };
+        let Some(item) = self.trim_items.get(idx) else {
+            return;
+        };
+        let Some(probe) = item.probe.as_ref() else {
+            return;
+        };
+        let Some(dur) = probe.duration_secs.filter(|d| d.is_finite() && *d > 0.2) else {
+            return;
+        };
+        let v = probe
+            .streams
+            .iter()
+            .find(|s| s.kind == media::StreamKind::Video && !s.is_attached_pic);
+        let has_audio = probe
+            .streams
+            .iter()
+            .any(|s| s.kind == media::StreamKind::Audio);
+        let (src_w, src_h) = (
+            v.and_then(|s| s.width).unwrap_or(640),
+            v.and_then(|s| s.height).unwrap_or(360),
+        );
+        let src_fps = v.and_then(super::super::media::StreamInfo::fps_f64);
+        let path = item.now().to_path_buf();
+        let start = from_secs.clamp(0.0, (dur - 0.05).max(0.0));
+        match media::player::PreviewPlayer::start(
+            &ff_paths.ffmpeg,
+            &path,
+            start,
+            stop_at,
+            dur,
+            src_w,
+            src_h,
+            src_fps,
+            has_audio,
+            self.trim_muted,
+        ) {
+            Ok(player) => {
+                self.trim_playhead_secs = start;
+                self.trim_player = Some(player);
+                ctx.request_repaint();
+            }
+            Err(e) => {
+                self.trim_player_error = Some(e);
+            }
+        }
+    }
+
+    pub(super) fn request_scrub_frame(
+        &mut self,
+        path: &Path,
+        ts_secs: f64,
+        immediate: bool,
+        allow_spawn: bool,
+        ctx: &Context,
+    ) {
+        if !allow_spawn || self.ffmpeg_paths.is_none() {
+            return;
+        }
+        let ts = ts_secs.max(0.0);
+        if immediate {
+            self.scrub_pending = None;
+            self.dispatch_scrub_frame(path, ts, ctx);
+        } else {
+            self.scrub_pending = Some((
+                path.to_path_buf(),
+                ts,
+                Instant::now() + Duration::from_millis(55),
+            ));
+            ctx.request_repaint_after(Duration::from_millis(60));
+        }
+    }
+
+    fn dispatch_scrub_frame(&mut self, path: &Path, ts_secs: f64, ctx: &Context) {
+        let Some(ff_paths) = self.ffmpeg_paths.clone() else {
+            return;
+        };
+        if self.scrub_slot.is_none() {
+            let slot: ScrubSlot =
+                Arc::new((std::sync::Mutex::new(None), std::sync::Condvar::new()));
+            let worker_slot = Arc::clone(&slot);
+            let (done_tx, done_rx) = mpsc::channel::<ScrubFrame>();
+            let repaint = ctx.clone();
+            std::thread::spawn(move || {
+                let backend = FfmpegBackend::new(ff_paths);
+                while let Some((p, ts)) = next_wanted(&worker_slot) {
+                    if let Some(img) = backend.extract_exact_frame(&p, ts, 960) {
+                        if done_tx.send((p, ts, img)).is_err() {
+                            break;
+                        }
+                        repaint.request_repaint();
+                    }
+                }
+            });
+            self.scrub_slot = Some(slot);
+            self.scrub_rx = Some(done_rx);
+        }
+        if let Some(slot) = &self.scrub_slot
+            && let Ok(mut guard) = slot.0.lock()
+        {
+            *guard = Some((path.to_path_buf(), ts_secs));
+            slot.1.notify_one();
+        }
+    }
+
+    pub(super) fn current_trim_preview(
+        &self,
+        path: &Path,
+        dur: f64,
+    ) -> Option<&egui::TextureHandle> {
+        // 1. Live active playback displays the real-time decoded player texture once it reaches
+        //    the current playhead window (preserving any scrubbed frame during pre-roll).
+        if self.trim_is_playing()
+            && self.trim_player.as_ref().is_some_and(|p| p.path == path)
+            && let Some((tp, pts, tex)) = &self.trim_player_tex
+            && tp == path
+            && (*pts - self.trim_playhead_secs).abs() <= 0.5
+        {
+            return Some(tex);
+        }
+        let target = self.trim_playhead_secs;
+        let scrub_match = self.scrub_frame.as_ref().filter(|(sp, _, _)| sp == path);
+        let player_match = self
+            .trim_player_tex
+            .as_ref()
+            .filter(|(tp, _, _)| tp == path);
+
+        // 2. Exact sharp scrub frame already decoded for the current playhead.
+        if let Some((_, sts, stex)) = scrub_match
+            && (*sts - target).abs() <= 0.15
+        {
+            return Some(stex);
+        }
+        // 3. Frozen last playback frame right where the user paused (never flashes black!).
+        if let Some((_, pts, ptex)) = player_match
+            && (*pts - target).abs() <= 0.45
+        {
+            return Some(ptex);
+        }
+        // 4. While dragging across the timeline before the debounced 960px frame lands, use the
+        //    closest already-decoded timeline tile if it's nearer than stale scrub/player frames.
+        let tile_step = (dur / 16.0).max(0.25);
+        if let Some(frames) = self.timeline_textures(path)
+            && !frames.is_empty()
+        {
+            let frac = (target / dur.max(0.1)).clamp(0.0, 0.999) as f32;
+            let idx = (frac * frames.len() as f32).floor() as usize;
+            if let Some(Some(t)) = frames.get(idx.min(frames.len() - 1)) {
+                let best_exact_dist = scrub_match
+                    .map(|(_, ts, _)| (*ts - target).abs())
+                    .into_iter()
+                    .chain(player_match.map(|(_, ts, _)| (*ts - target).abs()))
+                    .fold(f64::INFINITY, f64::min);
+                if best_exact_dist > tile_step {
+                    return Some(t);
+                }
+            }
+        }
+        if let Some((_, _, stex)) = scrub_match {
+            return Some(stex);
+        }
+        if let Some((_, _, ptex)) = player_match {
+            return Some(ptex);
+        }
+        if let Some(frames) = self.timeline_textures(path)
+            && let Some(first) = frames.iter().flatten().next()
+        {
+            return Some(first);
+        }
+        match self.thumbs.get(path) {
+            Some(ThumbState::Ready(t)) => Some(t),
+            _ => None,
+        }
+    }
+
+    pub(super) fn apply_trim_text_inputs(&mut self, idx: usize, dur: f64) {
+        let start = match media::trim::parse_timestamp(&self.trim_start_text) {
+            Ok(v) => v,
+            Err(e) => {
+                self.trim_time_error = Some(e);
+                return;
+            }
+        };
+        let end = match media::trim::parse_timestamp(&self.trim_end_text) {
+            Ok(v) => v,
+            Err(e) => {
+                self.trim_time_error = Some(e);
+                return;
+            }
+        };
+        if start >= end - 0.1 || end > dur + 0.05 {
+            self.trim_time_error = Some("Start must be before End within the video length.".into());
+            return;
+        }
+        self.trim_time_error = None;
+        if let Some(item) = self.trim_items.get_mut(idx) {
+            item.start_secs = start.clamp(0.0, dur);
+            item.end_secs = end.clamp(0.0, dur);
+        }
+        self.forget_finished(HomeTool::TrimJoin);
+    }
+
+    pub(super) fn move_trim_item(&mut self, idx: usize, delta: isize) {
+        let Some(new_idx) = idx.checked_add_signed(delta) else {
+            return;
+        };
+        if idx >= self.trim_items.len() || new_idx >= self.trim_items.len() {
+            return;
+        }
+        self.trim_items.swap(idx, new_idx);
+        if self.trim_selected == Some(idx) {
+            self.trim_selected = Some(new_idx);
+        } else if self.trim_selected == Some(new_idx) {
+            self.trim_selected = Some(idx);
+        }
+        self.join_output = None;
+        self.join_error = None;
+        self.forget_finished(HomeTool::TrimJoin);
+    }
+
     /// Whether this file is part of what "Apply" does, in the open tab.
     pub(super) fn tracks_ticked(&self, idx: usize) -> bool {
         let Some(item) = self.tracks_items.get(idx) else {
@@ -568,7 +1266,7 @@ impl MediaState {
     }
 
     /// A file replaced under its own name no longer matches what was read from it.
-    pub(super) fn tracks_editable(&self, item: &TracksItem) -> bool {
+    pub(super) fn tracks_editable(item: &TracksItem) -> bool {
         item.probe.is_some()
             && !(item.done
                 && item
@@ -580,6 +1278,10 @@ impl MediaState {
     /// What finished is only worth showing until the list changes.
     pub(super) fn forget_finished(&mut self, tool: HomeTool) {
         self.finished.take_if(|f| f.tool == tool);
+        if tool == HomeTool::TrimJoin {
+            self.join_note = None;
+            self.join_duration_secs = None;
+        }
     }
 
     pub(super) fn notice_for(&self, tool: HomeTool) -> Option<&str> {
@@ -612,6 +1314,19 @@ impl MediaState {
                 item.status = canceled.to_owned();
             }
         }
+        for item in &mut self.compress_items {
+            if item.probe.is_none() && item.probe_error.is_none() {
+                item.status = canceled.to_owned();
+            }
+        }
+        for item in &mut self.trim_items {
+            if item.probe.is_none() && item.probe_error.is_none() {
+                item.status = canceled.to_owned();
+            }
+            item.progress = None;
+            item.secs_left = None;
+        }
+        self.join_progress = None;
         for item in &mut self.tracks_items {
             if item.probe.is_none() && item.probe_error.is_none() {
                 item.status = canceled.to_owned();
@@ -631,15 +1346,20 @@ impl MediaState {
         }
     }
 
-    fn spawn_job_channel(&mut self) -> (u64, mpsc::Sender<(u64, MediaEvent)>, Arc<AtomicBool>) {
+    /// Everything before it no longer counts.
+    fn start_job(&mut self, ctx: &Context) -> Job {
         self.notice.take_if(|n| !n.until_idle);
         self.next_job_id = self.next_job_id.wrapping_add(1).max(1);
-        let id = self.next_job_id;
-        self.active_job_id = id;
+        self.active_job_id = self.next_job_id;
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         self.cancel = Arc::new(AtomicBool::new(false));
-        (id, tx, self.cancel.clone())
+        Job {
+            id: self.next_job_id,
+            tx,
+            cancel: Arc::clone(&self.cancel),
+            repaint: ctx.clone(),
+        }
     }
 
     pub(super) fn insert_thumb(&mut self, path: PathBuf, state: ThumbState) {
@@ -709,9 +1429,7 @@ impl MediaState {
                 std::sync::Condvar::new(),
             ));
             let (done_tx, done_rx) = mpsc::channel::<(PathBuf, Option<media::ThumbnailImage>)>();
-            let workers = std::thread::available_parallelism()
-                .map(|n| n.get().clamp(2, 4))
-                .unwrap_or(3);
+            let workers = std::thread::available_parallelism().map_or(3, |n| n.get().clamp(2, 4));
             for _ in 0..workers {
                 let worker_q = Arc::clone(&shared);
                 let tx = done_tx.clone();
@@ -796,22 +1514,7 @@ impl MediaState {
             let repaint = ctx.clone();
             std::thread::spawn(move || {
                 let backend = FfmpegBackend::new(ff_paths);
-                loop {
-                    let next = {
-                        let Ok(mut guard) = worker_slot.0.lock() else {
-                            break;
-                        };
-                        while guard.is_none() {
-                            match worker_slot.1.wait(guard) {
-                                Ok(g) => guard = g,
-                                Err(_) => return,
-                            }
-                        }
-                        guard.take()
-                    };
-                    let Some((p, dur)) = next else {
-                        continue;
-                    };
+                while let Some((p, dur)) = next_wanted(&worker_slot) {
                     let (frames, best_idx) = backend.extract_preview_frames(&p, dur);
                     if done_tx.send((p, frames, best_idx)).is_err() {
                         break;
@@ -851,12 +1554,91 @@ impl MediaState {
         self.preview_order.push_back(key);
     }
 
+    pub fn request_timeline_frames(
+        &mut self,
+        path: &Path,
+        duration_secs: f64,
+        allow_spawn: bool,
+        ctx: &Context,
+    ) {
+        if !allow_spawn || self.timelines.contains_key(path) {
+            return;
+        }
+        let Some(ff_paths) = self.ffmpeg_paths.clone() else {
+            return;
+        };
+        if self.timeline_slot.is_none() {
+            let slot: TimelineSlot =
+                Arc::new((std::sync::Mutex::new(None), std::sync::Condvar::new()));
+            let worker_slot = Arc::clone(&slot);
+            let (done_tx, done_rx) = mpsc::channel::<TimelineTile>();
+            let repaint = ctx.clone();
+            std::thread::spawn(move || {
+                let backend = FfmpegBackend::new(ff_paths);
+                let cancel = AtomicBool::new(false);
+                while let Some((p, dur)) = next_wanted(&worker_slot) {
+                    let tx = &done_tx;
+                    let rp = &repaint;
+                    let p_ref = &p;
+                    backend.extract_timeline_frames_streaming(
+                        p_ref,
+                        dur,
+                        16,
+                        &cancel,
+                        |total, idx, _ts, img| {
+                            if tx.send((p_ref.clone(), total, idx, img)).is_ok() {
+                                rp.request_repaint();
+                            }
+                        },
+                    );
+                }
+            });
+            self.timeline_slot = Some(slot);
+            self.timeline_rx = Some(done_rx);
+        }
+        let key = path.to_path_buf();
+        let replaced = if let Some(slot) = &self.timeline_slot
+            && let Ok(mut guard) = slot.0.lock()
+        {
+            let prev = guard.replace((key.clone(), duration_secs));
+            slot.1.notify_one();
+            prev
+        } else {
+            return;
+        };
+        if let Some((old_p, _)) = replaced
+            && old_p != key
+            && matches!(self.timelines.get(&old_p), Some(TimelineState::Pending))
+        {
+            self.timelines.remove(&old_p);
+            self.timeline_order.retain(|p| p != &old_p);
+        }
+        while self.timelines.len() >= TIMELINE_CACHE_CAP {
+            if let Some(oldest) = self.timeline_order.pop_front() {
+                self.timelines.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.timelines.insert(key.clone(), TimelineState::Pending);
+        self.timeline_order.push_back(key);
+    }
+
+    pub(super) fn timeline_textures(&self, path: &Path) -> Option<&[Option<egui::TextureHandle>]> {
+        match self.timelines.get(path) {
+            Some(TimelineState::Streaming { frames }) if !frames.is_empty() => Some(frames),
+            _ => None,
+        }
+    }
+
     pub(super) fn prune_dir_entries_cache(&mut self) {
         let mut keep = std::collections::HashSet::new();
         for p in self
             .remux_items
             .iter()
             .map(|i| &i.path)
+            .chain(self.compress_items.iter().map(|i| &i.path))
+            .chain(self.trim_items.iter().map(|i| &i.path))
             .chain(self.diagnose_items.iter().map(|i| &i.path))
             .chain(self.tracks_items.iter().map(|i| &i.path))
         {
@@ -884,6 +1666,44 @@ impl MediaState {
                 item.plan = Some(compat::plan_remux_with_reserved(
                     probe, target, &item.path, replace, reserved,
                 ));
+            }
+        }
+    }
+
+    pub fn recompute_compress_plans(&mut self) {
+        use media::compress::CompressPreset;
+        let preset = self.compress_preset;
+        let replace = self.compress_replace;
+        let (target_bytes, parse_err) = if preset == CompressPreset::TargetSize {
+            match media::compress::parse_target_size_bytes(&self.compress_target_text) {
+                Ok(b) => (Some(b), None),
+                Err(e) => (None, Some(e)),
+            }
+        } else {
+            (None, None)
+        };
+        self.compress_parse_error = parse_err;
+        let mut reserved_by_dir: HashMap<PathBuf, std::collections::HashSet<String>> =
+            self.dir_entries_cache.clone();
+        for item in &mut self.compress_items {
+            if let Some(probe) = &item.probe {
+                let parent = item
+                    .path
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_default();
+                let reserved = reserved_by_dir.entry(parent).or_default();
+                let plan = media::compress::plan_compress(
+                    probe,
+                    preset,
+                    target_bytes,
+                    replace,
+                    Some(reserved),
+                );
+                if !plan.blocked {
+                    reserved.insert(engine::key(&plan.output_path));
+                }
+                item.plan = Some(plan);
             }
         }
     }
@@ -988,13 +1808,24 @@ pub(super) fn selected_after_removal(
     selected.map(|s| if s > removed { s - 1 } else { s }.min(last))
 }
 
+/// Waits for the next thing that is wanted. Only the last one counts, so scrolling and dragging
+/// never leave a queue behind.
+fn next_wanted<T>(slot: &(std::sync::Mutex<Option<T>>, std::sync::Condvar)) -> Option<T> {
+    let mut wanted = slot.0.lock().ok()?;
+    loop {
+        if let Some(wanted) = wanted.take() {
+            return Some(wanted);
+        }
+        wanted = slot.1.wait(wanted).ok()?;
+    }
+}
+
 fn run_parallel_pool<T: Send, F: Fn(T) + Sync>(items: Vec<T>, cancel: &AtomicBool, f: F) {
     if items.is_empty() {
         return;
     }
     let workers = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(2, 4))
-        .unwrap_or(3)
+        .map_or(3, |n| n.get().clamp(2, 4))
         .min(items.len());
     let queue = std::sync::Mutex::new(VecDeque::from(items));
     std::thread::scope(|s| {
@@ -1028,6 +1859,7 @@ impl App {
     }
 
     pub(crate) fn cancel_media_job(&mut self) {
+        self.media.stop_trim_playback();
         self.media
             .cancel
             .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1109,6 +1941,8 @@ impl App {
                 Some((t, _)) => *t == tool,
                 None => {
                     (self.media.remux_probing && tool == HomeTool::Remux)
+                        || (self.media.compress_probing && tool == HomeTool::Compress)
+                        || (self.media.trim_probing && tool == HomeTool::TrimJoin)
                         || (self.media.tracks_probing && tool == HomeTool::Tracks)
                         || (self.media.recover_checking && tool == HomeTool::Recover)
                         || (self.media.loading_paths && self.home_tool == tool)
@@ -1127,29 +1961,32 @@ impl App {
         }
         self.home_tool = tool;
         self.media.loading_paths = true;
-        let (job_id, tx, cancel) = self.media.spawn_job_channel();
-        let repaint = ctx.clone();
+        let job = self.media.start_job(ctx);
         let scan_subs = tool == HomeTool::Tracks;
         std::thread::spawn(move || {
             let from_folder = paths.iter().any(|p| p.is_dir());
             let (collected, dir_names, dir_subs) =
-                collect_video_paths_and_dirs(paths, scan_subs, &cancel);
-            let _ = tx.send((
-                job_id,
-                MediaEvent::PathsCollected {
-                    tool,
-                    paths: collected,
-                    dir_names,
-                    dir_subs,
-                    from_folder,
-                },
-            ));
-            repaint.request_repaint();
+                collect_video_paths_and_dirs(paths, scan_subs, &job.cancel);
+            job.send(MediaEvent::PathsCollected {
+                tool,
+                paths: collected,
+                dir_names,
+                dir_subs,
+                from_folder,
+            });
         });
     }
 
     pub(crate) fn load_files_for_remux(&mut self, paths: Vec<PathBuf>, ctx: &Context) {
         self.enqueue_path_load(HomeTool::Remux, paths, ctx);
+    }
+
+    pub(crate) fn load_files_for_compress(&mut self, paths: Vec<PathBuf>, ctx: &Context) {
+        self.enqueue_path_load(HomeTool::Compress, paths, ctx);
+    }
+
+    pub(crate) fn load_files_for_trim(&mut self, paths: Vec<PathBuf>, ctx: &Context) {
+        self.enqueue_path_load(HomeTool::TrimJoin, paths, ctx);
     }
 
     pub(crate) fn load_files_for_diagnose(&mut self, paths: Vec<PathBuf>, ctx: &Context) {
@@ -1191,6 +2028,7 @@ impl App {
         let media = &self.media;
         let lists = [
             (HomeTool::Remux, places(&media.remux_items)),
+            (HomeTool::Compress, places(&media.compress_items)),
             (HomeTool::Diagnose, places(&media.diagnose_items)),
             (HomeTool::Tracks, places(&media.tracks_items)),
         ];
@@ -1225,6 +2063,15 @@ impl App {
                 *item = RemuxItem::new(new.to_path_buf(), queued());
             }
         }
+        if tool != HomeTool::Compress {
+            for item in media
+                .compress_items
+                .iter_mut()
+                .filter(|i| engine::key(&i.path) == old)
+            {
+                *item = CompressItem::new(new.to_path_buf(), queued());
+            }
+        }
         if tool != HomeTool::Diagnose {
             for item in media
                 .diagnose_items
@@ -1246,8 +2093,15 @@ impl App {
             }
         }
         media.previews.remove(new);
+        media.timelines.remove(new);
+        media.zoom_tiles.clear();
         media.thumbs.remove(new);
-        for other in [HomeTool::Remux, HomeTool::Diagnose, HomeTool::Tracks] {
+        for other in [
+            HomeTool::Remux,
+            HomeTool::Compress,
+            HomeTool::Diagnose,
+            HomeTool::Tracks,
+        ] {
             if other != tool && !media.waiting_tools.contains(&other) {
                 media.waiting_tools.push(other);
             }
@@ -1278,8 +2132,18 @@ impl App {
         media.forget_finished(tool);
         let gone = match tool {
             HomeTool::Remux => names(&media.remux_items, idx),
+            HomeTool::Compress => names(&media.compress_items, idx),
             HomeTool::Diagnose => names(&media.diagnose_items, idx),
             HomeTool::Tracks => names(&media.tracks_items, idx),
+            HomeTool::TrimJoin => {
+                if idx < media.trim_items.len() {
+                    media.trim_items.remove(idx);
+                    let left = media.trim_items.len();
+                    media.trim_selected = selected_after_removal(media.trim_selected, idx, left);
+                    media.sync_trim_inputs_for_selected();
+                }
+                None
+            }
             HomeTool::Recover => {
                 if idx < media.recover_items.len() {
                     media.recover_items.remove(idx);
@@ -1289,10 +2153,15 @@ impl App {
                 }
                 None
             }
-            HomeTool::Rename => None,
+            HomeTool::Rename | HomeTool::Player => None,
         };
         let Some(gone) = gone else { return };
         drop_file(&mut media.remux_items, &mut media.remux_selected, &gone);
+        drop_file(
+            &mut media.compress_items,
+            &mut media.compress_selected,
+            &gone,
+        );
         let selected = &mut media.diagnose_selected;
         drop_file(&mut media.diagnose_items, selected, &gone);
         drop_file(&mut media.tracks_items, &mut media.tracks_selected, &gone);
@@ -1304,34 +2173,48 @@ impl App {
         if tool == HomeTool::Recover {
             media.recover_items.clear();
             media.recover_selected = None;
+        } else if tool == HomeTool::TrimJoin {
+            media.trim_items.clear();
+            media.trim_selected = None;
+            media.trim_start_text.clear();
+            media.trim_end_text.clear();
+            media.trim_time_error = None;
+            media.join_output = None;
+            media.join_duration_secs = None;
+            media.join_error = None;
+            media.join_progress = None;
+            media.timelines.clear();
+            media.timeline_order.clear();
+            media.zoom_tiles.clear();
+            media.trim_view = Default::default();
+            media.stop_trim_playback();
+            media.trim_player_tex = None;
+            media.trim_player_error = None;
+            media.scrub_frame = None;
+            media.scrub_pending = None;
+            media.trim_playhead_secs = 0.0;
+            media.prune_dir_entries_cache();
         } else {
             media.remux_items.clear();
             media.remux_selected = None;
+            media.compress_items.clear();
+            media.compress_selected = None;
             media.diagnose_items.clear();
             media.diagnose_selected = None;
             media.diagnose_batch_tab = false;
             media.tracks_items.clear();
             media.tracks_selected = None;
             media.tracks_batch_tab = false;
-            media.files_seen = [media.files_added; 3];
+            media.files_seen = [media.files_added; 4];
             media.prune_dir_entries_cache();
         }
         media.clear_thumb_queue();
     }
 
     fn finish_collect_remux(&mut self, collected: Vec<PathBuf>, ctx: &Context) {
-        let mut existing: std::collections::HashSet<String> = self
-            .media
-            .remux_items
-            .iter()
-            .map(|i| engine::key(&i.path))
-            .collect();
-        for p in collected {
-            if existing.insert(engine::key(&p)) {
-                let item = RemuxItem::new(p, "Queued".into());
-                self.media.remux_items.push(item);
-            }
-        }
+        add_new(&mut self.media.remux_items, collected, |p| {
+            RemuxItem::new(p, "Queued".into())
+        });
         if self.media.remux_selected.is_none() && !self.media.remux_items.is_empty() {
             self.media.remux_selected = Some(0);
         }
@@ -1342,59 +2225,22 @@ impl App {
     /// Reads every file in the list that has not been read yet, including files added before
     /// FFmpeg was installed and files whose first check was canceled.
     fn check_waiting_remux(&mut self, ctx: &Context) {
-        let work: Vec<(usize, PathBuf)> = self
-            .media
-            .remux_items
-            .iter()
-            .enumerate()
-            .filter(|(_, i)| i.probe.is_none() && i.probe_error.is_none())
-            .map(|(idx, i)| (idx, i.path.clone()))
-            .collect();
-        if work.is_empty() {
-            return;
-        }
         let Some(ff_paths) = self.media.ffmpeg_paths.clone() else {
             return;
         };
-        let (job_id, tx, cancel) = self.media.spawn_job_channel();
-        self.media.remux_probing = true;
-        for (idx, _) in &work {
-            self.media.remux_items[*idx].status = "Queued".into();
+        let work = unread(&mut self.media.remux_items);
+        if !work.is_empty() {
+            self.media.remux_probing = true;
+            let finished = MediaEvent::RemuxBatchFinished;
+            let job = self.media.start_job(ctx);
+            job.probe_all(ff_paths, work, MediaEvent::RemuxProbed, finished);
         }
-        let repaint = ctx.clone();
-        std::thread::spawn(move || {
-            let backend = FfmpegBackend::new(ff_paths);
-            let tx_mu = std::sync::Mutex::new(tx);
-            run_parallel_pool(work, &cancel, |(idx, p)| {
-                let res = match backend.probe_with_cancel(&p, &cancel) {
-                    Err(MediaError::Canceled) => return,
-                    other => other.map_err(|e| e.message().to_owned()),
-                };
-                if let Ok(t) = tx_mu.lock() {
-                    let _ = t.send((job_id, MediaEvent::RemuxProbed(idx, res)));
-                }
-                repaint.request_repaint();
-            });
-            if let Ok(t) = tx_mu.into_inner() {
-                let _ = t.send((job_id, MediaEvent::RemuxBatchFinished));
-            }
-            repaint.request_repaint();
-        });
     }
 
     fn finish_collect_diagnose(&mut self, collected: Vec<PathBuf>, ctx: &Context) {
-        let mut existing: std::collections::HashSet<String> = self
-            .media
-            .diagnose_items
-            .iter()
-            .map(|i| engine::key(&i.path))
-            .collect();
-        for p in collected {
-            if existing.insert(engine::key(&p)) {
-                let item = DiagnoseItem::new(p, "Queued".into());
-                self.media.diagnose_items.push(item);
-            }
-        }
+        add_new(&mut self.media.diagnose_items, collected, |p| {
+            DiagnoseItem::new(p, "Queued".into())
+        });
         if self.media.diagnose_selected.is_none() && !self.media.diagnose_items.is_empty() {
             self.media.diagnose_selected = Some(0);
         }
@@ -1418,40 +2264,28 @@ impl App {
         let Some(ff_paths) = self.media.ffmpeg_paths.clone() else {
             return;
         };
-        let (job_id, tx, cancel) = self.media.spawn_job_channel();
+        let job = self.media.start_job(ctx);
         self.media.diagnose_running = true;
         self.media.diagnose_active_idx = added.first().map(|(i, _)| *i);
         for (idx, _) in &added {
             self.media.diagnose_items[*idx].scanning = true;
             self.media.diagnose_items[*idx].status = "Queued".into();
         }
-        let repaint = ctx.clone();
         std::thread::spawn(move || {
             let backend = FfmpegBackend::new(ff_paths);
-            let tx_mu = std::sync::Mutex::new(tx);
-            run_parallel_pool(added, &cancel, |(idx, p)| {
+            run_parallel_pool(added, &job.cancel, |(idx, p)| {
                 let mut progress_cb = |pr: media::JobProgress| {
-                    if let Ok(t) = tx_mu.lock() {
-                        let _ = t.send((
-                            job_id,
-                            MediaEvent::DiagnoseProgress(idx, pr.fraction, pr.secs_left, pr.status),
-                        ));
-                    }
-                    repaint.request_repaint();
-                };
-                let res = backend.scan(&p, ScanMode::Quick, &cancel, &mut progress_cb);
-                if let Ok(t) = tx_mu.lock() {
-                    let _ = t.send((
-                        job_id,
-                        MediaEvent::DiagnoseScanned(idx, ScanMode::Quick, res),
+                    job.send(MediaEvent::DiagnoseProgress(
+                        idx,
+                        pr.fraction,
+                        pr.secs_left,
+                        pr.status,
                     ));
-                }
-                repaint.request_repaint();
+                };
+                let res = backend.scan(&p, ScanMode::Quick, &job.cancel, &mut progress_cb);
+                job.send(MediaEvent::DiagnoseScanned(idx, ScanMode::Quick, res));
             });
-            if let Ok(t) = tx_mu.into_inner() {
-                let _ = t.send((job_id, MediaEvent::DiagnoseBatchFinished));
-            }
-            repaint.request_repaint();
+            job.send(MediaEvent::DiagnoseBatchFinished);
         });
     }
 
@@ -1461,23 +2295,11 @@ impl App {
         dir_subs: &HashMap<PathBuf, Vec<PathBuf>>,
         ctx: &Context,
     ) {
-        let mut existing: std::collections::HashSet<String> = self
-            .media
-            .tracks_items
-            .iter()
-            .map(|i| engine::key(&i.path))
-            .collect();
-        for p in collected {
-            if existing.insert(engine::key(&p)) {
-                let nearby_subs = p
-                    .parent()
-                    .and_then(|par| dir_subs.get(par))
-                    .map(|list| media::tracks::find_matching_external_subs_in_list(&p, list))
-                    .unwrap_or_default();
-                let item = TracksItem::new(p, nearby_subs, "Queued".into());
-                self.media.tracks_items.push(item);
-            }
-        }
+        add_new(&mut self.media.tracks_items, collected, |p| {
+            let nearby = p.parent().and_then(|folder| dir_subs.get(folder));
+            let nearby = nearby.map(|l| media::tracks::find_matching_external_subs_in_list(&p, l));
+            TracksItem::new(p, nearby.unwrap_or_default(), "Queued".into())
+        });
         if self.media.tracks_selected.is_none() && !self.media.tracks_items.is_empty() {
             self.media.tracks_selected = Some(0);
         }
@@ -1485,46 +2307,17 @@ impl App {
         self.check_waiting_tracks(ctx);
     }
 
-    /// Same as [`Self::check_waiting_remux`], for the audio and subtitle lists.
     fn check_waiting_tracks(&mut self, ctx: &Context) {
-        let work: Vec<(usize, PathBuf)> = self
-            .media
-            .tracks_items
-            .iter()
-            .enumerate()
-            .filter(|(_, i)| i.probe.is_none() && i.probe_error.is_none())
-            .map(|(idx, i)| (idx, i.path.clone()))
-            .collect();
-        if work.is_empty() {
-            return;
-        }
         let Some(ff_paths) = self.media.ffmpeg_paths.clone() else {
             return;
         };
-        let (job_id, tx, cancel) = self.media.spawn_job_channel();
-        self.media.tracks_probing = true;
-        for (idx, _) in &work {
-            self.media.tracks_items[*idx].status = "Queued".into();
+        let work = unread(&mut self.media.tracks_items);
+        if !work.is_empty() {
+            self.media.tracks_probing = true;
+            let finished = MediaEvent::TracksBatchFinished;
+            let job = self.media.start_job(ctx);
+            job.probe_all(ff_paths, work, MediaEvent::TracksProbed, finished);
         }
-        let repaint = ctx.clone();
-        std::thread::spawn(move || {
-            let backend = FfmpegBackend::new(ff_paths);
-            let tx_mu = std::sync::Mutex::new(tx);
-            run_parallel_pool(work, &cancel, |(idx, p)| {
-                let res = match backend.probe_with_cancel(&p, &cancel) {
-                    Err(MediaError::Canceled) => return,
-                    other => other.map_err(|e| e.message().to_owned()),
-                };
-                if let Ok(t) = tx_mu.lock() {
-                    let _ = t.send((job_id, MediaEvent::TracksProbed(idx, res)));
-                }
-                repaint.request_repaint();
-            });
-            if let Ok(t) = tx_mu.into_inner() {
-                let _ = t.send((job_id, MediaEvent::TracksBatchFinished));
-            }
-            repaint.request_repaint();
-        });
     }
 
     /// FFmpeg comes with Ars. If it is missing anyway, Ars gets it by itself instead of asking.
@@ -1545,20 +2338,17 @@ impl App {
         if self.media.is_busy() {
             return;
         }
-        let (job_id, tx, cancel) = self.media.spawn_job_channel();
+        let job = self.media.start_job(ctx);
         self.media.ffmpeg_downloading = true;
         self.media.ffmpeg_error = None;
         self.media.ffmpeg_status = "Starting download…".into();
         let data = self.data.clone();
-        let repaint = ctx.clone();
         std::thread::spawn(move || {
             let mut status_cb = |msg: &str| {
-                let _ = tx.send((job_id, MediaEvent::FfmpegDownloadStatus(msg.to_owned())));
-                repaint.request_repaint();
+                job.send(MediaEvent::FfmpegDownloadStatus(msg.to_owned()));
             };
-            let res = install::download_ffmpeg(&data, &cancel, &mut status_cb);
-            let _ = tx.send((job_id, MediaEvent::FfmpegDownloaded(res)));
-            repaint.request_repaint();
+            let res = install::download_ffmpeg(&data, &job.cancel, &mut status_cb);
+            job.send(MediaEvent::FfmpegDownloaded(res));
         });
     }
 
@@ -1594,7 +2384,7 @@ impl App {
         if jobs.is_empty() {
             return;
         }
-        let (job_id, tx, cancel) = self.media.spawn_job_channel();
+        let job = self.media.start_job(ctx);
         self.media.remux_running = true;
         self.media.remux_active_idx = jobs.first().map(|(i, _)| *i);
         self.begin_meter(HomeTool::Remux, jobs.iter().map(|(i, _)| *i).collect());
@@ -1605,26 +2395,302 @@ impl App {
                 item.status = "Ready".into();
             }
         }
-        let repaint = ctx.clone();
         std::thread::spawn(move || {
             let backend = FfmpegBackend::new(ff_paths);
             for (idx, req) in jobs {
-                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                if job.is_canceled() {
                     break;
                 }
                 let mut cb = |pr: media::JobProgress| {
-                    let _ = tx.send((
-                        job_id,
-                        MediaEvent::RemuxProgress(idx, pr.fraction, pr.secs_left, pr.status),
+                    job.send(MediaEvent::RemuxProgress(
+                        idx,
+                        pr.fraction,
+                        pr.secs_left,
+                        pr.status,
                     ));
-                    repaint.request_repaint();
                 };
-                let res = backend.remux(&req, &cancel, &mut cb);
-                let _ = tx.send((job_id, MediaEvent::RemuxDone(idx, res)));
-                repaint.request_repaint();
+                let res = backend.remux(&req, &job.cancel, &mut cb);
+                job.send(MediaEvent::RemuxDone(idx, res));
             }
-            let _ = tx.send((job_id, MediaEvent::RemuxBatchFinished));
-            repaint.request_repaint();
+            job.send(MediaEvent::RemuxBatchFinished);
+        });
+    }
+
+    fn finish_collect_compress(&mut self, collected: Vec<PathBuf>, ctx: &Context) {
+        add_new(&mut self.media.compress_items, collected, |p| {
+            CompressItem::new(p, "Queued".into())
+        });
+        if self.media.compress_selected.is_none() && !self.media.compress_items.is_empty() {
+            self.media.compress_selected = Some(0);
+        }
+        self.mark_files_added(HomeTool::Compress);
+        self.check_waiting_compress(ctx);
+    }
+
+    fn check_waiting_compress(&mut self, ctx: &Context) {
+        let Some(ff_paths) = self.media.ffmpeg_paths.clone() else {
+            return;
+        };
+        let work = unread(&mut self.media.compress_items);
+        if !work.is_empty() {
+            self.media.compress_probing = true;
+            let finished = MediaEvent::CompressBatchFinished;
+            let job = self.media.start_job(ctx);
+            job.probe_all(ff_paths, work, MediaEvent::CompressProbed, finished);
+        }
+    }
+
+    pub(super) fn start_compress_jobs(&mut self, wanted: &[usize], ctx: &Context) {
+        if self.media.is_busy() {
+            return;
+        }
+        let Some(ff_paths) = self.media.ffmpeg_paths.clone() else {
+            return;
+        };
+        self.media.recompute_compress_plans();
+        if self.media.compress_parse_error.is_some() {
+            return;
+        }
+        let cached_caps = self.media.encoder_caps.clone();
+        let jobs: Vec<(usize, media::compress::CompressRequest)> = self
+            .media
+            .compress_items
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, item)| {
+                if !wanted.contains(&idx) || !MediaState::compress_runnable(item) {
+                    return None;
+                }
+                let plan = item.plan.clone()?;
+                Some((
+                    idx,
+                    media::compress::CompressRequest {
+                        source: item.path.clone(),
+                        plan,
+                        caps: cached_caps.clone().unwrap_or_default(),
+                        replace_original: self.media.compress_replace,
+                        expected_duration_secs: item.probe.as_ref().and_then(|p| p.duration_secs),
+                    },
+                ))
+            })
+            .collect();
+        if jobs.is_empty() {
+            return;
+        }
+        let job = self.media.start_job(ctx);
+        self.media.compress_running = true;
+        self.media.compress_active_idx = jobs.first().map(|(i, _)| *i);
+        self.begin_meter(HomeTool::Compress, jobs.iter().map(|(i, _)| *i).collect());
+        for (idx, _) in &jobs {
+            let item = &mut self.media.compress_items[*idx];
+            if item.failed {
+                item.failed = false;
+                item.status = "Ready".into();
+            }
+        }
+        std::thread::spawn(move || {
+            let caps = match job.encoders(cached_caps, &ff_paths.ffmpeg) {
+                Ok(caps) => caps,
+                Err(e) => {
+                    for (idx, _) in &jobs {
+                        job.send(MediaEvent::CompressDone(
+                            *idx,
+                            Err(MediaError::Failed(e.clone())),
+                        ));
+                    }
+                    job.send(MediaEvent::CompressBatchFinished);
+                    return;
+                }
+            };
+            let backend = FfmpegBackend::new(ff_paths);
+            for (idx, mut req) in jobs {
+                if job.is_canceled() {
+                    break;
+                }
+                req.caps = caps.clone();
+                let mut cb = |pr: media::JobProgress| {
+                    job.send(MediaEvent::CompressProgress(
+                        idx,
+                        pr.fraction,
+                        pr.secs_left,
+                        pr.status,
+                    ));
+                };
+                let res = backend.compress(&req, &job.cancel, &mut cb);
+                job.send(MediaEvent::CompressDone(idx, res));
+            }
+            job.send(MediaEvent::CompressBatchFinished);
+        });
+    }
+
+    fn finish_collect_trim(&mut self, collected: Vec<PathBuf>, ctx: &Context) {
+        let first_new = self.media.trim_items.len();
+        add_new(&mut self.media.trim_items, collected, |p| {
+            TrimItem::new(p, "Queued".into())
+        });
+        if self.media.trim_selected.is_none() && self.media.trim_items.len() > first_new {
+            self.media.trim_selected = Some(first_new);
+        }
+        self.media.join_output = None;
+        self.media.join_error = None;
+        self.media.forget_finished(HomeTool::TrimJoin);
+        self.check_waiting_trim(ctx);
+    }
+
+    fn check_waiting_trim(&mut self, ctx: &Context) {
+        let Some(ff_paths) = self.media.ffmpeg_paths.clone() else {
+            return;
+        };
+        let work = unread(&mut self.media.trim_items);
+        if !work.is_empty() {
+            self.media.trim_probing = true;
+            let finished = MediaEvent::TrimBatchFinished;
+            let job = self.media.start_job(ctx);
+            job.probe_all(ff_paths, work, MediaEvent::TrimProbed, finished);
+        }
+    }
+
+    pub(super) fn start_trim_job(&mut self, idx: usize, ctx: &Context) {
+        if self.media.is_busy() || !self.media.trim_item_ready(idx) {
+            return;
+        }
+        self.media.stop_trim_playback();
+        let Some(ff_paths) = self.media.ffmpeg_paths.clone() else {
+            return;
+        };
+        let item = &self.media.trim_items[idx];
+        let Some(probe) = item.probe.as_ref() else {
+            return;
+        };
+        let Some(dur) = probe.duration_secs.filter(|d| d.is_finite() && *d > 0.2) else {
+            return;
+        };
+        let ext = media::trim::trim_output_ext(&item.path);
+        let replace = self.media.trim_replace;
+        let out_path = media::trim::unique_output_path(&item.path, "trimmed", ext, replace);
+        let has_audio = probe
+            .streams
+            .iter()
+            .any(|s| s.kind == media::StreamKind::Audio);
+        let cached_caps = self.media.encoder_caps.clone();
+        let req = media::trim::TrimRequest {
+            source: item.path.clone(),
+            output_path: out_path,
+            output_ext: ext,
+            start_secs: item.start_secs,
+            end_secs: item.end_secs,
+            total_duration_secs: dur,
+            has_audio,
+            mode: self.media.trim_mode,
+            accuracy: self.media.trim_accuracy,
+            caps: cached_caps.clone().unwrap_or_default(),
+            replace_original: replace,
+        };
+        let job = self.media.start_job(ctx);
+        self.media.trim_running = true;
+        self.media.trim_active_idx = Some(idx);
+        self.begin_meter(HomeTool::TrimJoin, vec![idx]);
+        let item = &mut self.media.trim_items[idx];
+        item.failed = false;
+        item.done = false;
+        item.status = "Trimming…".into();
+        std::thread::spawn(move || {
+            let mut req = req;
+            if req.accuracy == media::trim::CutAccuracy::Exact {
+                let caps = match job.encoders(cached_caps, &ff_paths.ffmpeg) {
+                    Ok(caps) => caps,
+                    Err(e) => {
+                        job.send(MediaEvent::TrimDone(idx, Err(MediaError::Failed(e))));
+                        job.send(MediaEvent::TrimBatchFinished);
+                        return;
+                    }
+                };
+                req.caps = caps;
+            }
+            let backend = FfmpegBackend::new(ff_paths);
+            let mut cb = |pr: media::JobProgress| {
+                job.send(MediaEvent::TrimProgress(
+                    idx,
+                    pr.fraction,
+                    pr.secs_left,
+                    pr.status,
+                ));
+            };
+            let res = backend.trim(&req, &job.cancel, &mut cb);
+            job.send(MediaEvent::TrimDone(idx, res));
+            job.send(MediaEvent::TrimBatchFinished);
+        });
+    }
+
+    pub(super) fn start_join_job(&mut self, indices: &[usize], ctx: &Context) {
+        if self.media.is_busy() || indices.len() < 2 {
+            return;
+        }
+        self.media.stop_trim_playback();
+        let Some(ff_paths) = self.media.ffmpeg_paths.clone() else {
+            return;
+        };
+        let sources: Vec<(PathBuf, MediaProbe)> = indices
+            .iter()
+            .filter_map(|&i| {
+                let it = self.media.trim_items.get(i)?;
+                Some((it.path.clone(), it.probe.clone()?))
+            })
+            .collect();
+        if sources.len() < 2 {
+            return;
+        }
+        let probe_refs: Vec<&MediaProbe> = sources.iter().map(|(_, p)| p).collect();
+        let compat = media::trim::check_join_compat(&probe_refs);
+        let accuracy = if compat.lossless_ok {
+            self.media.join_accuracy
+        } else {
+            media::trim::CutAccuracy::Exact
+        };
+        let first_path = sources[0].0.clone();
+        let ext = media::trim::trim_output_ext(&first_path);
+        let output_path = media::trim::unique_output_path(&first_path, "joined", ext, false);
+        let cached_caps = self.media.encoder_caps.clone();
+        let req = media::trim::JoinRequest {
+            sources,
+            output_path,
+            output_ext: ext,
+            accuracy,
+            caps: cached_caps.clone().unwrap_or_default(),
+        };
+        let job = self.media.start_job(ctx);
+        self.media.trim_running = true;
+        self.media.trim_active_idx = None;
+        self.media.meter = None;
+        self.media.finished = None;
+        self.media.join_progress = Some(0.0);
+        self.media.join_error = None;
+        self.media.join_output = None;
+        self.media.join_note = None;
+        std::thread::spawn(move || {
+            let mut req = req;
+            if req.accuracy == media::trim::CutAccuracy::Exact {
+                let caps = match job.encoders(cached_caps, &ff_paths.ffmpeg) {
+                    Ok(caps) => caps,
+                    Err(e) => {
+                        job.send(MediaEvent::JoinDone(Err(MediaError::Failed(e))));
+                        job.send(MediaEvent::TrimBatchFinished);
+                        return;
+                    }
+                };
+                req.caps = caps;
+            }
+            let backend = FfmpegBackend::new(ff_paths);
+            let mut cb = |pr: media::JobProgress| {
+                job.send(MediaEvent::JoinProgress(
+                    pr.fraction,
+                    pr.secs_left,
+                    pr.status,
+                ));
+            };
+            let res = backend.join(&req, &job.cancel, &mut cb);
+            job.send(MediaEvent::JoinDone(res));
+            job.send(MediaEvent::TrimBatchFinished);
         });
     }
 
@@ -1635,6 +2701,14 @@ impl App {
             let (path, probe) = match tool {
                 HomeTool::Remux => {
                     let item = &media.remux_items[idx];
+                    (&item.path, item.probe.as_ref())
+                }
+                HomeTool::Compress => {
+                    let item = &media.compress_items[idx];
+                    (&item.path, item.probe.as_ref())
+                }
+                HomeTool::TrimJoin => {
+                    let item = &media.trim_items[idx];
                     (&item.path, item.probe.as_ref())
                 }
                 HomeTool::Diagnose => {
@@ -1673,6 +2747,16 @@ impl App {
         let result = |idx: usize| match tool {
             HomeTool::Remux => {
                 let item = media.remux_items.get(idx)?;
+                let trashed = item.original_trashed;
+                Some((item.done, item.output_path.clone(), trashed))
+            }
+            HomeTool::Compress => {
+                let item = media.compress_items.get(idx)?;
+                let trashed = item.original_trashed;
+                Some((item.done, item.output_path.clone(), trashed))
+            }
+            HomeTool::TrimJoin => {
+                let item = media.trim_items.get(idx)?;
                 let trashed = item.original_trashed;
                 Some((item.done, item.output_path.clone(), trashed))
             }
@@ -1715,27 +2799,23 @@ impl App {
         self.media.diagnose_items[idx].progress = Some(0.0);
         self.media.diagnose_items[idx].error = None;
         self.media.diagnose_items[idx].status = "Deep scanning…".into();
-        let (job_id, tx, cancel) = self.media.spawn_job_channel();
+        let job = self.media.start_job(ctx);
         self.media.diagnose_running = true;
         self.media.diagnose_active_idx = Some(idx);
         self.begin_meter(HomeTool::Diagnose, vec![idx]);
-        let repaint = ctx.clone();
         std::thread::spawn(move || {
             let backend = FfmpegBackend::new(ff_paths);
             let mut cb = |pr: media::JobProgress| {
-                let _ = tx.send((
-                    job_id,
-                    MediaEvent::DiagnoseProgress(idx, pr.fraction, pr.secs_left, pr.status),
+                job.send(MediaEvent::DiagnoseProgress(
+                    idx,
+                    pr.fraction,
+                    pr.secs_left,
+                    pr.status,
                 ));
-                repaint.request_repaint();
             };
-            let res = backend.scan(&path, ScanMode::Deep, &cancel, &mut cb);
-            let _ = tx.send((
-                job_id,
-                MediaEvent::DiagnoseScanned(idx, ScanMode::Deep, res),
-            ));
-            let _ = tx.send((job_id, MediaEvent::DiagnoseBatchFinished));
-            repaint.request_repaint();
+            let res = backend.scan(&path, ScanMode::Deep, &job.cancel, &mut cb);
+            job.send(MediaEvent::DiagnoseScanned(idx, ScanMode::Deep, res));
+            job.send(MediaEvent::DiagnoseBatchFinished);
         });
     }
 
@@ -1772,30 +2852,28 @@ impl App {
             item.error = None;
             item.status = "Queued".into();
         }
-        let (job_id, tx, cancel) = self.media.spawn_job_channel();
+        let job = self.media.start_job(ctx);
         self.media.diagnose_running = true;
         self.media.diagnose_active_idx = Some(jobs[0].0);
         self.begin_meter(HomeTool::Diagnose, jobs.iter().map(|(i, _)| *i).collect());
-        let repaint = ctx.clone();
         std::thread::spawn(move || {
             let backend = FfmpegBackend::new(ff_paths);
             for (idx, req) in jobs {
-                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                if job.is_canceled() {
                     break;
                 }
                 let mut cb = |pr: media::JobProgress| {
-                    let _ = tx.send((
-                        job_id,
-                        MediaEvent::DiagnoseProgress(idx, pr.fraction, pr.secs_left, pr.status),
+                    job.send(MediaEvent::DiagnoseProgress(
+                        idx,
+                        pr.fraction,
+                        pr.secs_left,
+                        pr.status,
                     ));
-                    repaint.request_repaint();
                 };
-                let res = backend.fix(&req, &cancel, &mut cb);
-                let _ = tx.send((job_id, MediaEvent::DiagnoseFixed(idx, res)));
-                repaint.request_repaint();
+                let res = backend.fix(&req, &job.cancel, &mut cb);
+                job.send(MediaEvent::DiagnoseFixed(idx, res));
             }
-            let _ = tx.send((job_id, MediaEvent::DiagnoseBatchFinished));
-            repaint.request_repaint();
+            job.send(MediaEvent::DiagnoseBatchFinished);
         });
     }
 
@@ -1876,12 +2954,11 @@ impl App {
             self.media.recover_items[*idx].assessment = None;
             self.media.recover_items[*idx].canceled = false;
         }
-        let (job_id, tx, cancel) = self.media.spawn_job_channel();
+        let job = self.media.start_job(ctx);
         self.media.recover_checking = true;
-        let repaint = ctx.clone();
         std::thread::spawn(move || {
             for (idx, path) in work {
-                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                if job.is_canceled() {
                     break;
                 }
                 let assessment = media::recover::inspect_broken(&path);
@@ -1889,31 +2966,28 @@ impl App {
                 if assessment.mode != RecoveryMode::DirectSalvage {
                     reference = match &picked {
                         Some(good) => {
-                            media::recover::reference_fit(good, &path, &ff_paths, &cancel)
+                            media::recover::reference_fit(good, &path, &ff_paths, &job.cancel)
                                 .map(|_| good.clone())
                         }
-                        None => media::recover::find_reference(&path, &known, &ff_paths, &cancel),
+                        None => {
+                            media::recover::find_reference(&path, &known, &ff_paths, &job.cancel)
+                        }
                     };
                     if let Some(good) = reference.as_ref().filter(|g| !known.contains(g)) {
                         known.insert(0, good.clone());
                     }
                 }
-                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                if job.is_canceled() {
                     break;
                 }
-                let _ = tx.send((
-                    job_id,
-                    MediaEvent::RecoverChecked {
-                        idx,
-                        mismatch: picked.is_some() && reference.is_none(),
-                        assessment,
-                        reference,
-                    },
-                ));
-                repaint.request_repaint();
+                job.send(MediaEvent::RecoverChecked {
+                    idx,
+                    mismatch: picked.is_some() && reference.is_none(),
+                    assessment,
+                    reference,
+                });
             }
-            let _ = tx.send((job_id, MediaEvent::RecoverBatchFinished));
-            repaint.request_repaint();
+            job.send(MediaEvent::RecoverBatchFinished);
         });
     }
 
@@ -1939,31 +3013,27 @@ impl App {
             item.canceled = false;
             item.error = None;
         }
-        let (job_id, tx, cancel) = self.media.spawn_job_channel();
+        let job = self.media.start_job(ctx);
         self.media.recover_running = true;
         self.begin_meter(HomeTool::Recover, jobs.iter().map(|(i, ..)| *i).collect());
-        let repaint = ctx.clone();
         std::thread::spawn(move || {
             for (idx, broken, reference) in jobs {
-                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                if job.is_canceled() {
                     break;
                 }
                 let mut progress = |fraction: Option<f32>| {
-                    let _ = tx.send((job_id, MediaEvent::RecoverProgress(idx, fraction)));
-                    repaint.request_repaint();
+                    job.send(MediaEvent::RecoverProgress(idx, fraction));
                 };
                 let res = media::recover::recover_video(
                     reference.as_deref(),
                     &broken,
                     ff_paths.as_ref(),
-                    &cancel,
+                    &job.cancel,
                     &mut progress,
                 );
-                let _ = tx.send((job_id, MediaEvent::RecoverDone(idx, res)));
-                repaint.request_repaint();
+                job.send(MediaEvent::RecoverDone(idx, res));
             }
-            let _ = tx.send((job_id, MediaEvent::RecoverBatchFinished));
-            repaint.request_repaint();
+            job.send(MediaEvent::RecoverBatchFinished);
         });
     }
 
@@ -1988,7 +3058,7 @@ impl App {
             .tracks_items
             .iter()
             .enumerate()
-            .filter(|(idx, item)| wanted.contains(idx) && self.media.tracks_editable(item))
+            .filter(|(idx, item)| wanted.contains(idx) && MediaState::tracks_editable(item))
             .filter_map(|(idx, item)| {
                 let probe = item.probe.as_ref()?;
                 Some((
@@ -2020,37 +3090,29 @@ impl App {
                 it.status = "Queued".into();
             }
         }
-        let (job_id, tx, cancel) = self.media.spawn_job_channel();
+        let job = self.media.start_job(ctx);
         self.media.tracks_running = true;
         self.media.tracks_active_idx = None;
         self.begin_meter(HomeTool::Tracks, jobs.iter().map(|(i, _)| *i).collect());
-        let repaint = ctx.clone();
         std::thread::spawn(move || {
             let backend = FfmpegBackend::new(ff_paths);
             for (idx, plan) in jobs {
-                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                    let _ = tx.send((
-                        job_id,
-                        MediaEvent::TracksDone(idx, Err(MediaError::Canceled)),
-                    ));
-                    repaint.request_repaint();
+                if job.is_canceled() {
+                    job.send(MediaEvent::TracksDone(idx, Err(MediaError::Canceled)));
                     break;
                 }
-                let tx_p = tx.clone();
-                let rp = repaint.clone();
                 let mut cb = |pr: media::JobProgress| {
-                    let _ = tx_p.send((
-                        job_id,
-                        MediaEvent::TracksProgress(idx, pr.fraction, pr.secs_left, pr.status),
+                    job.send(MediaEvent::TracksProgress(
+                        idx,
+                        pr.fraction,
+                        pr.secs_left,
+                        pr.status,
                     ));
-                    rp.request_repaint();
                 };
-                let res = media::tracks::apply_tracks(&backend, &plan, &cancel, &mut cb);
-                let _ = tx.send((job_id, MediaEvent::TracksDone(idx, res)));
-                repaint.request_repaint();
+                let res = media::tracks::apply_tracks(&backend, &plan, &job.cancel, &mut cb);
+                job.send(MediaEvent::TracksDone(idx, res));
             }
-            let _ = tx.send((job_id, MediaEvent::TracksBatchFinished));
-            repaint.request_repaint();
+            job.send(MediaEvent::TracksBatchFinished);
         });
     }
 
@@ -2071,21 +3133,19 @@ impl App {
         item.extract_status = Some("Extracting…".into());
         item.extract_failed = false;
 
-        let (job_id, tx, cancel) = self.media.spawn_job_channel();
+        let job = self.media.start_job(ctx);
         self.media.tracks_running = true;
         self.media.tracks_active_idx = Some(idx);
         self.media.finished = None;
-        let repaint = ctx.clone();
         std::thread::spawn(move || {
             let backend = FfmpegBackend::new(ff_paths);
-            let tx_p = tx.clone();
-            let rp = repaint.clone();
             let mut cb = |pr: media::JobProgress| {
-                let _ = tx_p.send((
-                    job_id,
-                    MediaEvent::TracksProgress(idx, pr.fraction, pr.secs_left, pr.status),
+                job.send(MediaEvent::TracksProgress(
+                    idx,
+                    pr.fraction,
+                    pr.secs_left,
+                    pr.status,
                 ));
-                rp.request_repaint();
             };
             let res = media::tracks::extract_subtitles(
                 &backend,
@@ -2093,12 +3153,11 @@ impl App {
                 &subs,
                 strip_styling,
                 shift_ms,
-                &cancel,
+                &job.cancel,
                 &mut cb,
             );
-            let _ = tx.send((job_id, MediaEvent::TracksExtracted(idx, res)));
-            let _ = tx.send((job_id, MediaEvent::TracksBatchFinished));
-            repaint.request_repaint();
+            job.send(MediaEvent::TracksExtracted(idx, res));
+            job.send(MediaEvent::TracksBatchFinished);
         });
     }
 
@@ -2203,6 +3262,159 @@ impl App {
                 self.media.preview_slot = None;
             }
         }
+        if self.media.timeline_rx.is_some() {
+            let mut loaded_tl = Vec::new();
+            let mut tl_dead = false;
+            if let Some(rx) = &self.media.timeline_rx {
+                for _ in 0..16 {
+                    match rx.try_recv() {
+                        Ok(item) => loaded_tl.push(item),
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            tl_dead = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !loaded_tl.is_empty() {
+                for (path, total, fi, img) in loaded_tl {
+                    if !self.media.timelines.contains_key(&path) {
+                        continue;
+                    }
+                    let ci = egui::ColorImage::from_rgba_unmultiplied(
+                        [img.width as usize, img.height as usize],
+                        &img.rgba,
+                    );
+                    let handle = ctx.load_texture(
+                        format!("tl:{}:{fi}", path.display()),
+                        ci,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    if !matches!(self.media.thumbs.get(&path), Some(ThumbState::Ready(_))) {
+                        self.media
+                            .insert_thumb(path.clone(), ThumbState::Ready(handle.clone()));
+                    }
+                    let entry = self.media.timelines.entry(path).or_insert_with(|| {
+                        TimelineState::Streaming {
+                            frames: vec![None; total],
+                        }
+                    });
+                    if matches!(entry, TimelineState::Pending) {
+                        *entry = TimelineState::Streaming {
+                            frames: vec![None; total],
+                        };
+                    }
+                    if let TimelineState::Streaming { frames } = entry {
+                        if frames.len() < total {
+                            frames.resize(total, None);
+                        }
+                        if fi < frames.len() {
+                            frames[fi] = Some(handle);
+                        }
+                    }
+                }
+                ctx.request_repaint();
+            }
+            if tl_dead {
+                self.media.timeline_rx = None;
+                self.media.timeline_slot = None;
+            }
+        }
+        self.media.zoom_tiles.poll(ctx);
+        // Stop playback automatically if the user left the Trim tab.
+        if self.page != Page::Home
+            || self.home_tool != HomeTool::TrimJoin
+            || self.media.trim_join_tab
+        {
+            self.media.stop_trim_playback();
+        }
+        // Poll active Trim live preview player.
+        let mut ended_at: Option<(PathBuf, f64)> = None;
+        if let Some(player) = self.media.trim_player.as_mut() {
+            let (frame, wait) = player.poll();
+            let pts_now = player.last_pts;
+            let ended = player.ended;
+            let paused = player.paused;
+            let p_path = player.path.clone();
+            let dims = [player.width as usize, player.height as usize];
+            if !paused {
+                self.media.trim_playhead_secs = pts_now;
+            }
+            if let Some((f_pts, rgba)) = frame {
+                let ci = egui::ColorImage::from_rgba_unmultiplied(dims, &rgba);
+                match &mut self.media.trim_player_tex {
+                    Some((tp, ts, tex)) => {
+                        *tp = p_path.clone();
+                        *ts = f_pts;
+                        tex.set(ci, egui::TextureOptions::LINEAR);
+                    }
+                    slot @ None => {
+                        let tex =
+                            ctx.load_texture("trim_live_player", ci, egui::TextureOptions::LINEAR);
+                        *slot = Some((p_path.clone(), f_pts, tex));
+                    }
+                }
+            }
+            if ended {
+                ended_at = Some((p_path, pts_now));
+            } else if let Some(d) = wait {
+                ctx.request_repaint_after(d);
+            }
+        }
+        if let Some((end_path, end_pts)) = ended_at {
+            self.media.stop_trim_playback();
+            self.media
+                .request_scrub_frame(&end_path, end_pts, true, self.smoke.is_none(), ctx);
+            ctx.request_repaint();
+        }
+        // Flush debounced single-frame scrub request.
+        if let Some((path, ts, due)) = self.media.scrub_pending.clone() {
+            let now = Instant::now();
+            if now >= due {
+                self.media.scrub_pending = None;
+                self.media
+                    .request_scrub_frame(&path, ts, true, self.smoke.is_none(), ctx);
+            } else {
+                ctx.request_repaint_after(due - now);
+            }
+        }
+        // Drain completed exact scrub frame.
+        if self.media.scrub_rx.is_some() {
+            let mut latest_scrub = None;
+            let mut scrub_dead = false;
+            if let Some(rx) = &self.media.scrub_rx {
+                loop {
+                    match rx.try_recv() {
+                        Ok(item) => latest_scrub = Some(item),
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            scrub_dead = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some((path, ts, img)) = latest_scrub {
+                let ci = egui::ColorImage::from_rgba_unmultiplied(
+                    [img.width as usize, img.height as usize],
+                    &img.rgba,
+                );
+                let tex = match self.media.scrub_frame.take() {
+                    Some((_, _, mut existing)) => {
+                        existing.set(ci, egui::TextureOptions::LINEAR);
+                        existing
+                    }
+                    None => ctx.load_texture("trim_scrub_frame", ci, egui::TextureOptions::LINEAR),
+                };
+                self.media.scrub_frame = Some((path, ts, tex));
+                ctx.request_repaint();
+            }
+            if scrub_dead {
+                self.media.scrub_rx = None;
+                self.media.scrub_slot = None;
+            }
+        }
         let mut events = Vec::new();
         let mut disconnected = false;
         if let Some(rx) = &self.media.rx {
@@ -2235,10 +3447,12 @@ impl App {
                     self.media.dir_entries_cache.extend(dir_names);
                     match tool {
                         HomeTool::Remux => self.finish_collect_remux(paths, ctx),
+                        HomeTool::Compress => self.finish_collect_compress(paths, ctx),
+                        HomeTool::TrimJoin => self.finish_collect_trim(paths, ctx),
                         HomeTool::Diagnose => self.finish_collect_diagnose(paths, ctx),
                         HomeTool::Tracks => self.finish_collect_tracks(paths, &dir_subs, ctx),
                         HomeTool::Recover => self.finish_collect_recover(paths, from_folder, ctx),
-                        HomeTool::Rename => {}
+                        HomeTool::Rename | HomeTool::Player => {}
                     }
                     self.media.prune_dir_entries_cache();
                 }
@@ -2257,6 +3471,8 @@ impl App {
                             let open = self.home_tool;
                             self.media.waiting_tools = vec![
                                 HomeTool::Remux,
+                                HomeTool::Compress,
+                                HomeTool::TrimJoin,
                                 HomeTool::Diagnose,
                                 HomeTool::Tracks,
                                 HomeTool::Recover,
@@ -2268,6 +3484,9 @@ impl App {
                             self.media.ffmpeg_status.clear();
                         }
                     }
+                }
+                MediaEvent::EncodersProbed(caps) => {
+                    self.media.encoder_caps = Some(caps);
                 }
                 MediaEvent::RemuxProbed(idx, res) => {
                     let target = self.media.target();
@@ -2304,11 +3523,7 @@ impl App {
                 }
                 MediaEvent::RemuxProgress(idx, frac, secs_left, status) => {
                     self.media.remux_active_idx = Some(idx);
-                    if let Some(item) = self.media.remux_items.get_mut(idx) {
-                        item.progress = frac;
-                        item.secs_left = secs_left;
-                        item.status = status;
-                    }
+                    show_step(&mut self.media.remux_items, idx, (frac, secs_left, status));
                 }
                 MediaEvent::RemuxDone(idx, res) => {
                     self.media.file_done();
@@ -2360,13 +3575,192 @@ impl App {
                         self.media.release_unfinished_items("Canceled");
                     }
                 }
+                MediaEvent::CompressProbed(idx, res) => {
+                    if let Some(item) = self.media.compress_items.get_mut(idx) {
+                        match res {
+                            Ok(probe) => {
+                                item.probe = Some(probe);
+                                item.probe_error = None;
+                                item.status = "Ready".into();
+                            }
+                            Err(e) => {
+                                item.probe_error = Some(e);
+                                item.status = "Error".into();
+                                item.failed = true;
+                            }
+                        }
+                    }
+                }
+                MediaEvent::CompressProgress(idx, frac, secs_left, status) => {
+                    self.media.compress_active_idx = Some(idx);
+                    show_step(
+                        &mut self.media.compress_items,
+                        idx,
+                        (frac, secs_left, status),
+                    );
+                }
+                MediaEvent::CompressDone(idx, res) => {
+                    self.media.file_done();
+                    let mut replaced = None;
+                    if let Some(item) = self.media.compress_items.get_mut(idx) {
+                        item.progress = None;
+                        item.secs_left = None;
+                        match res {
+                            Ok(outcome) => {
+                                if outcome.original_trashed {
+                                    replaced =
+                                        Some((item.path.clone(), outcome.output_path.clone()));
+                                }
+                                item.done = true;
+                                item.failed = false;
+                                if let Some(taken) = outcome
+                                    .output_path
+                                    .parent()
+                                    .and_then(|dir| self.media.dir_entries_cache.get_mut(dir))
+                                {
+                                    taken.insert(engine::key(&outcome.output_path));
+                                }
+                                item.output_path = Some(outcome.output_path);
+                                item.output_size_bytes = Some(outcome.output_size_bytes);
+                                item.original_trashed = outcome.original_trashed;
+                                item.status = outcome
+                                    .trash_warning
+                                    .or(outcome.note)
+                                    .unwrap_or_else(|| "Done".into());
+                            }
+                            Err(MediaError::Canceled) => {
+                                item.status = "Canceled".into();
+                            }
+                            Err(MediaError::Failed(e)) => {
+                                item.failed = true;
+                                item.status = e;
+                            }
+                        }
+                    }
+                    if let Some((old, new)) = replaced {
+                        self.file_replaced(HomeTool::Compress, &old, &new);
+                    }
+                }
+                MediaEvent::CompressBatchFinished => {
+                    self.end_meter(HomeTool::Compress);
+                    self.media.compress_running = false;
+                    self.media.compress_probing = false;
+                    self.media.compress_active_idx = None;
+                    self.media.rx = None;
+                    self.media.recompute_compress_plans();
+                    if self.media.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                        self.media.release_unfinished_items("Canceled");
+                    }
+                }
+                MediaEvent::TrimProbed(idx, res) => {
+                    if let Some(item) = self.media.trim_items.get_mut(idx) {
+                        match res {
+                            Ok(probe) => {
+                                if let Some(dur) =
+                                    probe.duration_secs.filter(|d| d.is_finite() && *d > 0.2)
+                                {
+                                    item.start_secs = 0.0;
+                                    item.end_secs = dur;
+                                }
+                                item.probe = Some(probe);
+                                item.probe_error = None;
+                                item.status = "Ready".into();
+                            }
+                            Err(e) => {
+                                item.probe_error = Some(e);
+                                item.status = "Error".into();
+                                item.failed = true;
+                            }
+                        }
+                    }
+                    if self.media.trim_selected == Some(idx) {
+                        self.media.sync_trim_inputs_for_selected();
+                    }
+                }
+                MediaEvent::TrimProgress(idx, frac, secs_left, status) => {
+                    self.media.trim_active_idx = Some(idx);
+                    show_step(&mut self.media.trim_items, idx, (frac, secs_left, status));
+                }
+                MediaEvent::TrimDone(idx, res) => {
+                    self.media.file_done();
+                    let mut replaced = None;
+                    if let Some(item) = self.media.trim_items.get_mut(idx) {
+                        item.progress = None;
+                        item.secs_left = None;
+                        match res {
+                            Ok(outcome) => {
+                                if outcome.original_trashed {
+                                    replaced =
+                                        Some((item.path.clone(), outcome.output_path.clone()));
+                                }
+                                item.done = true;
+                                item.failed = false;
+                                item.output_path = Some(outcome.output_path);
+                                item.output_duration_secs = outcome.duration_secs;
+                                item.original_trashed = outcome.original_trashed;
+                                item.status = outcome
+                                    .trash_warning
+                                    .or(outcome.note)
+                                    .unwrap_or_else(|| "Done".into());
+                            }
+                            Err(MediaError::Canceled) => {
+                                item.status = "Canceled".into();
+                            }
+                            Err(MediaError::Failed(e)) => {
+                                item.failed = true;
+                                item.status = e;
+                            }
+                        }
+                    }
+                    if let Some((old, new)) = replaced {
+                        self.file_replaced(HomeTool::TrimJoin, &old, &new);
+                    }
+                }
+                MediaEvent::JoinProgress(frac, _secs_left, _status) => {
+                    self.media.join_progress = frac;
+                }
+                MediaEvent::JoinDone(res) => {
+                    self.media.join_progress = None;
+                    match res {
+                        Ok(outcome) => {
+                            self.media.join_output = Some(outcome.output_path.clone());
+                            self.media.join_duration_secs = outcome.duration_secs;
+                            self.media.join_error = None;
+                            self.media.join_note = outcome.note;
+                            self.media.finished = Some(Finished {
+                                tool: HomeTool::TrimJoin,
+                                worked: 1,
+                                failed: 0,
+                                replaced: false,
+                                folder: Some(outcome.output_path),
+                            });
+                        }
+                        Err(MediaError::Canceled) => {
+                            self.media.join_error = Some("Canceled".into());
+                        }
+                        Err(MediaError::Failed(e)) => {
+                            self.media.join_error = Some(e);
+                        }
+                    }
+                }
+                MediaEvent::TrimBatchFinished => {
+                    self.end_meter(HomeTool::TrimJoin);
+                    self.media.trim_running = false;
+                    self.media.trim_probing = false;
+                    self.media.trim_active_idx = None;
+                    self.media.join_progress = None;
+                    self.media.rx = None;
+                    if self.media.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                        self.media.release_unfinished_items("Canceled");
+                    }
+                }
                 MediaEvent::DiagnoseProgress(idx, frac, secs_left, status) => {
                     self.media.diagnose_active_idx = Some(idx);
-                    if let Some(item) = self.media.diagnose_items.get_mut(idx) {
-                        item.progress = frac;
-                        item.secs_left = secs_left;
-                        item.status = status;
-                    }
+                    show_step(
+                        &mut self.media.diagnose_items,
+                        idx,
+                        (frac, secs_left, status),
+                    );
                 }
                 MediaEvent::DiagnoseScanned(idx, mode, res) => {
                     if let Some(item) = self.media.diagnose_items.get_mut(idx) {
@@ -2498,11 +3892,7 @@ impl App {
                 }
                 MediaEvent::TracksProgress(idx, frac, secs_left, status) => {
                     self.media.tracks_active_idx = Some(idx);
-                    if let Some(item) = self.media.tracks_items.get_mut(idx) {
-                        item.progress = frac;
-                        item.secs_left = secs_left;
-                        item.status = status;
-                    }
+                    show_step(&mut self.media.tracks_items, idx, (frac, secs_left, status));
                 }
                 MediaEvent::TracksDone(idx, res) => {
                     self.media.file_done();
@@ -2583,6 +3973,13 @@ impl App {
             self.media.remux_running = false;
             self.media.remux_probing = false;
             self.media.remux_active_idx = None;
+            self.media.compress_running = false;
+            self.media.compress_probing = false;
+            self.media.compress_active_idx = None;
+            self.media.trim_running = false;
+            self.media.trim_probing = false;
+            self.media.trim_active_idx = None;
+            self.media.join_progress = None;
             self.media.diagnose_running = false;
             self.media.diagnose_active_idx = None;
             self.media.recover_running = false;
@@ -2604,10 +4001,12 @@ impl App {
         {
             match tool {
                 HomeTool::Remux => self.check_waiting_remux(ctx),
+                HomeTool::Compress => self.check_waiting_compress(ctx),
+                HomeTool::TrimJoin => self.check_waiting_trim(ctx),
                 HomeTool::Diagnose => self.check_waiting_diagnose(ctx),
                 HomeTool::Tracks => self.check_waiting_tracks(ctx),
                 HomeTool::Recover => self.check_waiting_recover(ctx),
-                HomeTool::Rename => {}
+                HomeTool::Rename | HomeTool::Player => {}
             }
         }
         if !self.media.is_busy() {
@@ -2667,6 +4066,10 @@ mod tests {
                 width: Some(1280),
                 height: Some(720),
                 channels: None,
+                fps: Some((30, 1)),
+                pix_fmt: Some("yuv420p".into()),
+                sample_rate: None,
+                bit_rate: None,
                 is_attached_pic: false,
                 is_default: true,
                 is_forced: false,
@@ -2909,7 +4312,6 @@ mod tests {
         app.media.ffmpeg_paths = Some(install::FfmpegPaths {
             ffmpeg: "ffmpeg".into(),
             ffprobe: "ffprobe".into(),
-            source: install::FfmpegSource::SystemPath,
         });
         app.media.remux_selected = Some(0);
         app.media.recompute_remux_plans();
@@ -2992,7 +4394,7 @@ mod tests {
             ..RemuxItem::new(old, "Done".into())
         });
         app.media.files_added = 1;
-        app.media.files_seen = [1, 0, 0];
+        app.media.files_seen = [1, 0, 0, 0];
         for tool in [HomeTool::Diagnose, HomeTool::Remux, HomeTool::Tracks] {
             app.home_tool = tool;
             app.poll_media(&ctx);
@@ -3273,10 +4675,9 @@ mod tests {
         assert_ne!(app.media.tracks_items[0].status, "Canceled");
         assert_ne!(app.media.diagnose_items[0].status, "Canceled");
 
-        let (id, tx, _) = app.media.spawn_job_channel();
+        let job = app.media.start_job(&ctx);
         app.media.ffmpeg_downloading = true;
-        tx.send((id, MediaEvent::FfmpegDownloaded(Ok(paths))))
-            .unwrap();
+        job.send(MediaEvent::FfmpegDownloaded(Ok(paths)));
         settle(&mut app, &ctx);
         assert!(app.media.remux_items[0].probe.is_some());
         assert!(app.media.tracks_items[0].probe.is_some());
@@ -3292,12 +4693,12 @@ mod tests {
         std::fs::write(&video, b"not really a video").unwrap();
         app.load_files_for_diagnose(vec![video.clone()], &ctx);
         settle(&mut app, &ctx);
-        let (id, tx, _) = app.media.spawn_job_channel();
+        let job = app.media.start_job(&ctx);
         app.media.diagnose_running = true;
         app.media.diagnose_items[0].fixing = true;
         app.media.diagnose_items[0].progress = Some(0.4);
         app.cancel_media_job();
-        tx.send((id, MediaEvent::DiagnoseBatchFinished)).unwrap();
+        job.send(MediaEvent::DiagnoseBatchFinished);
         settle(&mut app, &ctx);
         let item = &app.media.diagnose_items[0];
         assert!(!item.fixing && item.progress.is_none());

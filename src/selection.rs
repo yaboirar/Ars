@@ -76,8 +76,7 @@ pub fn supported(path: &Path) -> bool {
 #[cfg(windows)]
 pub fn directory() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
+        .map_or_else(std::env::temp_dir, PathBuf::from)
         .join("Ars")
         .join("Selections")
 }

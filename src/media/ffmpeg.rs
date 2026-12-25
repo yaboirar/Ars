@@ -1,11 +1,12 @@
 use super::compat;
-use super::fs_safe;
+use super::fs_safe::{self, TempFileGuard};
 use super::install::FfmpegPaths;
 use super::process::{ProcessError, run_command_cancelable, run_command_cancelable_ex};
+use super::sandbox::{self, RunError};
 use super::{
-    FixOutcome, FixRequest, IssueSeverity, JobProgress, MediaBackend, MediaError, MediaProbe,
-    RemuxOutcome, RemuxPlan, RemuxRequest, ScanIssue, ScanMode, ScanReport, StreamAction,
-    StreamInfo, StreamKind, TargetContainer, ThumbnailImage, format_duration,
+    FixRequest, IssueSeverity, JobProgress, MediaBackend, MediaError, MediaProbe, RemuxPlan,
+    RemuxRequest, SavedFile, ScanIssue, ScanMode, ScanReport, StreamAction, StreamInfo, StreamKind,
+    TargetContainer, ThumbnailImage, format_duration,
 };
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -20,10 +21,8 @@ pub(super) const FFMPEG_PROTOCOL_WHITELIST: &str = "file,pipe";
 pub(super) const FFMPEG_INPUT_FORMAT_WHITELIST: &str = "matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,avi,flv,asf,mpeg,mpegts,mpegvideo,vob,ogg,mxf,rm,ivf,dv,srt,ass,webvtt,subrip,sup,h264,hevc,aac,mp3,flac,opus,wav";
 
 pub(super) fn push_input_whitelists(args: &mut Vec<OsString>) {
-    args.push(OsString::from("-protocol_whitelist"));
-    args.push(OsString::from(FFMPEG_PROTOCOL_WHITELIST));
-    args.push(OsString::from("-format_whitelist"));
-    args.push(OsString::from(FFMPEG_INPUT_FORMAT_WHITELIST));
+    push(args, &["-protocol_whitelist", FFMPEG_PROTOCOL_WHITELIST]);
+    push(args, &["-format_whitelist", FFMPEG_INPUT_FORMAT_WHITELIST]);
 }
 
 pub(super) struct ExpectedOutput {
@@ -47,20 +46,16 @@ PTS-DTS+PREV_OUTDTS+max(PREV_OUTDURATION,1)))'";
 
 /// Track selection and codec options shared by Change Format and Fix.
 fn push_plan_args(args: &mut Vec<OsString>, plan: &RemuxPlan, even_timing: bool) {
-    args.push(OsString::from("-map"));
-    args.push(OsString::from("0"));
+    push(args, &["-map", "0"]);
     for (stream, action) in &plan.stream_actions {
         if *action == StreamAction::Drop {
-            args.push(OsString::from("-map"));
-            args.push(OsString::from(format!("-0:{}?", stream.index)));
+            push(args, &["-map", &format!("-0:{}?", stream.index)]);
         }
     }
-    args.push(OsString::from("-c"));
-    args.push(OsString::from("copy"));
+    push(args, &["-c", "copy"]);
     if even_timing {
         for tracks in ["-bsf:v", "-bsf:a"] {
-            args.push(OsString::from(tracks));
-            args.push(OsString::from(EVEN_TIMING));
+            push(args, &[tracks, EVEN_TIMING]);
         }
     }
 
@@ -76,7 +71,7 @@ fn push_plan_args(args: &mut Vec<OsString>, plan: &RemuxPlan, even_timing: bool)
             StreamKind::Video => {
                 // MKV and MP4 store H.264 in a form AVI cannot read back.
                 if plan.target == TargetContainer::Avi && codec == "h264" {
-                    args.push(OsString::from(format!("-bsf:v:{video}")));
+                    push(args, &[&format!("-bsf:v:{video}")]);
                     // This replaces the option above for this track, so it has to do both.
                     args.push(OsString::from(if even_timing {
                         format!("h264_mp4toannexb,{EVEN_TIMING}")
@@ -91,8 +86,7 @@ fn push_plan_args(args: &mut Vec<OsString>, plan: &RemuxPlan, even_timing: bool)
             }
             StreamKind::Subtitle => {
                 if let StreamAction::ConvertSubtitle(to) = action {
-                    args.push(OsString::from(format!("-c:s:{subtitles}")));
-                    args.push(OsString::from(*to));
+                    push(args, &[&format!("-c:s:{subtitles}"), to]);
                 }
                 subtitles += 1;
             }
@@ -100,14 +94,12 @@ fn push_plan_args(args: &mut Vec<OsString>, plan: &RemuxPlan, even_timing: bool)
         }
     }
     if compat::is_mp4_family(plan.target) {
-        args.push(OsString::from("-movflags"));
-        args.push(OsString::from("+faststart"));
+        push(args, &["-movflags", "+faststart"]);
         if needs_strict {
-            args.push(OsString::from("-strict"));
-            args.push(OsString::from("-2"));
+            push(args, &["-strict", "-2"]);
         }
     }
-    args.push(OsString::from("-f"));
+    push(args, &["-f"]);
     args.push(OsString::from(plan.target.ffmpeg_muxer()));
 }
 
@@ -246,9 +238,43 @@ struct RawStream {
     #[serde(default)]
     channels: Option<u32>,
     #[serde(default)]
+    avg_frame_rate: Option<String>,
+    #[serde(default)]
+    r_frame_rate: Option<String>,
+    #[serde(default)]
+    pix_fmt: Option<String>,
+    #[serde(default)]
+    sample_rate: Option<String>,
+    #[serde(default)]
+    bit_rate: Option<String>,
+    #[serde(default)]
     disposition: Option<RawDisposition>,
     #[serde(default)]
     tags: HashMap<String, String>,
+}
+
+fn parse_fps(raw: Option<&str>) -> Option<(u32, u32)> {
+    let text = raw?.trim();
+    let (n, d) = text.split_once('/')?;
+    let n: u64 = n.trim().parse().ok()?;
+    let d: u64 = d.trim().parse().ok()?;
+    if n == 0 || d == 0 {
+        return None;
+    }
+    let val = n as f64 / d as f64;
+    if !(val.is_finite() && (1.0..=240.0).contains(&val)) {
+        return None;
+    }
+    let mut a = n;
+    let mut b = d;
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    let g = a.max(1);
+    let (rn, rd) = (n / g, d / g);
+    Some((u32::try_from(rn).ok()?, u32::try_from(rd).ok()?))
 }
 
 fn tag_ci(tags: &HashMap<String, String>, key: &str) -> Option<String> {
@@ -483,43 +509,41 @@ impl FfmpegBackend {
         path: &Path,
         cancel: &AtomicBool,
     ) -> Result<MediaProbe, MediaError> {
-        let mut args = vec![
-            OsString::from("-v"),
-            OsString::from("error"),
-            OsString::from("-print_format"),
-            OsString::from("json"),
-            OsString::from("-show_format"),
-            OsString::from("-show_streams"),
-        ];
-        push_input_whitelists(&mut args);
-        args.push(OsString::from("-i"));
-        args.push(ffmpeg_file_arg(path));
-        let out = run_command_cancelable_ex(
-            &self.paths.ffprobe,
-            &args,
-            cancel,
-            Some(Duration::from_secs(30)),
-            None,
-            None,
-        )
-        .map_err(|e| match e {
-            ProcessError::Io(m) if m == super::process::TIMED_OUT => {
-                MediaError::Failed("This file took too long to open.".into())
-            }
-            e => map_proc_err(e),
+        let mut args = Vec::new();
+        push(
+            &mut args,
+            &[
+                "-v",
+                "error",
+                "-print_format",
+                "json",
+                "-show_format",
+                "-show_streams",
+            ],
+        );
+        push_input(&mut args, &[], "", path);
+        // It only has to read, so that is all it may do.
+        let mut cmd = std::process::Command::new(&self.paths.ffprobe);
+        cmd.args(&args).stdin(std::process::Stdio::null());
+        let limit = Duration::from_secs(30);
+        let out = sandbox::run_reader(&mut cmd, 16 * 1024 * 1024, limit, cancel);
+        let out = out.map_err(|e| match e {
+            RunError::Canceled => MediaError::Canceled,
+            RunError::TimedOut => MediaError::Failed("This file took too long to open.".into()),
+            RunError::TooLong => MediaError::Failed(super::CANNOT_OPEN.into()),
+            RunError::Io(e) => map_proc_err(ProcessError::Io(e.to_string())),
         })?;
         if !out.success {
             return Err(MediaError::Failed(
                 cannot_open_message(&out.stderr).to_owned(),
             ));
         }
-        let json = out.stdout_lines.join("\n");
+        let json = String::from_utf8_lossy(&out.stdout);
         let raw: RawProbe = serde_json::from_str(&json)
             .map_err(|e| MediaError::Failed(format!("Invalid ffprobe output: {e}")))?;
 
-        let disk_size = std::fs::symlink_metadata(crate::engine::extended_path(path))
-            .map(|m| m.len())
-            .unwrap_or(0);
+        let disk_size =
+            std::fs::symlink_metadata(crate::engine::extended_path(path)).map_or(0, |m| m.len());
         let format = raw.format;
         let streams = raw
             .streams
@@ -550,6 +574,19 @@ impl FfmpegBackend {
                     width: s.width,
                     height: s.height,
                     channels: s.channels,
+                    fps: (kind == StreamKind::Video)
+                        .then(|| {
+                            parse_fps(s.avg_frame_rate.as_deref())
+                                .or_else(|| parse_fps(s.r_frame_rate.as_deref()))
+                        })
+                        .flatten(),
+                    pix_fmt: s.pix_fmt.filter(|f| !f.is_empty()),
+                    sample_rate: s.sample_rate.as_deref().and_then(|v| v.trim().parse().ok()),
+                    bit_rate: s
+                        .bit_rate
+                        .as_deref()
+                        .and_then(|v| v.trim().parse::<u64>().ok())
+                        .filter(|&b| b > 0),
                     is_attached_pic: disp.as_ref().is_some_and(|d| d.attached_pic != 0),
                     is_default: disp.as_ref().is_some_and(|d| d.default != 0),
                     is_forced: disp.as_ref().is_some_and(|d| d.forced != 0),
@@ -588,10 +625,6 @@ impl FfmpegBackend {
 }
 
 impl MediaBackend for FfmpegBackend {
-    fn name(&self) -> &'static str {
-        "FFmpeg"
-    }
-
     fn probe(&self, path: &Path) -> Result<MediaProbe, MediaError> {
         let cancel = AtomicBool::new(false);
         self.probe_with_cancel(path, &cancel)
@@ -602,44 +635,24 @@ impl MediaBackend for FfmpegBackend {
         req: &RemuxRequest,
         cancel: &AtomicBool,
         on_progress: &mut dyn FnMut(JobProgress),
-    ) -> Result<RemuxOutcome, MediaError> {
+    ) -> Result<SavedFile, MediaError> {
         if req.plan.blocked {
             return Err(MediaError::Failed(
                 "This video cannot be stored in the chosen format.".into(),
             ));
         }
-        let parent = req
-            .source
-            .parent()
-            .ok_or_else(|| MediaError::Failed("Invalid source path.".into()))?;
-        let source_size = std::fs::symlink_metadata(crate::engine::extended_path(&req.source))
-            .map_err(|e| MediaError::Failed(e.to_string()))?
-            .len();
+        let (parent, source_size) = fs_safe::folder_and_size(&req.source)?;
         fs_safe::check_free_space(parent, fs_safe::required_space_for(source_size))
             .map_err(MediaError::Failed)?;
 
-        let temp = fs_safe::create_sibling_temp_path(parent, req.plan.target.ext())
-            .map_err(MediaError::Failed)?;
+        let temp = TempFileGuard::new(parent, req.plan.target.ext())?;
 
-        let mut args = vec![
-            OsString::from("-nostdin"),
-            OsString::from("-y"),
-            OsString::from("-xerror"),
-            OsString::from("-v"),
-            OsString::from("error"),
-            OsString::from("-progress"),
-            OsString::from("pipe:1"),
-            OsString::from("-stats_period"),
-            OsString::from("0.2"),
-            // AVI, MPG and VOB leave out some timestamps that MKV insists on.
-            OsString::from("-fflags"),
-            OsString::from("+genpts"),
-        ];
-        push_input_whitelists(&mut args);
-        args.push(OsString::from("-i"));
-        args.push(ffmpeg_file_arg(&req.source));
+        let mut args = base_args();
+        // AVI, MPG and VOB leave out some timestamps that MKV insists on.
+        push(&mut args, &["-xerror", "-fflags", "+genpts"]);
+        push_input(&mut args, &[], "", &req.source);
         push_plan_args(&mut args, &req.plan, false);
-        args.push(ffmpeg_file_arg(&temp));
+        args.push(ffmpeg_file_arg(&temp.0));
 
         on_progress(JobProgress {
             fraction: Some(0.0),
@@ -655,16 +668,9 @@ impl MediaBackend for FfmpegBackend {
             }
         };
 
-        let proc_res = run_command_cancelable(&self.paths.ffmpeg, &args, cancel, Some(&mut cb));
-        let out = match proc_res {
-            Ok(out) => out,
-            Err(e) => {
-                let _ = std::fs::remove_file(crate::engine::extended_path(&temp));
-                return Err(map_proc_err(e));
-            }
-        };
+        let out = run_command_cancelable(&self.paths.ffmpeg, &args, cancel, Some(&mut cb))
+            .map_err(map_proc_err)?;
         if !out.success {
-            let _ = std::fs::remove_file(crate::engine::extended_path(&temp));
             return Err(job_failed(&out.stderr));
         }
 
@@ -676,37 +682,18 @@ impl MediaBackend for FfmpegBackend {
 
         let expected_out = expected_output(&req.plan, expected);
         if cancel.load(Ordering::Relaxed) {
-            let _ = std::fs::remove_file(crate::engine::extended_path(&temp));
             return Err(MediaError::Canceled);
         }
-        let mut out_size = 0u64;
-        let (output_path, original_trashed, trash_warning) =
-            fs_safe::finalize_media_output_cancelable(
-                &temp,
-                &req.source,
-                &req.plan.output_path,
-                req.replace_original,
-                cancel,
-                |p| {
-                    let probed = self.verify_output(p, &expected_out, cancel)?;
-                    out_size = probed.size_bytes;
-                    Ok(())
-                },
-            )
-            .map_err(|e| {
-                if e == "Canceled." {
-                    MediaError::Canceled
-                } else {
-                    MediaError::Failed(e)
-                }
-            })?;
+        let saved = fs_safe::place(
+            &temp.0,
+            &req.source,
+            &req.plan.output_path,
+            req.replace_original,
+            cancel,
+            |p| self.verify_output(p, &expected_out, cancel).map(|_| ()),
+        )?;
 
-        Ok(RemuxOutcome {
-            output_path,
-            output_size_bytes: out_size,
-            original_trashed,
-            trash_warning,
-        })
+        Ok(saved)
     }
 
     fn scan(
@@ -729,7 +716,6 @@ impl MediaBackend for FfmpegBackend {
                 severity: IssueSeverity::Error,
                 message: "No video or sound was found inside this file. It is empty or too broken to play.".into(),
                 fixable: false,
-                timestamp_secs: None,
             });
         }
         if probe.duration_secs.is_none_or(|d| d <= 0.0) {
@@ -738,7 +724,6 @@ impl MediaBackend for FfmpegBackend {
                 message: "This video doesn't show its total time. Fix brings the time bar back."
                     .into(),
                 fixable: true,
-                timestamp_secs: None,
             });
         }
         if probe.mp4_faststart == Some(false) {
@@ -750,7 +735,6 @@ impl MediaBackend for FfmpegBackend {
                     "This video starts slowly when watched online. Fix makes it start right away."
                         .into(),
                 fixable: true,
-                timestamp_secs: None,
             });
         }
         // TS and MPG count from any time they like, also in healthy files.
@@ -762,7 +746,6 @@ impl MediaBackend for FfmpegBackend {
                 severity: IssueSeverity::Warning,
                 message: "This video starts with a blank moment. Fix removes it.".into(),
                 fixable: true,
-                timestamp_secs: Some(st),
             });
         }
         if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
@@ -772,7 +755,6 @@ impl MediaBackend for FfmpegBackend {
                     severity: IssueSeverity::Warning,
                     message: format!("This file ends in .{ext_l}, but the video inside is a different type. Fix saves it properly."),
                     fixable: true,
-                    timestamp_secs: None,
                 });
             }
         }
@@ -791,33 +773,30 @@ impl MediaBackend for FfmpegBackend {
                 message: "Some older TVs or built-in players may play this video with no sound."
                     .into(),
                 fixable: false,
-                timestamp_secs: None,
             });
         }
 
         let mut decode_error_count = 0usize;
 
         if mode == ScanMode::Deep {
-            let mut args = vec![
-                OsString::from("-nostdin"),
-                OsString::from("-v"),
-                OsString::from("error"),
-                OsString::from("-progress"),
-                OsString::from("pipe:1"),
-                OsString::from("-stats_period"),
-                OsString::from("0.25"),
-            ];
-            push_input_whitelists(&mut args);
-            args.push(OsString::from("-i"));
-            args.push(ffmpeg_file_arg(path));
+            let mut args = Vec::new();
+            push(
+                &mut args,
+                &[
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-progress",
+                    "pipe:1",
+                    "-stats_period",
+                    "0.25",
+                ],
+            );
+            push_input(&mut args, &[], "", path);
             // FFmpeg counts in whole frames otherwise, and then reports every healthy video whose
             // frames are not evenly spaced, such as one from a phone. Sound has no such problem,
             // and its shortest frames do not fit the times MKV can store.
-            args.push(OsString::from("-enc_time_base:v"));
-            args.push(OsString::from("demux"));
-            args.push(OsString::from("-f"));
-            args.push(OsString::from("null"));
-            args.push(OsString::from("-"));
+            push(&mut args, &["-enc_time_base:v", "demux", "-f", "null", "-"]);
             let expected = probe.duration_secs;
             let mut reader = ProgressReader::new("Deep scanning", expected);
             let mut cb = |line: &str| {
@@ -857,7 +836,6 @@ impl MediaBackend for FfmpegBackend {
                     message: "Found playback glitches that make the video freeze or jump. Fix can clean them up."
                         .into(),
                     fixable: true,
-                    timestamp_secs: None,
                 });
             }
             if broken_spots {
@@ -867,7 +845,6 @@ impl MediaBackend for FfmpegBackend {
                         "Found broken spots that cannot be saved. Those moments may look glitchy."
                             .into(),
                     fixable: false,
-                    timestamp_secs: None,
                 });
             }
             if !out.success && decode_error_count == 0 {
@@ -875,7 +852,6 @@ impl MediaBackend for FfmpegBackend {
                     severity: IssueSeverity::Error,
                     message: "The deep scan could not read the whole video.".into(),
                     fixable: false,
-                    timestamp_secs: None,
                 });
             }
         }
@@ -884,7 +860,6 @@ impl MediaBackend for FfmpegBackend {
             mode,
             probe,
             issues,
-            decode_error_count,
         })
     }
 
@@ -893,7 +868,7 @@ impl MediaBackend for FfmpegBackend {
         req: &FixRequest,
         cancel: &AtomicBool,
         on_progress: &mut dyn FnMut(JobProgress),
-    ) -> Result<FixOutcome, MediaError> {
+    ) -> Result<SavedFile, MediaError> {
         let probe = self.probe_with_cancel(&req.source, cancel)?;
         let known = req
             .source
@@ -910,13 +885,7 @@ impl MediaBackend for FfmpegBackend {
         if plan.blocked {
             return Err(MediaError::Failed("This video cannot be fixed.".into()));
         }
-        let parent = req
-            .source
-            .parent()
-            .ok_or_else(|| MediaError::Failed("Invalid source path.".into()))?;
-        let source_size = std::fs::symlink_metadata(crate::engine::extended_path(&req.source))
-            .map_err(|e| MediaError::Failed(e.to_string()))?
-            .len();
+        let (parent, source_size) = fs_safe::folder_and_size(&req.source)?;
         fs_safe::check_free_space(parent, fs_safe::required_space_for(source_size))
             .map_err(MediaError::Failed)?;
 
@@ -928,28 +897,16 @@ impl MediaBackend for FfmpegBackend {
             fs_safe::non_colliding_output_path(&req.source, target.ext(), "fixed")
                 .map_err(MediaError::Failed)?
         };
-        let temp =
-            fs_safe::create_sibling_temp_path(parent, target.ext()).map_err(MediaError::Failed)?;
+        let temp = TempFileGuard::new(parent, target.ext())?;
 
-        let mut args = vec![
-            OsString::from("-nostdin"),
-            OsString::from("-y"),
-            OsString::from("-v"),
-            OsString::from("error"),
-            OsString::from("-progress"),
-            OsString::from("pipe:1"),
-            OsString::from("-stats_period"),
-            OsString::from("0.2"),
-            OsString::from("-fflags"),
-            OsString::from("+genpts"),
-            OsString::from("-err_detect"),
-            OsString::from("ignore_err"),
-        ];
-        push_input_whitelists(&mut args);
-        args.push(OsString::from("-i"));
-        args.push(ffmpeg_file_arg(&req.source));
+        let mut args = base_args();
+        push(
+            &mut args,
+            &["-fflags", "+genpts", "-err_detect", "ignore_err"],
+        );
+        push_input(&mut args, &[], "", &req.source);
         push_plan_args(&mut args, &plan, true);
-        args.push(ffmpeg_file_arg(&temp));
+        args.push(ffmpeg_file_arg(&temp.0));
 
         let expected = req.expected_duration_secs.or(probe.duration_secs);
         let mut reader = ProgressReader::new("Fixing", expected).or_by_size(source_size);
@@ -959,19 +916,12 @@ impl MediaBackend for FfmpegBackend {
             }
         };
 
-        let out = match run_command_cancelable(&self.paths.ffmpeg, &args, cancel, Some(&mut cb)) {
-            Ok(out) => out,
-            Err(e) => {
-                let _ = std::fs::remove_file(crate::engine::extended_path(&temp));
-                return Err(map_proc_err(e));
-            }
-        };
+        let out = run_command_cancelable(&self.paths.ffmpeg, &args, cancel, Some(&mut cb))
+            .map_err(map_proc_err)?;
         if !out.success || has_fatal_read_error(&out.stderr) {
-            let _ = std::fs::remove_file(crate::engine::extended_path(&temp));
             return Err(job_failed(&out.stderr));
         }
         if cancel.load(Ordering::Relaxed) {
-            let _ = std::fs::remove_file(crate::engine::extended_path(&temp));
             return Err(MediaError::Canceled);
         }
 
@@ -987,35 +937,58 @@ impl MediaBackend for FfmpegBackend {
             ..expected_output(&plan, expected)
         };
 
-        let mut out_size = 0u64;
-        let (output_path, original_trashed, trash_warning) =
-            fs_safe::finalize_media_output_cancelable(
-                &temp,
-                &req.source,
-                &final_target,
-                req.replace_original,
-                cancel,
-                |p| {
-                    let probed = self.verify_output(p, &expected_out, cancel)?;
-                    out_size = probed.size_bytes;
-                    Ok(())
-                },
-            )
-            .map_err(|e| {
-                if e == "Canceled." {
-                    MediaError::Canceled
-                } else {
-                    MediaError::Failed(e)
-                }
-            })?;
+        let saved = fs_safe::place(
+            &temp.0,
+            &req.source,
+            &final_target,
+            req.replace_original,
+            cancel,
+            |p| self.verify_output(p, &expected_out, cancel).map(|_| ()),
+        )?;
 
-        Ok(FixOutcome {
-            output_path,
-            output_size_bytes: out_size,
-            original_trashed,
-            trash_warning,
-        })
+        Ok(saved)
     }
+}
+
+pub(super) fn push(args: &mut Vec<OsString>, items: &[&str]) {
+    args.extend(items.iter().map(OsString::from));
+}
+
+pub(super) fn base_args() -> Vec<OsString> {
+    let mut args = Vec::new();
+    push(
+        &mut args,
+        &[
+            "-nostdin",
+            "-y",
+            "-v",
+            "error",
+            "-progress",
+            "pipe:1",
+            "-stats_period",
+            "0.2",
+        ],
+    );
+    args
+}
+
+/// Adds one input. FFmpeg applies the lists of allowed formats to the next input only.
+pub(super) fn push_input(
+    args: &mut Vec<OsString>,
+    options: &[&str],
+    also_allow: &str,
+    path: &Path,
+) {
+    let formats = if also_allow.is_empty() {
+        FFMPEG_INPUT_FORMAT_WHITELIST.to_owned()
+    } else {
+        format!("{also_allow},{FFMPEG_INPUT_FORMAT_WHITELIST}")
+    };
+    push(args, &["-protocol_whitelist", FFMPEG_PROTOCOL_WHITELIST]);
+    push(args, &["-format_whitelist", &formats]);
+    push(args, options);
+    push(args, &["-i"]);
+    args.push(ffmpeg_file_arg(path));
 }
 
 pub fn mean_luma(img: &ThumbnailImage) -> f32 {
@@ -1032,8 +1005,12 @@ pub fn mean_luma(img: &ThumbnailImage) -> f32 {
     }
 }
 
-fn decode_ppm(bytes: &[u8]) -> Option<ThumbnailImage> {
-    if !bytes.starts_with(b"P6") || !bytes.get(2).is_some_and(|b| b.is_ascii_whitespace()) {
+pub(super) fn decode_ppm(bytes: &[u8]) -> Option<ThumbnailImage> {
+    decode_ppm_prefix(bytes).map(|(img, _)| img)
+}
+
+pub(super) fn decode_ppm_prefix(bytes: &[u8]) -> Option<(ThumbnailImage, usize)> {
+    if !bytes.starts_with(b"P6") || !bytes.get(2).is_some_and(u8::is_ascii_whitespace) {
         return None;
     }
     let mut pos = 2usize;
@@ -1077,7 +1054,7 @@ fn decode_ppm(bytes: &[u8]) -> Option<ThumbnailImage> {
     {
         return None;
     }
-    if !bytes.get(pos).is_some_and(|b| b.is_ascii_whitespace()) {
+    if !bytes.get(pos).is_some_and(u8::is_ascii_whitespace) {
         return None;
     }
     pos += 1;
@@ -1097,11 +1074,14 @@ fn decode_ppm(bytes: &[u8]) -> Option<ThumbnailImage> {
             rgba.extend_from_slice(&[px[0], px[2], px[4], 255]);
         }
     }
-    Some(ThumbnailImage {
-        width: width as u32,
-        height: height as u32,
-        rgba,
-    })
+    Some((
+        ThumbnailImage {
+            width: width as u32,
+            height: height as u32,
+            rgba,
+        },
+        pos + rgb_len,
+    ))
 }
 
 fn is_cloud_placeholder(path: &Path) -> bool {
@@ -1138,8 +1118,7 @@ impl FfmpegBackend {
         let duration = duration_secs.filter(|d| d.is_finite() && *d > 0.0);
         let seek = duration
             .filter(|d| *d > 2.0)
-            .map(|d| (d * 0.1).clamp(1.0, 180.0))
-            .unwrap_or(5.0);
+            .map_or(5.0, |d| (d * 0.1).clamp(1.0, 180.0));
         let first = run_ffmpeg_thumb(&self.paths.ffmpeg, path, seek, 160)
             .and_then(|b| decode_ppm(&b))
             .or_else(|| {
@@ -1156,8 +1135,7 @@ impl FfmpegBackend {
         if best_luma < 20.0 {
             let retry_ts = duration
                 .filter(|d| *d > 1.0)
-                .map(|d| (d * 0.35).clamp(1.0, (d - 0.1).max(1.0)))
-                .unwrap_or(20.0);
+                .map_or(20.0, |d| (d * 0.35).clamp(1.0, (d - 0.1).max(1.0)));
             if (retry_ts - seek).abs() > 0.25
                 && let Some(img) = run_ffmpeg_thumb(&self.paths.ffmpeg, path, retry_ts, 160)
                     .and_then(|b| decode_ppm(&b))
@@ -1194,21 +1172,18 @@ impl FfmpegBackend {
         };
 
         let ffmpeg = &self.paths.ffmpeg;
-        let mut slots: Vec<Option<ThumbnailImage>> = std::thread::scope(|s| {
-            let handles: Vec<_> = timestamps
-                .into_iter()
-                .map(|ts| {
-                    s.spawn(move || {
-                        run_ffmpeg_thumb(ffmpeg, path, ts, 420).and_then(|b| decode_ppm(&b))
-                    })
+        let mut frames: Vec<ThumbnailImage> = std::thread::scope(|s| {
+            // All of them start before the first one is waited for.
+            let running = timestamps.map(|ts| {
+                s.spawn(move || {
+                    run_ffmpeg_thumb(ffmpeg, path, ts, 420).and_then(|b| decode_ppm(&b))
                 })
-                .collect();
-            handles
+            });
+            running
                 .into_iter()
-                .map(|h| h.join().ok().flatten())
+                .filter_map(|thumb| thumb.join().ok().flatten())
                 .collect()
         });
-        let mut frames: Vec<ThumbnailImage> = slots.drain(..).flatten().collect();
         if frames.is_empty()
             && let Some(img) =
                 run_ffmpeg_thumb(&self.paths.ffmpeg, path, 0.0, 420).and_then(|b| decode_ppm(&b))
@@ -1230,145 +1205,124 @@ impl FfmpegBackend {
                             .partial_cmp(&mean_luma(b))
                             .unwrap_or(std::cmp::Ordering::Equal)
                     })
-                    .map(|(i, _)| i)
-                    .unwrap_or(0)
+                    .map_or(0, |(i, _)| i)
             });
         (frames, best_idx)
     }
 }
 
-fn run_ffmpeg_thumb(ffmpeg: &Path, path: &Path, seek_secs: f64, scale_w: u32) -> Option<Vec<u8>> {
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
+pub(super) fn run_ffmpeg_thumb(
+    ffmpeg: &Path,
+    path: &Path,
+    seek_secs: f64,
+    scale_w: u32,
+) -> Option<Vec<u8>> {
+    run_ffmpeg_thumb_opts(ffmpeg, path, seek_secs, scale_w, true)
+}
 
-    let mut cmd = Command::new(ffmpeg);
-    cmd.arg("-nostdin")
-        .arg("-v")
-        .arg("error")
-        .arg("-protocol_whitelist")
-        .arg(FFMPEG_PROTOCOL_WHITELIST)
+pub(super) fn run_ffmpeg_thumb_opts(
+    ffmpeg: &Path,
+    path: &Path,
+    seek_secs: f64,
+    scale_w: u32,
+    fast_keyframe: bool,
+) -> Option<Vec<u8>> {
+    const MOST: usize = 2 * 1024 * 1024;
+    let mut cmd = std::process::Command::new(ffmpeg);
+    cmd.args(["-nostdin", "-v", "error"])
         .arg("-format_whitelist")
-        .arg(FFMPEG_INPUT_FORMAT_WHITELIST)
-        .arg("-noaccurate_seek")
-        .arg("-ss")
-        .arg(format!("{seek_secs:.2}"))
-        .arg("-i")
-        .arg(ffmpeg_file_arg(path))
-        .arg("-map")
-        .arg("0:v:0")
-        .arg("-an")
-        .arg("-sn")
-        .arg("-dn")
-        .arg("-threads")
-        .arg("1")
-        .arg("-frames:v")
-        .arg("1")
-        .arg("-vf")
+        .arg(FFMPEG_INPUT_FORMAT_WHITELIST);
+    if fast_keyframe {
+        cmd.args(["-skip_frame", "nokey", "-noaccurate_seek"]);
+    }
+    cmd.arg("-ss").arg(format!("{seek_secs:.3}"));
+    sandbox::add_input(&mut cmd, path).ok()?;
+    cmd.args(["-map", "0:v:0", "-an", "-sn", "-dn", "-threads", "1"])
+        .args(["-frames:v", "1", "-vf"])
         .arg(format!(
             "scale={scale_w}:-1:flags=fast_bilinear:force_original_aspect_ratio=decrease"
         ))
-        .arg("-pix_fmt")
-        .arg("rgb24")
-        .arg("-f")
-        .arg("image2pipe")
-        .arg("-vcodec")
-        .arg("ppm")
+        .args(["-pix_fmt", "rgb24", "-f", "image2pipe", "-vcodec", "ppm"])
+        .arg("pipe:1");
+    let never = AtomicBool::new(false);
+    let out = sandbox::run_reader(&mut cmd, MOST, Duration::from_secs(8), &never).ok()?;
+    (out.success && !out.stdout.is_empty()).then_some(out.stdout)
+}
+
+/// Streams `count` evenly spaced scaled PPM frames in a single FFmpeg pass for responsive
+/// timeline filmstrips on short/medium videos.
+pub(super) fn run_ffmpeg_timeline_pipe(
+    ffmpeg: &Path,
+    path: &Path,
+    duration_secs: f64,
+    count: usize,
+    scale_w: u32,
+    cancel: &AtomicBool,
+    mut on_frame: impl FnMut(usize, ThumbnailImage),
+) -> usize {
+    use std::process::Stdio;
+
+    let dur = duration_secs.max(0.2);
+    let mut cmd = std::process::Command::new(ffmpeg);
+    cmd.args(["-nostdin", "-v", "error"])
+        .arg("-format_whitelist")
+        .arg(FFMPEG_INPUT_FORMAT_WHITELIST);
+    if sandbox::add_input(&mut cmd, path).is_err() {
+        return 0;
+    }
+    cmd.args(["-map", "0:v:0", "-an", "-sn", "-dn", "-threads", "2", "-vf"])
+        .arg(format!(
+            "fps={count}/{dur:.4}:start_time=0,scale={scale_w}:-1:flags=fast_bilinear:force_original_aspect_ratio=decrease"
+        ))
+        .arg("-frames:v")
+        .arg(count.to_string())
+        .args(["-pix_fmt", "rgb24", "-f", "image2pipe", "-vcodec", "ppm"])
         .arg("pipe:1")
-        .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::process::CommandExt;
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-                Ok(())
-            });
-        }
-    }
-
-    let mut child = cmd.spawn().ok()?;
-    #[cfg(windows)]
-    let job = super::process::JobGuard::create();
-    #[cfg(windows)]
-    if let Some(j) = &job {
-        j.assign(&child);
-    }
-    let stdout = child.stdout.take()?;
-    let stderr = child.stderr.take()?;
-
-    let out_handle = std::thread::spawn(move || {
-        let mut r = stdout;
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 8192];
-        let mut overflow = false;
-        const MAX_STDOUT: usize = 2 * 1024 * 1024;
-        loop {
-            match r.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if !overflow {
-                        if buf.len() + n <= MAX_STDOUT {
-                            buf.extend_from_slice(&chunk[..n]);
-                        } else {
-                            overflow = true;
-                        }
-                    }
-                }
-            }
-        }
-        if overflow { None } else { Some(buf) }
-    });
-    let err_handle = std::thread::spawn(move || {
-        let mut r = stderr;
-        let mut chunk = [0u8; 4096];
-        let mut kept = 0usize;
-        const MAX_STDERR: usize = 64 * 1024;
-        loop {
-            match r.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => kept = (kept + n).min(MAX_STDERR),
-            }
-        }
-    });
-
-    let deadline = Instant::now() + Duration::from_secs(8);
-    let ok = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status.success(),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    #[cfg(windows)]
-                    if let Some(j) = &job {
-                        j.terminate();
-                    }
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break false;
-                }
-                std::thread::sleep(Duration::from_millis(15));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break false;
-            }
-        }
+        .stderr(Stdio::null());
+    // It ends when this value goes away, whatever happens here.
+    let Ok(mut guarded) = sandbox::spawn_reader(&mut cmd) else {
+        return 0;
     };
-    let bytes = out_handle.join().ok().flatten();
-    let _ = err_handle.join();
-    if ok {
-        bytes.filter(|b| !b.is_empty())
-    } else {
-        None
+    let Some(mut stdout) = guarded.child.stdout.take() else {
+        return 0;
+    };
+
+    let mut buf = Vec::with_capacity(128 * 1024);
+    let mut chunk = [0u8; 16384];
+    let mut emitted = 0usize;
+    const MAX_BUF: usize = 4 * 1024 * 1024;
+    while emitted < count && !cancel.load(Ordering::Relaxed) {
+        while let Some((img, used)) = decode_ppm_prefix(&buf) {
+            buf.drain(..used);
+            on_frame(emitted, img);
+            emitted += 1;
+            if emitted >= count {
+                break;
+            }
+        }
+        if emitted >= count {
+            break;
+        }
+        match stdout.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if buf.len() + n > MAX_BUF {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+        }
     }
+    while emitted < count
+        && !cancel.load(Ordering::Relaxed)
+        && let Some((img, used)) = decode_ppm_prefix(&buf)
+    {
+        buf.drain(..used);
+        on_frame(emitted, img);
+        emitted += 1;
+    }
+    emitted
 }
 
 #[cfg(test)]
@@ -1527,7 +1481,7 @@ mod tests {
         let deep = backend
             .scan(&outcome.output_path, ScanMode::Deep, &cancel, &mut |_| {})
             .unwrap();
-        assert_eq!(deep.decode_error_count, 0);
+        assert!(!deep.has_errors());
 
         // 3. Long path (>260 chars on Windows) probe + remux.
         #[cfg(windows)]
@@ -1682,6 +1636,10 @@ mod tests {
                     is_attached_pic: false,
                     is_default: true,
                     is_forced: false,
+                    fps: Some((30, 1)),
+                    pix_fmt: Some("yuv420p".into()),
+                    sample_rate: None,
+                    bit_rate: None,
                 },
                 StreamInfo {
                     index: 1,
@@ -1692,6 +1650,10 @@ mod tests {
                     width: None,
                     height: None,
                     channels: Some(2),
+                    fps: None,
+                    pix_fmt: None,
+                    sample_rate: Some(48_000),
+                    bit_rate: Some(128_000),
                     is_attached_pic: false,
                     is_default: true,
                     is_forced: false,
@@ -1723,7 +1685,7 @@ mod tests {
             size_bytes: base.size_bytes,
             start_time_secs: base.start_time_secs,
             mp4_faststart: base.mp4_faststart,
-            streams: base.streams.clone(),
+            streams: base.streams,
         };
         assert!(
             FfmpegBackend::check_probe_against_expected(&truncated, 1_000_000, &ok_exp).is_err()

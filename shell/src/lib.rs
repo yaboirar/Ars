@@ -225,7 +225,7 @@ fn command_state(items: Option<&IShellItemArray>, ok_to_be_slow: BOOL) -> Result
             array
                 .GetItemAt(0)
                 .and_then(|item| item.GetDisplayName(SIGDN_FILESYSPATH))
-                .map(|name| {
+                .is_ok_and(|name| {
                     if name.0.is_null() {
                         return false;
                     }
@@ -233,7 +233,6 @@ fn command_state(items: Option<&IShellItemArray>, ok_to_be_slow: BOOL) -> Result
                     CoTaskMemFree(Some(name.0.cast()));
                     selection::supported(&path) && path.is_absolute()
                 })
-                .unwrap_or(false)
         };
         if !first_ok {
             return Ok(ECS_HIDDEN.0 as u32);

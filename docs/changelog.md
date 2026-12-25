@@ -10,6 +10,27 @@ Plain-English notes for every release.
 
 ---
 
+## 0.0.2 - 2026-12-26
+
+Ars can now play your videos, make them smaller, and cut them. Three new tools join the five from 0.0.1:
+
+- **Ars Player.** Watch nearly any video or music file in its own window, with subtitles, audio tracks, chapters, and speeds from 0.25x to 4x. Open one episode, and the rest of the folder is next in line. It goes on where you stopped.
+- **Compress.** Make a video smaller. Pick High, Medium, or Small, or type the size it should have, like 25 MB. You see the estimated size before you start.
+- **Trim & Join.** Keep a part of a video, cut a part out, or put several videos together. **Fast** keeps the original quality. **Exact** cuts exactly where you want.
+
+Good to know:
+
+- **Your originals are kept.** The new tools save a new file, just like the others.
+- **Light.** In our test on Windows, the player needed about 55 MB of memory for a 1080p video.
+- **On Windows,** right-click a video and choose **Open with** to play it in Ars Player. You can also make it your default player.
+
+Fixed:
+
+- Ars no longer hangs when a folder is on a network drive that isn't connected.
+- On Windows, a file that you open right after closing Ars no longer gets lost.
+
+The Windows downloads include FFmpeg with x264 and x265, so as a whole they are under the GPLv3. The source code of Ars stays under the MIT license.
+
 ## 0.0.1 - 2026-12-22
 
 The first release of **Ars**, an app for Windows and Linux that takes care of your video files. It has five tools in one window:

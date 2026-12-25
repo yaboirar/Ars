@@ -12,8 +12,8 @@
 
 use super::MediaError;
 use super::aac_parse;
-use super::ffmpeg::{ProgressReader, ffmpeg_file_arg};
-use super::fs_safe;
+use super::ffmpeg::{ProgressReader, ffmpeg_file_arg, push, push_input};
+use super::fs_safe::{self, TempFileGuard};
 use super::install::FfmpegPaths;
 use super::process::{ProcessError, run_command_cancelable};
 use std::ffi::OsString;
@@ -126,13 +126,12 @@ fn mkv_is_whole(head: &[u8], file_len: u64) -> bool {
 
 /// Fast (<2 ms) pure-Rust check to classify what a broken video needs without spawning FFmpeg.
 pub fn inspect_broken(path: &Path) -> BrokenAssessment {
-    let size_bytes = fs::symlink_metadata(crate::engine::extended_path(path))
-        .map(|m| m.len())
-        .unwrap_or(0);
+    let size_bytes =
+        fs::symlink_metadata(crate::engine::extended_path(path)).map_or(0, |m| m.len());
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
+        .map(str::to_ascii_lowercase)
         .unwrap_or_default();
     let format_label = if ext.is_empty() {
         "VIDEO".to_owned()
@@ -295,19 +294,6 @@ struct SampleEntry {
     offset: u64,
     size: u32,
     is_keyframe: bool,
-}
-
-struct TempFileGuard {
-    path: PathBuf,
-    armed: bool,
-}
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = fs::remove_file(crate::engine::extended_path(&self.path));
-        }
-    }
 }
 
 fn parse_box_header(data: &[u8]) -> Option<(u64, u64, [u8; 4])> {
@@ -627,7 +613,6 @@ fn parse_audio_codec(stsd_body: &[u8], fixed_sz: u32, max_sample: usize) -> Opti
         }
         let version = u16::from_be_bytes(body[8..10].try_into().ok()?);
         let hdr_len = match version {
-            0 => 28usize,
             1 => 44usize,
             2 => 64usize,
             _ => 28usize,
@@ -795,9 +780,8 @@ fn parse_reference(path: &Path) -> Result<RefInfo, String> {
         let sample_delta = find_child(stbl, b"stts")
             .and_then(|(_, b)| parse_stts_delta(b))
             .unwrap_or(1024);
-        let (fixed_sz, max_sample) = find_child(stbl, b"stsz")
-            .map(|(_, b)| parse_stsz_stats(b))
-            .unwrap_or((0, 0));
+        let (fixed_sz, max_sample) =
+            find_child(stbl, b"stsz").map_or((0, 0), |(_, b)| parse_stsz_stats(b));
 
         let mut tmpl = TrackTemplate {
             tkhd_raw: tkhd_raw.to_vec(),
@@ -847,7 +831,7 @@ fn parse_reference(path: &Path) -> Result<RefInfo, String> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
+        .map(str::to_ascii_lowercase)
         .filter(|s| matches!(s.as_str(), "mp4" | "mov" | "m4v"))
         .unwrap_or_else(|| "mp4".into());
 
@@ -1646,14 +1630,18 @@ fn build_moov(
 }
 
 fn verify_with_ffprobe(ffprobe: &Path, file: &Path, cancel: &AtomicBool) -> bool {
-    let mut args = vec![
-        OsString::from("-v"),
-        OsString::from("error"),
-        OsString::from("-show_entries"),
-        OsString::from("stream=codec_type"),
-        OsString::from("-of"),
-        OsString::from("csv=p=0"),
-    ];
+    let mut args = Vec::new();
+    push(
+        &mut args,
+        &[
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_type",
+            "-of",
+            "csv=p=0",
+        ],
+    );
     super::ffmpeg::push_input_whitelists(&mut args);
     args.push(ffmpeg_file_arg(file));
     let Ok(out) = super::process::run_command_cancelable_ex(
@@ -1798,18 +1786,15 @@ fn restore_frame_order(
     if !reordered || fs_safe::check_free_space(parent, fs_safe::required_space_for(size)).is_err() {
         return Ok(None);
     }
-    let path = fs_safe::create_sibling_temp_path(parent, ext).map_err(MediaError::Failed)?;
-    let guard = TempFileGuard { path, armed: true };
+    let guard = TempFileGuard::new(parent, ext)?;
     let mut args: Vec<OsString> = ["-nostdin", "-y", "-v", "error", "-progress", "pipe:1"]
         .map(OsString::from)
         .into();
-    super::ffmpeg::push_input_whitelists(&mut args);
-    args.push(OsString::from("-i"));
-    args.push(ffmpeg_file_arg(rebuilt));
+    push_input(&mut args, &[], "", rebuilt);
     let copy = ["-map", "0", "-c", "copy", "-bsf:v", "dts2pts"];
     args.extend(copy.map(OsString::from));
     args.extend(["-movflags", "+faststart"].map(OsString::from));
-    args.push(ffmpeg_file_arg(&guard.path));
+    args.push(ffmpeg_file_arg(&guard.0));
     let mut reader = ProgressReader::new("Recovering", None).or_by_size(size);
     let mut cb = |line: &str| {
         if let Some(step) = reader.read(line) {
@@ -1819,7 +1804,7 @@ fn restore_frame_order(
     match run_command_cancelable(&paths.ffmpeg, &args, cancel, Some(&mut cb)) {
         Err(ProcessError::Canceled) => Err(MediaError::Canceled),
         Ok(out) if out.success => {
-            let whole = match (duration_secs, probe_duration(paths, &guard.path)) {
+            let whole = match (duration_secs, probe_duration(paths, &guard.0)) {
                 (Some(before), Some(after)) => after + 1. >= before,
                 (_, after) => after.is_some(),
             };
@@ -1843,26 +1828,21 @@ fn write_recovered_mp4(
     let parent = broken
         .parent()
         .ok_or_else(|| MediaError::Failed("Invalid broken video path.".into()))?;
-    let temp_path =
-        fs_safe::create_sibling_temp_path(parent, &ref_info.ext).map_err(MediaError::Failed)?;
-    let mut guard = TempFileGuard {
-        path: temp_path,
-        armed: true,
-    };
+    let mut guard = TempFileGuard::new(parent, &ref_info.ext)?;
 
     let duration_secs = mux_mp4(
         src,
         ref_info,
         video_samples,
         audio_samples,
-        &guard.path,
+        &guard.0,
         cancel,
         on_progress,
     )?;
 
     if let Some(paths) = ffmpeg_paths {
         on_progress(None);
-        if !verify_with_ffprobe(&paths.ffprobe, &guard.path, cancel) {
+        if !verify_with_ffprobe(&paths.ffprobe, &guard.0, cancel) {
             if cancel.load(Ordering::Relaxed) {
                 return Err(MediaError::Canceled);
             }
@@ -1872,7 +1852,7 @@ fn write_recovered_mp4(
         }
         let ordered = restore_frame_order(
             paths,
-            &guard.path,
+            &guard.0,
             &ref_info.ext,
             duration_secs,
             cancel,
@@ -1886,9 +1866,8 @@ fn write_recovered_mp4(
 
     let final_path = fs_safe::non_colliding_output_path(broken, &ref_info.ext, "recovered")
         .map_err(MediaError::Failed)?;
-    crate::engine::move_no_replace(&guard.path, &final_path)
+    crate::engine::move_no_replace(&guard.0, &final_path)
         .map_err(|e| MediaError::Failed(format!("Could not save recovered video: {e}")))?;
-    guard.armed = false;
 
     Ok(RecoverOutcome {
         output_path: final_path,
@@ -2040,9 +2019,8 @@ fn recover_mkv_with_reference(
     let parent = broken
         .parent()
         .ok_or_else(|| MediaError::Failed("Invalid broken video path.".into()))?;
-    let broken_len_for_space = fs::symlink_metadata(crate::engine::extended_path(broken))
-        .map(|m| m.len())
-        .unwrap_or(0);
+    let broken_len_for_space =
+        fs::symlink_metadata(crate::engine::extended_path(broken)).map_or(0, |m| m.len());
     let space_need = if ffmpeg_paths.is_some() {
         broken_len_for_space.saturating_mul(2)
     } else {
@@ -2053,18 +2031,14 @@ fn recover_mkv_with_reference(
     let ext = broken
         .extension()
         .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
+        .map(str::to_ascii_lowercase)
         .filter(|s| matches!(s.as_str(), "mkv" | "webm"))
         .unwrap_or_else(|| "mkv".into());
-    let raw_tmp = fs_safe::create_sibling_temp_path(parent, &ext).map_err(MediaError::Failed)?;
-    let mut raw_guard = TempFileGuard {
-        path: raw_tmp.clone(),
-        armed: true,
-    };
+    let raw = TempFileGuard::new(parent, &ext)?;
 
     on_progress(Some(0.0));
     {
-        let out_file = File::create(crate::engine::extended_path(&raw_tmp))
+        let out_file = File::create(crate::engine::extended_path(&raw.0))
             .map_err(|e| MediaError::Failed(format!("Could not create output file: {e}")))?;
         let mut w = BufWriter::with_capacity(COPY_BUF_SIZE, out_file);
         w.write_all(&header)
@@ -2104,38 +2078,31 @@ fn recover_mkv_with_reference(
 
     if let Some(paths) = ffmpeg_paths {
         on_progress(None);
-        let clean_tmp =
-            fs_safe::create_sibling_temp_path(parent, &ext).map_err(MediaError::Failed)?;
-        let mut clean_guard = TempFileGuard {
-            path: clean_tmp.clone(),
-            armed: true,
-        };
-        let mut args = vec![
-            OsString::from("-nostdin"),
-            OsString::from("-y"),
-            OsString::from("-v"),
-            OsString::from("error"),
-            OsString::from("-err_detect"),
-            OsString::from("ignore_err"),
-            OsString::from("-fflags"),
-            OsString::from("+genpts+discardcorrupt"),
-        ];
-        super::ffmpeg::push_input_whitelists(&mut args);
-        args.push(OsString::from("-i"));
-        args.push(ffmpeg_file_arg(&raw_tmp));
-        args.push(OsString::from("-map"));
-        args.push(OsString::from("0"));
-        args.push(OsString::from("-c"));
-        args.push(OsString::from("copy"));
-        args.push(ffmpeg_file_arg(&clean_tmp));
+        let clean = TempFileGuard::new(parent, &ext)?;
+        let mut args = Vec::new();
+        push(
+            &mut args,
+            &[
+                "-nostdin",
+                "-y",
+                "-v",
+                "error",
+                "-err_detect",
+                "ignore_err",
+                "-fflags",
+                "+genpts+discardcorrupt",
+            ],
+        );
+        push_input(&mut args, &[], "", &raw.0);
+        push(&mut args, &["-map", "0", "-c", "copy"]);
+        args.push(ffmpeg_file_arg(&clean.0));
         if let Ok(out) = run_command_cancelable(&paths.ffmpeg, &args, cancel, None)
             && out.success
-            && verify_with_ffprobe(&paths.ffprobe, &clean_tmp, cancel)
+            && verify_with_ffprobe(&paths.ffprobe, &clean.0, cancel)
         {
-            let duration_secs = probe_duration(paths, &clean_tmp);
-            crate::engine::move_no_replace(&clean_tmp, &final_path)
+            let duration_secs = probe_duration(paths, &clean.0);
+            crate::engine::move_no_replace(&clean.0, &final_path)
                 .map_err(|e| MediaError::Failed(format!("Could not save recovered video: {e}")))?;
-            clean_guard.armed = false;
             return Ok(RecoverOutcome {
                 output_path: final_path,
                 video_frames: 0,
@@ -2144,7 +2111,7 @@ fn recover_mkv_with_reference(
                 sound_lost: false,
             });
         }
-        if !verify_with_ffprobe(&paths.ffprobe, &raw_tmp, cancel) {
+        if !verify_with_ffprobe(&paths.ffprobe, &raw.0, cancel) {
             if cancel.load(Ordering::Relaxed) {
                 return Err(MediaError::Canceled);
             }
@@ -2152,10 +2119,9 @@ fn recover_mkv_with_reference(
                 "The rebuilt video still could not be read. Try another good video from the same camera.".into(),
             ));
         }
-        let duration_secs = probe_duration(paths, &raw_tmp);
-        crate::engine::move_no_replace(&raw_tmp, &final_path)
+        let duration_secs = probe_duration(paths, &raw.0);
+        crate::engine::move_no_replace(&raw.0, &final_path)
             .map_err(|e| MediaError::Failed(format!("Could not save recovered video: {e}")))?;
-        raw_guard.armed = false;
         return Ok(RecoverOutcome {
             output_path: final_path,
             video_frames: 0,
@@ -2165,9 +2131,8 @@ fn recover_mkv_with_reference(
         });
     }
 
-    crate::engine::move_no_replace(&raw_tmp, &final_path)
+    crate::engine::move_no_replace(&raw.0, &final_path)
         .map_err(|e| MediaError::Failed(format!("Could not save recovered video: {e}")))?;
-    raw_guard.armed = false;
     Ok(RecoverOutcome {
         output_path: final_path,
         video_frames: 0,
@@ -2189,47 +2154,40 @@ fn fallback_ffmpeg_remux(
     let raw_ext = broken
         .extension()
         .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
+        .map(str::to_ascii_lowercase)
         .unwrap_or_default();
     let ext = match raw_ext.as_str() {
         "mp4" | "m4v" | "mov" | "mkv" | "webm" | "avi" | "flv" | "wmv" | "ts" | "mts" | "m2ts"
         | "mpg" | "mpeg" | "ogv" | "3gp" | "mxf" => raw_ext,
         _ => "mkv".into(),
     };
-    let temp_path = fs_safe::create_sibling_temp_path(parent, &ext).map_err(MediaError::Failed)?;
-    let mut guard = TempFileGuard {
-        path: temp_path.clone(),
-        armed: true,
-    };
+    let temp = TempFileGuard::new(parent, &ext)?;
 
     on_progress(None);
-    let mut args = vec![
-        OsString::from("-nostdin"),
-        OsString::from("-y"),
-        OsString::from("-v"),
-        OsString::from("error"),
-        OsString::from("-progress"),
-        OsString::from("pipe:1"),
-        OsString::from("-err_detect"),
-        OsString::from("ignore_err"),
-        OsString::from("-fflags"),
-        OsString::from("+genpts+discardcorrupt"),
-    ];
-    super::ffmpeg::push_input_whitelists(&mut args);
-    args.push(OsString::from("-i"));
-    args.push(ffmpeg_file_arg(broken));
-    args.push(OsString::from("-map"));
-    args.push(OsString::from("0"));
+    let mut args = Vec::new();
+    push(
+        &mut args,
+        &[
+            "-nostdin",
+            "-y",
+            "-v",
+            "error",
+            "-progress",
+            "pipe:1",
+            "-err_detect",
+            "ignore_err",
+            "-fflags",
+            "+genpts+discardcorrupt",
+        ],
+    );
+    push_input(&mut args, &[], "", broken);
+    push(&mut args, &["-map", "0"]);
     // Timecode and other data tracks make FFmpeg refuse the whole file.
-    args.push(OsString::from("-dn"));
-    args.push(OsString::from("-ignore_unknown"));
-    args.push(OsString::from("-c"));
-    args.push(OsString::from("copy"));
+    push(&mut args, &["-dn", "-ignore_unknown", "-c", "copy"]);
     if matches!(ext.as_str(), "mp4" | "mov" | "m4v" | "3gp") {
-        args.push(OsString::from("-movflags"));
-        args.push(OsString::from("+faststart"));
+        push(&mut args, &["-movflags", "+faststart"]);
     }
-    args.push(ffmpeg_file_arg(&temp_path));
+    args.push(ffmpeg_file_arg(&temp.0));
     let size = fs::metadata(crate::engine::extended_path(broken)).map_or(0, |m| m.len());
     let mut reader = ProgressReader::new("Recovering", None).or_by_size(size);
     let mut cb = |line: &str| {
@@ -2239,7 +2197,7 @@ fn fallback_ffmpeg_remux(
     };
     let out = run_command_cancelable(&paths.ffmpeg, &args, cancel, Some(&mut cb));
     let out = out.map_err(super::ffmpeg::map_proc_err)?;
-    if !out.success || !verify_with_ffprobe(&paths.ffprobe, &temp_path, cancel) {
+    if !out.success || !verify_with_ffprobe(&paths.ffprobe, &temp.0, cancel) {
         if cancel.load(Ordering::Relaxed) {
             return Err(MediaError::Canceled);
         }
@@ -2247,12 +2205,11 @@ fn fallback_ffmpeg_remux(
             "This video could not be rebuilt by itself. Add a good video from the same camera and try again.".into(),
         ));
     }
-    let duration_secs = probe_duration(paths, &temp_path);
+    let duration_secs = probe_duration(paths, &temp.0);
     let final_path = fs_safe::non_colliding_output_path(broken, &ext, "recovered")
         .map_err(MediaError::Failed)?;
-    crate::engine::move_no_replace(&temp_path, &final_path)
+    crate::engine::move_no_replace(&temp.0, &final_path)
         .map_err(|e| MediaError::Failed(format!("Could not save recovered video: {e}")))?;
-    guard.armed = false;
 
     Ok(RecoverOutcome {
         output_path: final_path,
@@ -2353,7 +2310,7 @@ fn nearby_videos(broken: &Path) -> Vec<PathBuf> {
     let own = crate::engine::key(broken);
     let when = |p: &Path| fs::metadata(crate::engine::extended_path(p))?.modified();
     let filmed = when(broken).ok();
-    let own_ext = broken.extension().map(|e| e.to_ascii_lowercase());
+    let own_ext = broken.extension().map(std::ffi::OsStr::to_ascii_lowercase);
     let mut found: Vec<(bool, std::time::Duration, PathBuf)> = entries
         .filter_map(Result::ok)
         .take(5000)
@@ -2371,7 +2328,7 @@ fn nearby_videos(broken: &Path) -> Vec<PathBuf> {
                 (Some(a), Some(b)) => a.duration_since(b).unwrap_or_else(|e| e.duration()),
                 _ => std::time::Duration::MAX,
             };
-            let other_ext = p.extension().map(|e| e.to_ascii_lowercase()) != own_ext;
+            let other_ext = p.extension().map(std::ffi::OsStr::to_ascii_lowercase) != own_ext;
             Some((other_ext, apart, p))
         })
         .collect();
@@ -2506,9 +2463,7 @@ fn trial_mkv(reference: &Path, broken: &Path, dest: &Path, cancel: &AtomicBool) 
 /// about nearly every frame.
 fn plays(trial: &Path, paths: &FfmpegPaths, cancel: &AtomicBool) -> bool {
     let mut args: Vec<OsString> = ["-nostdin", "-v", "error"].map(OsString::from).into();
-    super::ffmpeg::push_input_whitelists(&mut args);
-    args.push(OsString::from("-i"));
-    args.push(ffmpeg_file_arg(trial));
+    push_input(&mut args, &[], "", trial);
     let frames = TRIAL_FRAMES.to_string();
     let rest = ["-map", "0:v:0", "-frames:v", &frames, "-f", "null", "-"];
     args.extend(rest.map(OsString::from));
@@ -2560,7 +2515,7 @@ pub fn recover_video(
     let ext = broken
         .extension()
         .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
+        .map(str::to_ascii_lowercase)
         .unwrap_or_default();
 
     match assessment.mode {
