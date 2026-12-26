@@ -14,13 +14,13 @@ A fast desktop app for Windows and Linux that plays, renames, converts, shrinks,
 | | Windows | Linux |
 | --- | --- | --- |
 | **System** | Windows 10 or 11, 64-bit | Ubuntu 24.04 or newer, or another Linux with glibc 2.39 or newer, 64-bit |
-| **Processor** | 64-bit Intel or AMD | 64-bit Intel or AMD |
+| **Processor** | 64-bit Intel or AMD | 64-bit Intel or AMD, with 2 cores or more |
 | **RAM** | 4 GB, or 8 GB to compress 4K videos | 4 GB, or 8 GB to compress 4K videos |
-| **Storage** | 220 MB | 300 MB |
+| **Storage** | 220 MB | 200 MB |
 
 - You also need free space for the videos you make. Each one is a new file, often as large as the original.
 - A graphics card is not required. One that can decode your video makes playing it lighter.
-- Ars itself is light. On Windows, Task Manager shows about 10 MB of RAM when it is open and about 55 MB while it plays a 1080p video. Compressing needs the most, up to 3 GB for a 4K video.
+- Ars itself is light. On Windows, Task Manager shows about 10 MB of RAM when it is open and about 55 MB while it plays a 1080p video. On Linux, it is about 20 MB when open and 100 to 130 MB while playing, measured without a graphics card. Compressing needs the most, up to 3 GB for a 4K video.
 
 ## What it does
 
@@ -43,6 +43,10 @@ A fast desktop app for Windows and Linux that plays, renames, converts, shrinks,
 ## Screenshots
 
 ![Ars Player](assets/screenshots/player.png)
+
+![Ars Player on Linux](assets/screenshots/linux-player.png)
+
+![Ars on Linux](assets/screenshots/linux.png)
 
 ![Ars in warm light mode](assets/screenshots/light.png)
 

@@ -58,6 +58,14 @@ fn clock(secs: f64) -> String {
     trim::format_timestamp(secs.max(0.0).floor())
 }
 
+/// What the window needs between two runs of the interface.
+pub(crate) struct NextPicture {
+    /// `None` when it is still too early for another one.
+    pub frame: Option<VideoFrame>,
+    /// When to ask again.
+    pub next: Instant,
+}
+
 /// One open file.
 struct Session {
     path: PathBuf,
@@ -99,6 +107,12 @@ struct Session {
     has_old_place: bool,
     /// What was last said about subtitles that cannot be shown.
     subtitle_error: Option<String>,
+    /// When the next picture comes. The window shows it without running the interface again.
+    next_picture: Option<Instant>,
+    /// The place in the video from which on the interface looks different.
+    redraw_at: f64,
+    /// The subtitles that are on the screen.
+    lines: Vec<playback::Line>,
 }
 
 impl Session {
@@ -131,6 +145,9 @@ impl Session {
             resume_offer: None,
             has_old_place: false,
             subtitle_error: None,
+            next_picture: None,
+            redraw_at: f64::INFINITY,
+            lines: Vec::new(),
         }
     }
 
@@ -169,16 +186,19 @@ impl Session {
         settings.size = size;
         // It is set again once the added files are known to the engine.
         settings.subtitle = None;
-        #[cfg(all(windows, not(test)))]
-        let playback = Playback::open_with_d3d11(
+        #[cfg(not(test))]
+        let playback = Playback::open_light(
             ffmpeg,
             self.path.clone(),
             self.at,
             settings,
             Arc::new(move || repaint.request_repaint()),
+            #[cfg(windows)]
             video_layer::d3d11_device(ctx),
+            #[cfg(not(windows))]
+            crate::media::playback::SharedDevice::create(),
         );
-        #[cfg(any(not(windows), test))]
+        #[cfg(test)]
         let playback = Playback::open(
             ffmpeg,
             self.path.clone(),
@@ -228,11 +248,17 @@ impl Session {
         if let Some(frame) = tick.frame {
             self.frame = Some(frame);
         }
-        if let Some(wait) = tick.next {
-            ctx.request_repaint_after(wait);
-        }
         self.state = playback.state();
         self.at = playback.position();
+        self.redraw_at = f64::INFINITY;
+        self.next_picture = None;
+        if let Some(wait) = tick.next {
+            if self.state == State::Playing && video_layer::is_direct(ctx) {
+                self.next_picture = Some(Instant::now() + wait);
+            } else {
+                ctx.request_repaint_after(wait);
+            }
+        }
         if playback.info() != self.info.as_deref() {
             self.info = playback.info().cloned().map(Arc::new);
         }
@@ -247,6 +273,33 @@ impl Session {
         was_playing && self.state == State::Ended
     }
 
+    /// Goes on to the next picture without the interface. `None` when that has to run, because
+    /// anything but the picture has changed.
+    fn poll_picture(&mut self) -> Option<NextPicture> {
+        self.next_picture.take()?;
+        let playback = self.playback.as_mut()?;
+        let tick = playback.poll();
+        if let Some(frame) = &tick.frame {
+            self.frame = Some(frame.clone());
+        }
+        let at = playback.position();
+        let is_later = at > std::mem::replace(&mut self.at, at) - 0.25;
+        let is_same = is_later
+            && at < self.redraw_at.min(self.repeat_to.unwrap_or(f64::INFINITY))
+            && (at - self.noted_at).abs() <= NOTE_PLACE_EVERY
+            && self.saving_since.is_none()
+            && self.state == playback.state()
+            && playback.info() == self.info.as_deref()
+            && playback.subtitle_error() == self.subtitle_error
+            && playback.subtitles() == self.lines;
+        let next = Instant::now() + tick.next.filter(|_| is_same)?;
+        self.next_picture = Some(next);
+        Some(NextPicture {
+            frame: tick.frame,
+            next,
+        })
+    }
+
     /// The size of the picture, once, as soon as it is known.
     fn new_shape(&mut self) -> Option<Vec2> {
         let video = self.info.as_ref()?.video.as_ref()?;
@@ -255,20 +308,25 @@ impl Session {
         (is_new && size.x > 0. && size.y > 0.).then_some(size)
     }
 
-    /// Repeats the part between the two marks.
-    fn keep_in_part(&mut self) {
-        if let (Some(from), Some(to), Some(playback)) =
-            (self.repeat_from, self.repeat_to, &mut self.playback)
-        {
-            let ended = self.state == State::Ended;
-            if (self.at >= to && self.at < to + 5.0) || ended {
-                playback.seek(from);
-                if ended {
-                    playback.play();
-                }
-                self.at = from;
-            }
+    /// Repeats the part that begins at the first mark. It ends at the second one, or else with the
+    /// video. Returns whether it went back.
+    fn keep_in_part(&mut self) -> bool {
+        let (Some(from), Some(playback)) = (self.repeat_from, &mut self.playback) else {
+            return false;
+        };
+        let ended = self.state == State::Ended;
+        // Whoever goes on further behind it wants to leave it.
+        let is_over = |to: f64| self.at >= to && self.at < to + 5.0;
+        if !ended && !self.repeat_to.is_some_and(is_over) {
+            return false;
         }
+        playback.repeat_from(from);
+        if ended {
+            playback.play();
+        }
+        self.at = from;
+        self.state = playback.state();
+        true
     }
 
     /// What is wrong with the chosen subtitles, once.
@@ -458,6 +516,18 @@ impl App {
         ctx.request_repaint();
     }
 
+    /// When the window should call `player_next_picture`.
+    pub(crate) fn player_picture_due(&self) -> Option<Instant> {
+        let session = self.player.session.as_ref()?;
+        session.next_picture.filter(|_| self.on_player_page())
+    }
+
+    /// The next picture of the video, below an interface that stays as it is. `None` when the
+    /// interface has to run.
+    pub(crate) fn player_next_picture(&mut self) -> Option<NextPicture> {
+        self.player.session.as_mut()?.poll_picture()
+    }
+
     /// Runs every frame, whatever page is open.
     pub(super) fn player_tick(&mut self, ctx: &Context) {
         let visible = self.on_player_page();
@@ -506,7 +576,7 @@ impl App {
             let saved = &player.memory.saved;
             session.choose_tracks(saved.audio.as_deref(), &saved.subtitles);
         }
-        session.keep_in_part();
+        let ended = !session.keep_in_part() && ended;
         let subtitle_error = session.new_subtitle_error();
         if (session.at - session.noted_at).abs() > NOTE_PLACE_EVERY {
             self.player_note_place();
@@ -1003,6 +1073,8 @@ impl App {
             Act::RepeatPart => {
                 let at = session.at;
                 let text = match (session.repeat_from, session.repeat_to) {
+                    // There is nothing to repeat behind the end.
+                    (None, _) if session.length().is_some_and(|end| at > end - 1.0) => return,
                     (None, _) => {
                         session.repeat_from = Some(at);
                         "Repeat from {count}"
@@ -1018,6 +1090,11 @@ impl App {
                     }
                 };
                 say = Some(tr(ctx, text).replace("{count}", &clock(at)));
+            }
+            Act::StopRepeating => {
+                session.repeat_from = None;
+                session.repeat_to = None;
+                say = Some(tr(ctx, "Repeat off").to_owned());
             }
             _ => {}
         }
@@ -1155,7 +1232,13 @@ impl App {
             page.with_min_y(page.top() + controls::WINDOW_BAR_H)
         };
         let places = Places::new(page, self.player.list_open, self.player.fullscreen);
-        let pixels = screen_pixels(&ctx, video_layer::pixel_size(&ctx, stage));
+        let pixels = video_layer::pixel_size(&ctx, stage);
+        // Only a graphics card makes pictures smaller for free.
+        let pixels = if cfg!(windows) {
+            screen_pixels(&ctx, pixels)
+        } else {
+            pixels
+        };
         if std::mem::replace(&mut self.player.pixels, pixels) == [0; 2] {
             ctx.request_repaint();
         }
@@ -1317,14 +1400,16 @@ impl App {
         self.player_context_menu(&resp, p);
     }
 
-    fn player_captions(&self, ui: &Ui, area: Rect, free: Rect) {
-        let Some(session) = &self.player.session else {
+    fn player_captions(&mut self, ui: &Ui, area: Rect, free: Rect) {
+        let Some(session) = &mut self.player.session else {
             return;
         };
         let lines = session.playback.as_ref().map(Playback::subtitles);
-        let Some(lines) = lines.filter(|l| !l.is_empty()) else {
+        session.lines = lines.unwrap_or_default();
+        let lines = &session.lines;
+        if lines.is_empty() {
             return;
-        };
+        }
         let video = session.info.as_ref().and_then(|i| i.video.as_ref());
         let size = video.map_or(Vec2::ZERO, |v| Vec2::new(v.width as f32, v.height as f32));
         let place = if size == Vec2::ZERO {
@@ -1336,7 +1421,7 @@ impl App {
             max: Pos2::new(place.right().min(free.right()), place.bottom()),
             ..place
         };
-        view::draw_subtitles(ui.painter(), ui.ctx(), place, &lines, free.bottom());
+        view::draw_subtitles(ui.painter(), ui.ctx(), place, lines, free.bottom());
     }
 
     /// What there is to say when no picture moves: opening, waiting, failed or music.

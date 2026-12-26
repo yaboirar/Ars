@@ -8,7 +8,7 @@ use crate::media::{
     recover::{BrokenAssessment, RecoverOutcome, RecoveryMode},
 };
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 type ThumbQueue = Arc<(
     std::sync::Mutex<VecDeque<(PathBuf, Option<f64>)>>,
@@ -1398,7 +1398,11 @@ impl MediaState {
 
     pub fn ensure_ffmpeg_checked(&mut self, data_dir: &Path) {
         if !self.ffmpeg_checked {
-            self.ffmpeg_paths = install::discover_ffmpeg(data_dir);
+            self.ffmpeg_paths = if crate::IS_PLAYER.load(Ordering::Relaxed) {
+                install::discover_ffmpeg_for_player(data_dir)
+            } else {
+                install::discover_ffmpeg(data_dir)
+            };
             self.ffmpeg_checked = true;
         }
     }

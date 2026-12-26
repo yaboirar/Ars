@@ -97,7 +97,8 @@ impl Playback {
                 gpu: None,
             }
         });
-        Tick { frame, next: None }
+        let next = (self.state() == State::Playing).then_some(Duration::from_millis(16));
+        Tick { frame, next }
     }
     pub fn play(&mut self) {
         self.settings.paused = false;
@@ -107,6 +108,9 @@ impl Playback {
     }
     pub fn seek(&mut self, to: f64) {
         self.at = to.clamp(0.0, LENGTH);
+    }
+    pub fn repeat_from(&mut self, from: f64) {
+        self.seek(from);
     }
     pub fn step(&mut self, forward: bool) {
         self.pause();
@@ -536,6 +540,13 @@ fn in_full_screen_the_controls_go_away_and_come_back() {
     let _ = s.frame(vec![]);
     assert!(!s.has("player_play") && !s.has("player_seek"));
     assert!(s.has("player_window_bar"));
+    // Below the window, the mouse is not on them.
+    let below = Pos2::new(505., s.size.y + 40.);
+    let _ = s.frame(vec![egui::Event::PointerMoved(below)]);
+    s.time += 60.;
+    let _ = s.frame(vec![]);
+    let _ = s.frame(vec![]);
+    assert!(!s.has("player_play"));
 }
 
 #[test]
@@ -796,6 +807,95 @@ fn a_part_repeats_between_two_marks() {
     s.engine().at = 131.0;
     let _ = s.frame(vec![]);
     assert_eq!(s.engine().at, 131.0);
+}
+
+/// Without a second mark, it once did nothing at all.
+#[test]
+fn a_part_without_an_end_repeats_until_the_end_of_the_video() {
+    let mut s = Stage::new("part-open");
+    s.play(&["a.mkv", "b.mkv"]);
+    let name = |s: &Stage| s.app.player.session.as_ref().unwrap().path.clone();
+    let first = name(&s);
+    // Also when the whole video would repeat.
+    for repeat in [Repeat::Off, Repeat::One, Repeat::All] {
+        s.app.player.memory.saved.repeat = repeat;
+        s.engine().at = 100.0;
+        let _ = s.frame(vec![]);
+        s.press(Key::A);
+        for _ in 0..3 {
+            s.engine().at = LENGTH;
+            let _ = s.frame(vec![]);
+            assert_eq!((s.engine().at, s.set().paused), (100.0, false));
+            assert_eq!(name(&s), first, "the next video must wait");
+        }
+        s.press(Key::A);
+        assert_eq!(s.app.player.session.as_ref().unwrap().repeat_from, None);
+    }
+    // A part that ends with the video does not open the next one either.
+    s.app.player.memory.saved.repeat = Repeat::Off;
+    s.engine().at = LENGTH - 30.0;
+    let _ = s.frame(vec![]);
+    s.press(Key::A);
+    s.engine().at = LENGTH - 0.01;
+    let _ = s.frame(vec![]);
+    s.press(Key::A);
+    s.engine().at = LENGTH;
+    let _ = s.frame(vec![]);
+    assert_eq!((s.engine().at, name(&s)), (LENGTH - 30.0, first.clone()));
+    // And once it is off, the next one comes.
+    let ctx = s.ctx.clone();
+    s.app.player_act(Act::StopRepeating, &ctx);
+    s.engine().at = LENGTH;
+    let _ = s.frame(vec![]);
+    let _ = s.frame(vec![]);
+    assert_ne!(name(&s), first);
+}
+
+/// The window shows the pictures itself, and only comes back when anything else changes.
+#[test]
+fn the_interface_rests_while_only_the_picture_changes() {
+    let mut s = Stage::new("rests");
+    s.play(&["a.mkv", "b.mkv"]);
+    video_layer::draw_directly(&s.ctx);
+    // Moves on by `by` seconds. Returns whether the interface had to run for it.
+    let goes_on = |s: &mut Stage, by: f64| {
+        assert!(
+            s.app.player_picture_due().is_some(),
+            "nobody would come back"
+        );
+        s.engine().at += by;
+        s.engine().new_frame = true;
+        let next = s.app.player_next_picture();
+        if next.is_none() {
+            let _ = s.frame(vec![]);
+        }
+        next.is_none_or(|next| next.frame.is_none())
+    };
+    let _ = s.frame(vec![egui::Event::PointerMoved(Pos2::new(300., 200.))]);
+    s.engine().at = 100.0;
+    let _ = s.frame(vec![]);
+    assert!(!goes_on(&mut s, 0.04) && !goes_on(&mut s, 0.04));
+    assert!(goes_on(&mut s, 1.0), "the time on the bar is another one");
+    // Nobody touches the mouse, so the bar goes away.
+    for _ in 0..6 {
+        s.time += 1.0;
+        let _ = s.frame(vec![]);
+    }
+    assert!(!goes_on(&mut s, 3.0) && !goes_on(&mut s, 3.0));
+    s.engine().settings.subtitle = Some(0);
+    assert!(goes_on(&mut s, 0.04), "a subtitle comes");
+    assert!(!goes_on(&mut s, 0.04));
+    let at = s.engine().at;
+    s.app.player.session.as_mut().unwrap().repeat_from = Some(at);
+    s.app.player.session.as_mut().unwrap().repeat_to = Some(at + 1.0);
+    assert!(goes_on(&mut s, 1.1), "the part starts again");
+    assert_eq!(s.engine().at, at);
+    s.app.player.session.as_mut().unwrap().repeat_from = None;
+    s.app.player.session.as_mut().unwrap().repeat_to = None;
+    s.engine().settings.paused = true;
+    assert!(s.app.player_next_picture().is_none());
+    let _ = s.frame(vec![]);
+    assert!(s.app.player_picture_due().is_none());
 }
 
 #[test]
@@ -1274,6 +1374,21 @@ fn a_track_is_named_by_what_is_known_about_it() {
     assert_eq!(name(None, Some(" Commentary ")), "Commentary");
 }
 
+/// On Linux the processor makes the pictures smaller, so none is larger than it is shown.
+#[cfg(not(windows))]
+#[test]
+fn a_picture_is_only_as_large_as_the_window() {
+    let mut s = Stage::new("window-size");
+    s.play(&["clip.mkv"]);
+    for size in [Vec2::new(800., 450.), Vec2::new(1280., 700.)] {
+        s.size = size;
+        s.frame(Vec::new());
+        let below_bar = size.y - controls::WINDOW_BAR_H;
+        assert_eq!(s.set().size, [size.x as u32, below_bar as u32]);
+    }
+}
+
+#[cfg(windows)]
 #[test]
 fn resizing_window_keeps_decode_size_at_screen_resolution() {
     let mut s = Stage::new("resize");

@@ -122,6 +122,8 @@ fn program_leftovers(root: &Path, count: &mut usize) -> Result<(), String> {
             "configuration.png",
             "naming-rules.png",
             "player.png",
+            "linux.png",
+            "linux-player.png",
             "explorer-menu.png",
             "home.jpg",
             "linux.webp",

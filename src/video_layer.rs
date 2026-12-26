@@ -30,7 +30,7 @@ impl VideoFrame {
 /// what is drawn after it (controls, subtitles) goes on top.
 pub fn show(ui: &Ui, rect: Rect, frame: &VideoFrame) {
     let ctx = ui.ctx();
-    if ctx.data(|d| d.get_temp::<bool>(direct_id())) == Some(true) {
+    if is_direct(ctx) {
         // Only marks the place: the window copies the picture there without a texture in between.
         ui.painter().add(egui::PaintCallback {
             rect,
@@ -71,6 +71,11 @@ pub fn show(ui: &Ui, rect: Rect, frame: &VideoFrame) {
 
 fn direct_id() -> egui::Id {
     egui::Id::new("video_layer_direct")
+}
+
+/// Whether the window draws the pictures, which it can also do without the interface.
+pub fn is_direct(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(direct_id())) == Some(true)
 }
 
 /// From now on `show` leaves the drawing to the window, which then has to call `draw`.

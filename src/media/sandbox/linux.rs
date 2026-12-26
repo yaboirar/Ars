@@ -212,6 +212,10 @@ fn file_rules(level: Level, program: &Path) -> Option<OwnedFd> {
             allow(Path::new(path), READ);
         }
         allow(program, READ);
+        // The FFmpeg that comes with Ars has its libraries beside its own folder.
+        if let Some(folder) = program.parent().filter(|p| p.ends_with("ffmpeg")) {
+            allow(&folder.with_file_name("lib"), READ);
+        }
     }
     let nvidia = std::fs::read_dir("/dev").into_iter().flatten().flatten();
     let nvidia = nvidia

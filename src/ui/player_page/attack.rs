@@ -9,7 +9,6 @@ use std::time::{Duration, Instant};
 const LIMIT: Duration = Duration::from_secs(20);
 
 /// Returns what became of it. Panics when it hangs.
-#[cfg_attr(not(windows), allow(unused_variables))]
 fn play(ffmpeg: &FfmpegPaths, file: &PathBuf, is_native: bool) -> String {
     let settings = Settings {
         volume: 0.0,
@@ -20,14 +19,10 @@ fn play(ffmpeg: &FfmpegPaths, file: &PathBuf, is_native: bool) -> String {
     let started = Instant::now();
     let repaint = Arc::new(|| {});
     let (tools, path) = (ffmpeg.clone(), file.clone());
-    #[cfg(windows)]
     let device = is_native
         .then(crate::media::playback::SharedDevice::create)
         .flatten();
-    #[cfg(windows)]
-    let mut playback = Playback::open_with_d3d11(tools, path, 0.0, settings, repaint, device);
-    #[cfg(not(windows))]
-    let mut playback = Playback::open(tools, path, 0.0, settings, repaint);
+    let mut playback = Playback::open_light(tools, path, 0.0, settings, repaint, device);
     let mut frames = 0;
     let mut opened = None;
     let mut step = 0;

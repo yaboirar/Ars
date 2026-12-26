@@ -184,6 +184,8 @@ pub struct CompressPlan {
     pub estimated_bytes: Option<u64>,
     pub min_recommended_bytes: Option<u64>,
     pub video_bitrate_bps: Option<u64>,
+    /// What the preset comes to, for encoders that only know a bitrate and no quality.
+    pub usual_video_bps: Option<u64>,
     pub audio_bitrate_bps: u64,
     pub audio_stream_count: usize,
     pub drops_picture_subs: bool,
@@ -423,6 +425,7 @@ pub fn plan_compress(
         estimated_bytes: None,
         min_recommended_bytes: None,
         video_bitrate_bps: None,
+        usual_video_bps: None,
         audio_bitrate_bps: 0,
         audio_stream_count: audio_streams.len(),
         drops_picture_subs,
@@ -560,6 +563,7 @@ pub fn plan_compress(
                     let src_v_guess = (src_total - total_audio_bps as f64).max(100_000.0);
                     est_video_bps = est_video_bps.min(src_v_guess * 0.95);
                 }
+                plan.usual_video_bps = Some(est_video_bps as u64);
                 let est_bytes = (((est_video_bps + total_audio_bps as f64) * dur)
                     / 8.0
                     / TARGET_SAFETY)
@@ -700,17 +704,14 @@ fn push_video_codec_args(
             }
         }
         VideoEncoder::LibOpenH264 => {
-            push(args, &["-pix_fmt", "yuv420p"]);
-            if let Some(bps) = plan.video_bitrate_bps {
-                push(args, &["-b:v", &format!("{}k", (bps / 1000).max(50))]);
-            } else {
-                let bps = match plan.preset {
-                    CompressPreset::High => "3000k",
-                    CompressPreset::Medium => "1600k",
-                    _ => "900k",
-                };
-                push(args, &["-b:v", bps]);
-            }
+            let bps = plan.video_bitrate_bps.or(plan.usual_video_bps);
+            let bps = bps.unwrap_or(match plan.preset {
+                CompressPreset::High => 3_000_000,
+                CompressPreset::Medium => 1_600_000,
+                _ => 900_000,
+            });
+            let bps = format!("{}k", (bps / 1000).max(50));
+            push(args, &["-pix_fmt", "yuv420p", "-b:v", &bps]);
         }
         VideoEncoder::Mpeg4 => {
             push(args, &["-pix_fmt", "yuv420p"]);
@@ -1075,6 +1076,23 @@ mod tests {
         );
         assert!(plan.blocked);
         assert!(plan.error.unwrap().contains("Already smaller"));
+    }
+
+    /// It once got as little for 4K as for 720p.
+    #[test]
+    fn an_encoder_without_a_quality_gets_what_the_estimate_says() {
+        for (w, h, preset, right) in [
+            (3840, 2160, CompressPreset::High, 18_000),
+            (1920, 1080, CompressPreset::High, 4_727),
+            (1920, 1080, CompressPreset::Medium, 2_737),
+        ] {
+            let video = sample_probe(60.0, 2000 * 1024 * 1024, w, h, Some(2));
+            let plan = plan_compress(&video, preset, None, false, None);
+            let mut args = Vec::new();
+            push_video_codec_args(&mut args, VideoEncoder::LibOpenH264, &plan, None);
+            let place = args.iter().position(|a| a == "-b:v").unwrap();
+            assert_eq!(args[place + 1], format!("{right}k").as_str());
+        }
     }
 
     #[test]

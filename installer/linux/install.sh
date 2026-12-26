@@ -11,6 +11,8 @@ if [ -d "$source_dir/ffmpeg" ]; then
     install -Dm755 "$source_dir/ffmpeg/ffmpeg" "$prefix/lib/ars/ffmpeg/ffmpeg"
     install -Dm755 "$source_dir/ffmpeg/ffprobe" "$prefix/lib/ars/ffmpeg/ffprobe"
     install -Dm644 "$source_dir/ffmpeg/LICENSE.txt" "$prefix/lib/ars/ffmpeg/LICENSE.txt"
+    mkdir -p "$prefix/lib/ars/lib"
+    install -m644 "$source_dir"/lib/lib*.so.* "$prefix/lib/ars/lib/"
 fi
 install -Dm644 "$source_dir/icon.png" "$prefix/share/icons/hicolor/256x256/apps/ars.png"
 mkdir -p "$prefix/share/applications"

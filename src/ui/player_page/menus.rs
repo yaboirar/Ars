@@ -50,6 +50,26 @@ fn row_height(ui: &Ui) -> f32 {
     if is_compact_ui(ui.ctx()) { 26. } else { 30. }
 }
 
+/// Repeats a part of the video. `part` is what is set already.
+fn repeat_rows(ui: &mut Ui, part: (Option<f64>, Option<f64>), p: Palette) -> Option<Act> {
+    let ctx = ui.ctx().clone();
+    let (next, can_stop) = match part {
+        (None, _) => ("Repeat from here", false),
+        (Some(_), None) => ("Repeat until here", true),
+        _ => ("Stop repeating", false),
+    };
+    let mut act = None;
+    if row(ui, tr(&ctx, next), End::Text("A"), true, p) {
+        act = Some(Act::RepeatPart);
+        ui.close();
+    }
+    if can_stop && row(ui, tr(&ctx, "Stop repeating"), End::Nothing, true, p) {
+        act = Some(Act::StopRepeating);
+        ui.close();
+    }
+    act
+}
+
 fn row(ui: &mut Ui, label: &str, end: End, enabled: bool, p: Palette) -> bool {
     let size = Vec2::new(ui.available_width(), row_height(ui));
     let (place, resp) = ui.allocate_exact_size(
@@ -537,15 +557,7 @@ impl App {
         if row(ui, tr(&ctx, "Picture"), End::Page(""), has_picture, p) {
             page = Some(MenuPage::Picture);
         }
-        let repeat_label = match part {
-            (None, _) => "Repeat from here",
-            (Some(_), None) => "Repeat until here",
-            _ => "Stop repeating",
-        };
-        if row(ui, tr(&ctx, repeat_label), End::Text("A"), true, p) {
-            act = Some(Act::RepeatPart);
-            ui.close();
-        }
+        act = repeat_rows(ui, part, p).or(act);
         divider(ui, p);
 
         let on_top = self.player.on_top[0];
@@ -638,15 +650,7 @@ impl App {
             act = Some(Act::SavePicture);
             ui.close();
         }
-        let label = match part {
-            (None, _) => "Repeat from here",
-            (Some(_), None) => "Repeat until here",
-            _ => "Stop repeating",
-        };
-        if row(ui, tr(&ctx, label), End::Text("A"), true, p) {
-            act = Some(Act::RepeatPart);
-            ui.close();
-        }
+        act = repeat_rows(ui, part, p).or(act);
         divider(ui, p);
         let on_top = self.player.on_top[0];
         if row(ui, tr(&ctx, "Always on top"), End::Check(on_top), true, p) {

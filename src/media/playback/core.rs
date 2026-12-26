@@ -16,8 +16,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-/// Pictures that wait for their turn, in bytes.
-const QUEUE: usize = 24 * 1024 * 1024;
+/// Pictures that wait for their turn, in bytes. FFmpeg has more of them ready, and there they take
+/// up less than half as much.
+const QUEUE: usize = 8 * 1024 * 1024;
 /// Pictures kept to step back to while paused, in bytes.
 const KEPT: usize = 24 * 1024 * 1024;
 pub const MOST_KEPT: usize = 8;
@@ -184,6 +185,8 @@ pub struct Core {
     pub place: u64,
     pub jumped: Option<Instant>,
     pub is_scrubbing: bool,
+    /// The last jump started a part again. No other picture may come in between.
+    pub is_repeating: bool,
     pub clock: Clock,
     pub run: Run,
     pub video: Option<Feed>,
@@ -208,7 +211,7 @@ pub struct Core {
     /// Decode a few pictures more, to step back to.
     pub is_stepping_back: bool,
     /// Memory to use again.
-    spare: Vec<Arc<Vec<u8>>>,
+    spare: Option<Arc<Vec<u8>>>,
     pub subtitles: Vec<Track>,
     pub subs: Option<Subs>,
     /// Decoders were stopped because nothing happened for a long time.
@@ -251,6 +254,7 @@ impl Shared {
                 place: 1,
                 jumped: None,
                 is_scrubbing: false,
+                is_repeating: false,
                 clock: Clock::new(start),
                 run: Run::Waiting,
                 video: None,
@@ -266,7 +270,7 @@ impl Shared {
                 kept: VecDeque::new(),
                 steps: 0,
                 is_stepping_back: false,
-                spare: Vec::new(),
+                spare: None,
                 subtitles: Vec::new(),
                 subs: None,
                 is_parked: false,
@@ -357,11 +361,9 @@ impl Shared {
         } else if is_next {
             return Need::NotThis;
         }
-        let memory = core.spare.iter().position(|spare| {
-            // Nobody else holds on to it.
-            spare.len() == len && Arc::strong_count(spare) == 1
-        });
-        let memory = memory.map(|i| core.spare.swap_remove(i));
+        // Unless somebody else holds on to it.
+        let is_free = |spare: &Arc<Vec<u8>>| spare.len() == len && Arc::strong_count(spare) == 1;
+        let memory = core.spare.take().filter(is_free);
         drop(core);
         Need::This(memory.unwrap_or_else(|| Arc::new(vec![0; len])))
     }
@@ -503,9 +505,8 @@ impl Core {
     }
 
     fn recycle(&mut self, picture: Picture) {
-        if self.spare.len() < 4 {
-            self.spare.push(picture.frame.pixels);
-        }
+        // One is enough, and an older one may be from before the size changed.
+        self.spare = Some(picture.frame.pixels);
     }
 
     pub fn jump(&mut self, to: f64, now: Instant) {
@@ -520,6 +521,7 @@ impl Core {
         self.is_scrubbing = self
             .jumped
             .is_some_and(|last| now.saturating_duration_since(last) < SCRUBBING);
+        self.is_repeating = false;
         self.jumped = Some(now);
         self.place += 1;
         self.clock.set(to);
@@ -852,7 +854,8 @@ impl Core {
                         .jumped
                         .is_some_and(|t| now.saturating_duration_since(t) > IMPATIENT);
                 // One is enough, unless nothing better comes.
-                if is_over || !feed.was_shown && (can_glimpse || is_long) {
+                let is_welcome = !self.is_repeating && (can_glimpse || is_long);
+                if is_over || !feed.was_shown && is_welcome {
                     feed.was_shown = true;
                     self.show(picture, now);
                 } else {
@@ -905,7 +908,7 @@ impl Core {
         let feed = self
             .video
             .as_ref()
-            .filter(|f| !self.is_exact && !f.was_shown)?;
+            .filter(|f| !self.is_exact && !self.is_repeating && !f.was_shown)?;
         let (_, since) = feed.glimpse.as_ref()?;
         Some(GLIMPSE_AFTER.saturating_sub(now.saturating_duration_since(*since)))
     }

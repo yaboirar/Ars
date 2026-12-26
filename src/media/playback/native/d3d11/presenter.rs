@@ -1,6 +1,7 @@
 //! The swap chain of the player window. The video goes straight into its back buffer,
 //! and the interface, a premultiplied-alpha BGRA picture, is blended on top. That picture is only
 //! uploaded where it changes, and is not there at all while nothing is on the video.
+use super::lens::Lens;
 use super::*;
 use std::sync::OnceLock;
 
@@ -19,6 +20,7 @@ const D3D11_COLOR_WRITE_ENABLE_ALL: u8 = 15;
 const D3D11_CULL_NONE: u32 = 1;
 const D3D11_FILL_SOLID: u32 = 3;
 const D3D11_FILTER_MIN_MAG_MIP_POINT: u32 = 0;
+const D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT: u32 = 0x14;
 const D3D11_TEXTURE_ADDRESS_CLAMP: u32 = 3;
 const D3D11_COMPARISON_NEVER: u32 = 1;
 const D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST: u32 = 4;
@@ -130,6 +132,29 @@ struct Scaler {
     inputs: Vec<(u32, ComPtr)>,
 }
 
+/// The driver cannot draw past the edges of the window. Returns the part of a picture of `size` that
+/// is seen, and where that goes.
+fn part_in_window(
+    size: [i32; 2],
+    place: [i32; 4],
+    seen: [i32; 4],
+    window: [u32; 2],
+) -> Option<([i32; 4], [i32; 4])> {
+    let (mut part, mut to) = ([0; 4], [0; 4]);
+    for i in 0..2 {
+        let (first, last) = (place[i], place[i + 2]);
+        to[i] = seen[i].max(first).max(0);
+        to[i + 2] = seen[i + 2].min(last).min(window[i] as i32);
+        if to[i] >= to[i + 2] {
+            return None;
+        }
+        let at = |x: i32| f64::from(x - first) * f64::from(size[i]) / f64::from(last - first);
+        part[i] = (at(to[i]).round() as i32).clamp(0, size[i] - 1);
+        part[i + 2] = (at(to[i + 2]).round() as i32).clamp(part[i] + 1, size[i]);
+    }
+    Some((part, to))
+}
+
 /// The interface on the card.
 struct Overlay {
     size: [u32; 2],
@@ -137,6 +162,28 @@ struct Overlay {
     view: ComPtr,
     /// What `digest` said about every tile when it was sent, row by row.
     tiles: Vec<u64>,
+}
+
+impl Overlay {
+    /// The parts that have anything on them, which are not more than a few.
+    fn filled(&self) -> Vec<[i32; 4]> {
+        let columns = (self.size[0] as usize).div_ceil(TILE);
+        let mut parts: Vec<[i32; 4]> = Vec::new();
+        for (y, row) in self.tiles.chunks_exact(columns.max(1)).enumerate() {
+            let Some(first) = row.iter().position(|tile| *tile != 0) else {
+                continue;
+            };
+            let end = row.iter().rposition(|tile| *tile != 0).unwrap_or(first) + 1;
+            let edge = |tile: usize, side: u32| ((tile * TILE) as i32).min(side as i32);
+            let [left, right] = [first, end].map(|x| edge(x, self.size[0]));
+            let [top, bottom] = [y, y + 1].map(|y| edge(y, self.size[1]));
+            match parts.last_mut() {
+                Some(last) if [last[0], last[2], last[3]] == [left, right, top] => last[3] = bottom,
+                _ => parts.push([left, top, right, bottom]),
+            }
+        }
+        parts
+    }
 }
 
 /// The interface is sent in squares of this many pixels, and only those that look different.
@@ -173,12 +220,15 @@ pub struct Presenter {
     swap_chain: ComPtr,
     back: Option<BackBuffer>,
     overlay: Option<Overlay>,
+    /// Draws the video. The driver does it instead when this is not there or cannot.
+    lens: Option<Lens>,
     scaler: Option<Scaler>,
     vertex_shader: ComPtr,
     pixel_shader: ComPtr,
     blend: ComPtr,
     rasterizer: ComPtr,
-    sampler: ComPtr,
+    /// One takes the pixels as they are, and the other one mixes them.
+    samplers: [ComPtr; 2],
 }
 
 impl Presenter {
@@ -310,6 +360,7 @@ impl Presenter {
             fill_mode: D3D11_FILL_SOLID,
             cull_mode: D3D11_CULL_NONE,
             depth_clip_enable: 1,
+            scissor_enable: 1,
             ..Default::default()
         };
         let rasterizer = made(|out| unsafe {
@@ -321,8 +372,8 @@ impl Presenter {
                 out,
             )
         })?;
-        let sampler_desc = SamplerDesc {
-            filter: D3D11_FILTER_MIN_MAG_MIP_POINT,
+        let sampler_desc = |filter: u32| SamplerDesc {
+            filter,
             address_u: D3D11_TEXTURE_ADDRESS_CLAMP,
             address_v: D3D11_TEXTURE_ADDRESS_CLAMP,
             address_w: D3D11_TEXTURE_ADDRESS_CLAMP,
@@ -330,17 +381,25 @@ impl Presenter {
             max_lod: f32::MAX,
             ..Default::default()
         };
-        let sampler = made(|out| unsafe {
-            call!(
-                device.device,
-                23,
-                fn(*const SamplerDesc, *mut *mut c_void) -> HRESULT,
-                &sampler_desc,
-                out,
-            )
-        })?;
+        let sampler = |filter: u32| {
+            made(|out| unsafe {
+                call!(
+                    device.device,
+                    23,
+                    fn(*const SamplerDesc, *mut *mut c_void) -> HRESULT,
+                    &sampler_desc(filter),
+                    out,
+                )
+            })
+        };
+        let samplers = [
+            sampler(D3D11_FILTER_MIN_MAG_MIP_POINT)?,
+            sampler(D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT)?,
+        ];
+        let lens = Lens::new(&device);
         let mut presenter = Self {
             device,
+            lens,
             swap_chain,
             back: None,
             overlay: None,
@@ -349,7 +408,7 @@ impl Presenter {
             pixel_shader,
             blend,
             rasterizer,
-            sampler,
+            samplers,
         };
         presenter.fit([width, height]).ok()?;
         Some(presenter)
@@ -558,6 +617,15 @@ impl Presenter {
         let texture = frame.texture();
         let desc = texture_desc(texture).ok_or("An empty picture")?;
         let back = self.back.as_ref().ok_or("No back buffer")?;
+        let lens = self.lens.as_mut();
+        let is_ready = lens.and_then(|lens| lens.take(&self.device, frame, &desc, place));
+        if is_ready.is_some()
+            && let Some((shader, views, look)) = self.lens.as_ref().and_then(Lens::parts)
+        {
+            self.draw_with(shader, views, Some(look), place, &[seen]);
+            self.scaler = None;
+            return Ok(());
+        }
         let input = [desc.width, desc.height];
         let scaler = match self.scaler.take() {
             Some(scaler) if scaler.input == input && scaler.generation == frame.generation => {
@@ -603,26 +671,15 @@ impl Presenter {
             right,
             bottom,
         };
-        let whole = [
-            0,
-            0,
+        let size = [
             frame.width.min(desc.width) as i32,
             frame.height.min(desc.height) as i32,
         ];
-        let [width, height] = back.size.map(|side| side as i32);
-        let seen = [
-            seen[0].clamp(0, width),
-            seen[1].clamp(0, height),
-            seen[2].clamp(0, width),
-            seen[3].clamp(0, height),
-        ];
-        self.device.configure_vp(
-            &scaler.vp,
-            frame.color,
-            rect(whole),
-            rect(place),
-            rect(seen),
-        );
+        let Some((part, place)) = part_in_window(size, place, seen, back.size) else {
+            return Ok(());
+        };
+        let (part, place) = (rect(part), rect(place));
+        (self.device).configure_vp(&scaler.vp, frame.color, part, place, place);
         self.device
             .vp_blt(&scaler.vp, &scaler.output, &scaler.inputs[index].1)
             .ok_or_else(|| "VideoProcessorBlt failed".into())
@@ -632,19 +689,43 @@ impl Presenter {
         let (Some(overlay), Some(back)) = (&self.overlay, &self.back) else {
             return;
         };
+        let window = [0, 0, back.size[0] as i32, back.size[1] as i32];
+        let views = std::slice::from_ref(&overlay.view);
+        // Most of the interface is empty while a video plays.
+        self.draw_with(&self.pixel_shader, views, None, window, &overlay.filled());
+    }
+
+    /// Draws what `shader` makes of `views` onto `place`, but only inside of `areas`. A `look` says
+    /// that it is a video, which covers what is below it.
+    fn draw_with(
+        &self,
+        shader: &ComPtr,
+        views: &[ComPtr],
+        look: Option<&ComPtr>,
+        place: [i32; 4],
+        areas: &[[i32; 4]],
+    ) {
+        let Some(back) = &self.back else { return };
         let context = &self.device.context;
         let viewport = Viewport {
-            width: back.size[0] as f32,
-            height: back.size[1] as f32,
+            top_left_x: place[0] as f32,
+            top_left_y: place[1] as f32,
+            width: (place[2] - place[0]).max(0) as f32,
+            height: (place[3] - place[1]).max(0) as f32,
+            min_depth: 0.0,
             max_depth: 1.0,
-            ..Default::default()
         };
-        let (target, view, sampler, nothing) = (
+        let (target, look_ptr) = (
             back.target.as_ptr(),
-            overlay.view.as_ptr(),
-            self.sampler.as_ptr(),
-            null_mut(),
+            look.map_or(null_mut(), ComPtr::as_ptr),
         );
+        let sampler = self.samplers[usize::from(look.is_some())].as_ptr();
+        let blend = look.map_or(self.blend.as_ptr(), |_| null_mut());
+        let mut inputs = [null_mut(); 2];
+        for (input, view) in inputs.iter_mut().zip(views) {
+            *input = view.as_ptr();
+        }
+        let nothing = [null_mut::<c_void>(); 2];
         unsafe {
             call!(
                 context,
@@ -660,13 +741,13 @@ impl Presenter {
                 context,
                 35,
                 fn(*mut c_void, *const [f32; 4], u32),
-                self.blend.as_ptr(),
+                blend,
                 null(),
                 u32::MAX,
             );
             call!(context, 17, fn(*mut c_void), null_mut());
             call!(context, 24, fn(u32), D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            let (vertex, pixel) = (self.vertex_shader.as_ptr(), self.pixel_shader.as_ptr());
+            let (vertex, pixel) = (self.vertex_shader.as_ptr(), shader.as_ptr());
             call!(
                 context,
                 11,
@@ -683,7 +764,8 @@ impl Presenter {
                 null(),
                 0
             );
-            call!(context, 8, fn(u32, u32, *const *mut c_void), 0, 1, &view);
+            let views = inputs.as_ptr();
+            call!(context, 8, fn(u32, u32, *const *mut c_void), 0, 2, views);
             call!(
                 context,
                 10,
@@ -692,9 +774,27 @@ impl Presenter {
                 1,
                 &sampler
             );
-            call!(context, 13, fn(u32, u32), 3, 0);
-            // It must not be in use when the next part is uploaded.
-            call!(context, 8, fn(u32, u32, *const *mut c_void), 0, 1, &nothing);
+            call!(
+                context,
+                16,
+                fn(u32, u32, *const *mut c_void),
+                0,
+                1,
+                &look_ptr
+            );
+            for &[left, top, right, bottom] in areas {
+                let area = RECT {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                };
+                call!(context, 45, fn(u32, *const RECT), 1, &area);
+                call!(context, 13, fn(u32, u32), 3, 0);
+            }
+            // They must not be in use when the next picture is copied or uploaded.
+            let nothing = nothing.as_ptr();
+            call!(context, 8, fn(u32, u32, *const *mut c_void), 0, 2, nothing);
         }
     }
 }
@@ -785,6 +885,55 @@ mod tests {
                 assert!(seen(&presenter).iter().all(|p| p[..3] == background[..3]));
                 presenter.present([32, 32], background, None).unwrap();
             }
+        }
+    }
+
+    /// Also when it gets smaller or larger, and when only a part of it is seen.
+    #[test]
+    fn a_video_looks_the_same_with_our_shader_and_with_the_driver() {
+        let Some(device) = SharedDevice::create() else {
+            return;
+        };
+        let picture = crate::media::playback::native::tests::one_picture(&device);
+        let Some(picture) = picture.and_then(|frame| frame.gpu) else {
+            return;
+        };
+        let (w, h) = (picture.width as i32, picture.height as i32);
+        let window = hidden_window();
+        let places = [
+            [0, 0, w, h],
+            [0, 0, w / 2, h / 2],
+            [10, 5, 10 + w / 3, 5 + h / 3],
+            [-w / 2, -h / 2, w + w / 2, h + h / 2],
+        ];
+        let size = [picture.width, picture.height];
+        let mut presenter = Presenter::open(Arc::clone(&device), window.0, size, false).unwrap();
+        for place in places {
+            let seen_part = [
+                place[0].max(0),
+                place[1].max(0),
+                place[2].min(w),
+                place[3].min(h),
+            ];
+            let mut pictures = Vec::new();
+            for is_ours in [true, false] {
+                presenter.lens = Lens::new(&device).filter(|_| is_ours);
+                let video = Some((&*picture, place, seen_part));
+                let drawn = presenter.draw(size, [0, 0, 0, 255], video);
+                drawn.unwrap_or_else(|e| panic!("{place:?}, ours {is_ours}: {e}"));
+                assert_eq!(presenter.scaler.is_none(), is_ours, "{place:?}");
+                pictures.push(seen(&presenter));
+            }
+            let pixels = pictures[0].iter().zip(&pictures[1]);
+            let off = pixels.map(|(a, b)| (0..3).map(|i| a[i].abs_diff(b[i])).max().unwrap());
+            let off: Vec<u8> = off.collect();
+            let mean = off.iter().map(|v| f64::from(*v)).sum::<f64>() / off.len() as f64;
+            let far = off.iter().filter(|v| **v > 40).count() as f64 / off.len() as f64;
+            assert!(
+                mean < 4.0 && far < 0.04,
+                "{place:?}: {mean:.2} on average, {far:.3} far off"
+            );
+            println!("{place:?}: {mean:.2} on average, {far:.4} far off");
         }
     }
 

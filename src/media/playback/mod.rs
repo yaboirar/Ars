@@ -19,7 +19,6 @@ mod clock;
 mod control;
 mod core;
 mod decode;
-#[cfg(windows)]
 pub mod native;
 mod nut;
 mod pixels;
@@ -28,8 +27,11 @@ mod sound;
 #[cfg(test)]
 mod tests;
 
+pub use native::SharedDevice;
 #[cfg(windows)]
-pub use native::{GpuFrame, Presenter, SharedDevice};
+pub use native::get_ready;
+#[cfg(windows)]
+pub use native::{GpuFrame, Presenter};
 #[cfg(not(windows))]
 #[derive(Clone, Debug)]
 pub struct GpuFrame;
@@ -183,18 +185,15 @@ impl Drop for Alive {
 #[cfg_attr(test, allow(dead_code))]
 enum EngineKind {
     Legacy(Box<LegacyPlayback>),
-    #[cfg(windows)]
     Native(Box<native::NativePlayback>),
 }
 
 pub struct Playback {
     kind: EngineKind,
-    #[cfg(windows)]
     spare: Spare,
 }
 
 /// What it takes to go on in the other engine.
-#[cfg(windows)]
 struct Spare {
     ffmpeg: FfmpegPaths,
     path: PathBuf,
@@ -278,6 +277,13 @@ impl LegacyPlayback {
 
     fn seek(&mut self, to: f64) {
         self.change(|core, now| core.jump(to, now));
+    }
+
+    fn repeat_from(&mut self, from: f64) {
+        self.change(|core, now| {
+            core.jump(from, now);
+            core.is_repeating = true;
+        });
     }
 
     fn step(&mut self, forward: bool) {
@@ -415,8 +421,8 @@ impl Drop for LegacyPlayback {
 }
 
 impl Playback {
-    /// Opens `path` and starts at `start` seconds. Returns at once; problems show up in `state`.
-    #[cfg(any(not(windows), test))]
+    /// Opens `path` in the engine for everything. Returns at once; problems show up in `state`.
+    #[cfg(test)]
     pub fn open(
         ffmpeg: FfmpegPaths,
         path: PathBuf,
@@ -427,7 +433,6 @@ impl Playback {
         let start = sane(start, 0.0..=f64::MAX, 0.0);
         let settings = settings.sane();
         Self {
-            #[cfg(windows)]
             spare: Spare {
                 ffmpeg: ffmpeg.clone(),
                 path: path.clone(),
@@ -443,11 +448,11 @@ impl Playback {
         }
     }
 
-    /// Opens `path` using the zero-copy in-process D3D11 + FFmpeg LGPLv3 engine when available,
-    /// falling back transparently to the legacy `ffmpeg.exe` engine otherwise.
-    #[cfg(windows)]
+    /// Opens `path` and starts at `start` seconds, with the FFmpeg libraries inside of Ars when
+    /// they can play it, and with FFmpeg programs otherwise. Returns at once; problems show up in
+    /// `state`.
     #[cfg_attr(test, allow(dead_code))]
-    pub fn open_with_d3d11(
+    pub fn open_light(
         ffmpeg: FfmpegPaths,
         path: PathBuf,
         start: f64,
@@ -473,7 +478,6 @@ impl Playback {
 
     /// Goes on in the other engine when this one cannot do what was asked for, and comes back as
     /// soon as it can: the native one needs far less of the computer.
-    #[cfg(windows)]
     fn choose_engine(&mut self) {
         match &self.kind {
             EngineKind::Native(native) => {
@@ -497,7 +501,6 @@ impl Playback {
     }
 
     /// The subtitle has another place in the other engine, so it is chosen there again.
-    #[cfg(windows)]
     fn settings_to_go_on(&self) -> Settings {
         Settings {
             subtitle: None,
@@ -505,7 +508,6 @@ impl Playback {
         }
     }
 
-    #[cfg(windows)]
     fn shows_picture_subtitle(&self) -> bool {
         let chosen = self.settings().subtitle;
         let track = chosen.and_then(|i| self.info()?.subtitles.get(i));
@@ -513,7 +515,6 @@ impl Playback {
     }
 
     /// Replaces the engine. The one before it cleans up after itself, without anyone waiting.
-    #[cfg(windows)]
     fn go_on_in(&mut self, kind: EngineKind) {
         let chosen = self.settings().subtitle;
         let known = self.info().cloned();
@@ -556,7 +557,6 @@ impl Playback {
     pub fn state(&self) -> State {
         match &self.kind {
             EngineKind::Legacy(l) => l.state(),
-            #[cfg(windows)]
             EngineKind::Native(n) => n.state(),
         }
     }
@@ -564,11 +564,7 @@ impl Playback {
     /// `None` until the file has been looked at. Grows when a subtitle file is added.
     pub fn info(&self) -> Option<&Info> {
         match &self.kind {
-            #[cfg(windows)]
             EngineKind::Legacy(l) => l.info().or(self.spare.known.as_ref()),
-            #[cfg(not(windows))]
-            EngineKind::Legacy(l) => l.info(),
-            #[cfg(windows)]
             EngineKind::Native(n) => n.info().or(self.spare.known.as_ref()),
         }
     }
@@ -576,7 +572,6 @@ impl Playback {
     pub fn settings(&self) -> &Settings {
         match &self.kind {
             EngineKind::Legacy(l) => l.settings(),
-            #[cfg(windows)]
             EngineKind::Native(n) => n.settings(),
         }
     }
@@ -585,20 +580,17 @@ impl Playback {
     pub fn position(&self) -> f64 {
         match &self.kind {
             EngineKind::Legacy(l) => l.position(),
-            #[cfg(windows)]
             EngineKind::Native(n) => n.position(),
         }
     }
 
     /// Call on every redraw.
     pub fn poll(&mut self) -> Tick {
-        #[cfg(windows)]
         if let EngineKind::Native(_) = self.kind {
             self.choose_engine();
         }
         match &mut self.kind {
             EngineKind::Legacy(l) => l.poll(),
-            #[cfg(windows)]
             EngineKind::Native(n) => n.poll(),
         }
     }
@@ -606,7 +598,6 @@ impl Playback {
     pub fn play(&mut self) {
         match &mut self.kind {
             EngineKind::Legacy(l) => l.play(),
-            #[cfg(windows)]
             EngineKind::Native(n) => n.play(),
         }
     }
@@ -614,7 +605,6 @@ impl Playback {
     pub fn pause(&mut self) {
         match &mut self.kind {
             EngineKind::Legacy(l) => l.pause(),
-            #[cfg(windows)]
             EngineKind::Native(n) => n.pause(),
         }
     }
@@ -623,8 +613,16 @@ impl Playback {
     pub fn seek(&mut self, to: f64) {
         match &mut self.kind {
             EngineKind::Legacy(l) => l.seek(to),
-            #[cfg(windows)]
             EngineKind::Native(n) => n.seek(to),
+        }
+    }
+
+    /// Starts a part again. Nothing else is shown until its first picture is there.
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn repeat_from(&mut self, from: f64) {
+        match &mut self.kind {
+            EngineKind::Legacy(l) => l.repeat_from(from),
+            EngineKind::Native(n) => n.seek(from),
         }
     }
 
@@ -632,7 +630,6 @@ impl Playback {
     pub fn step(&mut self, forward: bool) {
         match &mut self.kind {
             EngineKind::Legacy(l) => l.step(forward),
-            #[cfg(windows)]
             EngineKind::Native(n) => n.step(forward),
         }
     }
@@ -640,7 +637,6 @@ impl Playback {
     pub fn set_volume(&mut self, volume: f32, muted: bool) {
         match &mut self.kind {
             EngineKind::Legacy(l) => l.set_volume(volume, muted),
-            #[cfg(windows)]
             EngineKind::Native(n) => n.set_volume(volume, muted),
         }
     }
@@ -649,41 +645,34 @@ impl Playback {
         let speed = sane_speed(speed);
         match &mut self.kind {
             EngineKind::Legacy(l) => l.set_speed(speed),
-            #[cfg(windows)]
             EngineKind::Native(n) => n.set_speed(speed),
         }
-        #[cfg(windows)]
         self.choose_engine();
     }
 
     pub fn set_audio(&mut self, track: Option<usize>) {
         match &mut self.kind {
             EngineKind::Legacy(l) => l.set_audio(track),
-            #[cfg(windows)]
             EngineKind::Native(n) => n.set_audio(track),
         }
     }
 
     pub fn set_subtitle(&mut self, track: Option<usize>) {
         self.set_engine_subtitle(track);
-        #[cfg(windows)]
         self.choose_engine();
     }
 
     fn set_engine_subtitle(&mut self, track: Option<usize>) {
         match &mut self.kind {
             EngineKind::Legacy(l) => l.set_subtitle(track),
-            #[cfg(windows)]
             EngineKind::Native(n) => n.set_subtitle(track),
         }
     }
 
     /// Adds a subtitle file and returns its place in `Info::subtitles`.
     pub fn add_subtitle_file(&mut self, file: PathBuf) -> usize {
-        #[cfg(windows)]
         self.spare.files.push(file.clone());
         let place = self.add_to_engine(file);
-        #[cfg(windows)]
         if let Some(info) = &mut self.spare.known
             && self.spare.files.len() == place + 1
         {
@@ -700,7 +689,6 @@ impl Playback {
     fn add_to_engine(&mut self, file: PathBuf) -> usize {
         match &mut self.kind {
             EngineKind::Legacy(l) => l.add_subtitle_file(file),
-            #[cfg(windows)]
             EngineKind::Native(n) => n.add_subtitle_file(file),
         }
     }
@@ -709,7 +697,6 @@ impl Playback {
         let [audio, subtitle] = [audio, subtitle].map(sane_delay);
         match &mut self.kind {
             EngineKind::Legacy(l) => l.set_delays(audio, subtitle),
-            #[cfg(windows)]
             EngineKind::Native(n) => n.set_delays(audio, subtitle),
         }
     }
@@ -718,7 +705,6 @@ impl Playback {
     pub fn set_size(&mut self, size: [u32; 2]) {
         match &mut self.kind {
             EngineKind::Legacy(l) => l.set_size(size),
-            #[cfg(windows)]
             EngineKind::Native(n) => n.set_size(size),
         }
     }
@@ -727,7 +713,6 @@ impl Playback {
     fn set_hardware(&mut self, on: bool) {
         match &mut self.kind {
             EngineKind::Legacy(l) => l.set_hardware(on),
-            #[cfg(windows)]
             EngineKind::Native(_) => {}
         }
     }
@@ -736,7 +721,6 @@ impl Playback {
     pub fn subtitles(&self) -> Vec<Line> {
         match &self.kind {
             EngineKind::Legacy(l) => l.subtitles(),
-            #[cfg(windows)]
             EngineKind::Native(n) => n.subtitles(),
         }
     }
@@ -745,18 +729,19 @@ impl Playback {
     pub fn subtitle_error(&self) -> Option<String> {
         match &self.kind {
             EngineKind::Legacy(l) => l.subtitle_error(),
-            #[cfg(windows)]
             EngineKind::Native(n) => n.subtitle_error(),
         }
     }
 
     /// Reads back the current GPU frame into CPU BGRA bytes on demand (for Save Picture).
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(any(test, not(windows)), allow(dead_code))]
     pub fn snapshot(&self) -> Option<VideoFrame> {
         match &self.kind {
             EngineKind::Legacy(_) => None,
             #[cfg(windows)]
             EngineKind::Native(n) => n.snapshot(),
+            #[cfg(not(windows))]
+            EngineKind::Native(_) => None,
         }
     }
 
@@ -764,13 +749,11 @@ impl Playback {
     fn shared(&self) -> &Arc<Shared> {
         match &self.kind {
             EngineKind::Legacy(l) => &l.shared,
-            #[cfg(windows)]
             EngineKind::Native(_) => unreachable!("legacy tests only"),
         }
     }
 }
 
-#[cfg(windows)]
 impl Spare {
     fn legacy(&self, at: f64, settings: Settings) -> EngineKind {
         EngineKind::Legacy(Box::new(LegacyPlayback::open(

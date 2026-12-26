@@ -2,12 +2,14 @@
 //!
 //! Each video frame stays on the card: the hardware video processor scales and color-converts
 //! FFmpeg's `ID3D11Texture2D` slice straight to where it is shown.
+mod lens;
 mod pace;
 mod presenter;
 
 pub use pace::Pace;
 pub use presenter::Presenter;
 
+use super::VideoColorSpace;
 use super::ffi::{self, AvFrame};
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -37,6 +39,7 @@ const DXGI_FORMAT_B8G8R8A8_UNORM: u32 = 87;
 const D3D11_USAGE_DEFAULT: u32 = 0;
 const D3D11_USAGE_STAGING: u32 = 3;
 const D3D11_BIND_RENDER_TARGET: u32 = 0x20;
+const D3D11_BIND_DECODER: u32 = 0x200;
 const D3D11_CPU_ACCESS_READ: u32 = 0x20000;
 const D3D11_MAP_READ: u32 = 1;
 const D3D11_VPIV_DIMENSION_TEXTURE2D: u32 = 1;
@@ -264,16 +267,6 @@ unsafe extern "C" fn ffmpeg_unlock(ctx: *mut c_void) {
     }
 }
 
-/// Video color signaling carried with each GPU frame.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum VideoColorSpace {
-    Bt601Studio,
-    Bt601Full,
-    Bt709Studio,
-    Bt709Full,
-    Bt2020Studio,
-}
-
 impl VideoColorSpace {
     fn dxgi(self) -> u32 {
         match self {
@@ -428,7 +421,29 @@ pub struct SharedDevice {
     lock: Box<CriticalLock>,
 }
 
+type Starting = std::thread::JoinHandle<Option<Arc<SharedDevice>>>;
+/// The device that `get_ready` asked for.
+static EARLY: std::sync::Mutex<Option<Starting>> = std::sync::Mutex::new(None);
+
+/// The driver and the libraries take longer to load than everything else at the start, so that
+/// happens while the window is made.
+#[cfg_attr(test, allow(dead_code))]
+pub fn get_ready() {
+    let device = std::thread::spawn(SharedDevice::create);
+    *EARLY.lock().unwrap_or_else(|e| e.into_inner()) = Some(device);
+    std::thread::spawn(ffi::api);
+}
+
 impl SharedDevice {
+    /// The one that is on its way already, or a new one.
+    pub fn take() -> Option<Arc<Self>> {
+        let early = EARLY.lock().unwrap_or_else(|e| e.into_inner()).take();
+        match early {
+            Some(early) => early.join().ok()?,
+            None => Self::create(),
+        }
+    }
+
     pub fn create() -> Option<Arc<Self>> {
         let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
         let mut device_raw: *mut c_void = null_mut();
@@ -495,6 +510,7 @@ impl SharedDevice {
             (*hwctx).lock = Some(ffmpeg_lock);
             (*hwctx).unlock = Some(ffmpeg_unlock);
             (*hwctx).lock_ctx = (&*self.lock as *const CriticalLock).cast_mut().cast();
+            (*hwctx).bind_flags = lens::decoder_flags(self);
             if (api.av_hwdevice_ctx_init)(hw_ref) < 0 {
                 let mut r = hw_ref;
                 (api.av_buffer_unref)(&mut r);
@@ -634,6 +650,8 @@ impl SharedDevice {
         unsafe {
             let progressive = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
             call!(context, 27, fn(*mut c_void, u32, u32), vp, 0, progressive);
+            // Otherwise the driver may sharpen and clean every picture, which costs a lot of power.
+            call!(context, 37, fn(*mut c_void, u32, i32), vp, 0, 0);
             if let Some(newer) = &self.video_context1 {
                 let screen = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
                 call!(newer, 74, fn(*mut c_void, u32, u32), vp, 0, color.dxgi());

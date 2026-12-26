@@ -260,13 +260,22 @@ fn begin(start: Start) -> f64 {
     if begin > 0.01 { begin } else { 0.0 }
 }
 
-/// How many threads software decoding should use, kept modest on light videos to save memory.
+/// So little for the processor that one core could do it.
+fn is_light(video: &VideoStream) -> bool {
+    load(video, 1.0) <= 0.75
+}
+
+/// How many threads software decoding should use. Each of them holds pictures of its own, and a
+/// fourth one makes a jump in a light video hardly any faster.
 fn software_threads(video: &VideoStream) -> Option<&'static str> {
     let cores = load(video, 1.0);
-    if cores <= 0.75 {
-        Some("4")
+    if is_light(video) {
+        Some("3")
     } else if cores <= 1.5 {
         Some("6")
+    } else if cores <= 4.0 && video.codec == "av1" {
+        // The decoder keeps more pictures the more threads it gets, and these are enough.
+        Some("4")
     } else {
         None
     }
@@ -294,6 +303,9 @@ pub fn video_command(
         command.args(["-hwaccel_output_format", format]);
     } else if let Some(threads) = software_threads(video) {
         command.args(["-threads", threads]);
+    }
+    if is_light(video) {
+        command.args(["-filter_threads", "1"]);
     }
     if look.left_out >= MOST_LEFT_OUT {
         command.args(["-skip_frame", "nokey"]);
@@ -355,9 +367,10 @@ pub fn video_command(
     Ok(command)
 }
 
-/// NUT keeps the time of every picture.
+/// NUT keeps the time of every picture. Four of them wait there until Ars has room.
 fn raw_output(command: &mut Command, layout: Layout) {
     command
+        .args(["-thread_queue_size", "4"])
         .args(["-c:v", "rawvideo", "-pix_fmt", layout.name()])
         .args(["-enc_time_base", "1/90000", "-flush_packets", "1"])
         .args(["-avioflags", "direct", "-f", "nut", "pipe:1"]);

@@ -1,5 +1,13 @@
 //! The thread that reads the file and decodes it. `None` always means: this engine cannot play it.
+#[cfg(not(windows))]
+use super::plain::{self, Painter};
 use super::*;
+
+/// A decoded picture, before it is known whether it will be shown.
+#[cfg(windows)]
+type Taken = QueuedFrame;
+#[cfg(not(windows))]
+type Taken = (f64, AvFrame);
 
 pub(super) fn run(
     shared: &Shared,
@@ -17,6 +25,11 @@ pub(super) fn run(
         .filter_map(|t| t.stream.map(|i| i as i32))
         .collect();
     let usual = usual_audio(&info);
+    #[cfg(not(windows))]
+    let painter = {
+        let shown = info.video.as_ref()?;
+        Painter::new([shown.width, shown.height], &meta)?
+    };
     {
         let mut st = shared.lock();
         let first = st.subtitles.len();
@@ -30,11 +43,11 @@ pub(super) fn run(
     }
     shared.repaint();
 
+    #[cfg(windows)]
     static GENERATION: AtomicU64 = AtomicU64::new(1);
     let mut worker = Worker {
         shared,
         api,
-        device,
         format,
         meta,
         video,
@@ -42,7 +55,13 @@ pub(super) fn run(
         usual,
         sound: None,
         frame: AvFrame::alloc(api)?,
+        #[cfg(windows)]
+        device,
+        #[cfg(windows)]
         pace: Pace::new(Arc::clone(device)),
+        #[cfg(not(windows))]
+        painter,
+        #[cfg(windows)]
         generation: GENERATION.fetch_add(1, Ordering::Relaxed),
         seek_gen: 0,
         target: 0.0,
@@ -51,6 +70,7 @@ pub(super) fn run(
         has_picture: false,
         is_first: true,
         is_untouched: true,
+        is_filling: true,
         is_read: false,
         delay: 0.0,
         shift: 0.0,
@@ -121,6 +141,22 @@ fn load_subtitle(shared: &Shared, ffmpeg: &FfmpegPaths, path: &Path) {
     shared.lock().subs = subs;
 }
 
+fn next_id() -> u64 {
+    static ID: AtomicU64 = AtomicU64::new(1);
+    ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// The third one makes a jump a quarter faster. More only take memory: each one holds several
+/// pictures.
+#[cfg(not(windows))]
+fn threads() -> c_int {
+    let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
+    if cores > 2 { 3 } else { 2 }
+}
+/// How many pictures the decoder for AV1 works on at once. A second one takes 30 MB.
+#[cfg(not(windows))]
+const AV1_DELAY: &CStr = c"1";
+
 pub(super) enum Next {
     /// It is in the frame that was passed in.
     Frame,
@@ -141,10 +177,13 @@ pub(super) struct Decoder {
     /// Failures in a row.
     errors: u32,
     is_done: bool,
+    /// A jump goes there. Pictures on the way are left out when no other one needs them.
+    pub(super) hurry_to: Option<i64>,
 }
 
 impl Decoder {
-    /// Decodes on the graphics card when there is a `device`.
+    /// Decodes on the graphics card, or else as well as the processor can, when there is a
+    /// `device`: the stream is a video.
     pub(super) fn open(
         api: &FfmpegApi,
         format: &AvFormat,
@@ -165,6 +204,15 @@ impl Decoder {
                 return None;
             }
             ffi::cc_set_pkt_timebase(context.0, time_base);
+            #[cfg(not(windows))]
+            if device.is_some() {
+                let is_av1 = ffi::par_codec_id(par) == ffi::AV_CODEC_ID_AV1;
+                ffi::cc_set_thread_count(context.0, threads());
+                if is_av1 {
+                    options.set(api, c"max_frame_delay", AV1_DELAY);
+                }
+            }
+            #[cfg(windows)]
             if let Some(device) = device {
                 ffi::cc_set_thread_count(context.0, 1);
                 ffi::cc_set_get_format(context.0, Some(pick_d3d11_format));
@@ -184,6 +232,7 @@ impl Decoder {
                 last: None,
                 errors: 0,
                 is_done: false,
+                hurry_to: None,
             })
         }
     }
@@ -217,6 +266,7 @@ impl Decoder {
                     if packet.is_none() && !is_read {
                         return Next::Hungry;
                     }
+                    self.leave_out(packet.as_ref());
                     self.bytes -= packet.as_ref().map_or(0, AvPacket::size);
                     let packet = packet.as_ref().map_or(null(), AvPacket::as_ptr);
                     unsafe { (api.avcodec_send_packet)(self.context.0, packet) }
@@ -227,6 +277,24 @@ impl Decoder {
         }
         self.is_done = true;
         Next::End
+    }
+
+    /// Lets the decoder skip `packet` when it is on the way of a jump, another one that comes
+    /// later is still early enough, and nothing needs its picture.
+    fn leave_out(&mut self, packet: Option<&AvPacket>) {
+        let Some(to) = self.hurry_to else { return };
+        let on_the_way = |time: i64| time != ffi::AV_NOPTS_VALUE && time <= to;
+        let is_covered = packet.is_some_and(|packet| {
+            let later = |other: &AvPacket| other.shown_at() > packet.shown_at();
+            on_the_way(packet.shown_at())
+                && (self.packets.iter()).any(|other| later(other) && on_the_way(other.shown_at()))
+        });
+        let which = if is_covered {
+            ffi::AVDISCARD_NONREF
+        } else {
+            ffi::AVDISCARD_DEFAULT
+        };
+        unsafe { ffi::cc_set_skip_frame(self.context.0, which) };
     }
 }
 
@@ -251,6 +319,7 @@ impl Sound {
 struct Worker<'a> {
     shared: &'a Shared,
     api: &'static FfmpegApi,
+    #[cfg(windows)]
     device: &'a Arc<SharedDevice>,
     format: AvFormat,
     meta: StreamMeta,
@@ -260,21 +329,27 @@ struct Worker<'a> {
     usual: usize,
     sound: Option<Sound>,
     frame: AvFrame,
+    #[cfg(windows)]
     pace: Pace,
+    #[cfg(windows)]
     generation: u64,
+    #[cfg(not(windows))]
+    painter: Painter,
     /// The jump that everything here belongs to.
     seek_gen: u64,
     /// Where that jump goes, and how much further back reading had to start for it.
     target: f64,
     back: f64,
     /// The last picture before `target`. It is the right one when the next one comes later.
-    before: Option<QueuedFrame>,
-    /// The graphics card does decode this file.
+    before: Option<Taken>,
+    /// The graphics card, or the processor in its place, does decode this file.
     has_picture: bool,
     /// No picture has been handed over since the jump.
     is_first: bool,
     /// Nothing has been read yet.
     is_untouched: bool,
+    /// More pictures are decoded, until there are enough of them.
+    is_filling: bool,
     /// The end of the file was reached.
     is_read: bool,
     delay: f64,
@@ -317,6 +392,9 @@ impl Worker<'_> {
         self.is_first = true;
         self.is_read = false;
         self.shift = 0.0;
+        let tick = (self.video.time_base.as_f64()).filter(|_| !self.meta.can_jump);
+        let place = self.target + self.meta.start_secs;
+        self.video.hurry_to = tick.map(|tick| (place / tick) as i64);
         self.change(|st| {
             st.audio = None;
             st.video_eof = false;
@@ -337,14 +415,22 @@ impl Worker<'_> {
     /// One small piece of work, so that commands never wait. Returns false when everything is
     /// full. `queued` pictures wait to be shown.
     fn work(&mut self, queued: usize) -> Option<bool> {
-        let wants_picture = queued < VIDEO_QUEUE_MAX && !self.video.is_done;
+        // A few at a time: the graphics card and this thread can rest longer in between.
+        if queued <= VIDEO_QUEUE_LOW {
+            self.is_filling = true;
+        } else if queued >= VIDEO_QUEUE_MAX {
+            self.is_filling = false;
+        }
+        let wants_picture = self.is_filling && !self.video.is_done;
         let wants_sound = self.sound.as_ref().is_some_and(Sound::wants_more);
         if !self.is_read {
             // One stream can be far ahead of the other in the file, but not endlessly.
             let sound = self.sound.as_ref().map_or(0, |s| s.decoder.packets.len());
             let has_video_room =
                 self.video.packets.len() < MAX_VIDEO_PKTS && self.video.bytes < MAX_VIDEO_BYTES;
-            if (wants_picture && self.video.packets.len() < 4 && sound < MAX_AUDIO_PKTS)
+            // Looking further ahead shows what a jump can leave out.
+            let ahead = if self.is_first { 16 } else { 4 };
+            if (wants_picture && self.video.packets.len() < ahead && sound < MAX_AUDIO_PKTS)
                 || (wants_sound && sound < 8 && has_video_room)
             {
                 self.read();
@@ -483,6 +569,7 @@ impl Worker<'_> {
                         return None;
                     }
                     let last = self.before.take().filter(|_| self.is_first);
+                    let last = last.and_then(|last| self.ready(last));
                     self.change(|st| {
                         st.frames.extend(last);
                         st.video_eof = true;
@@ -491,7 +578,11 @@ impl Worker<'_> {
                     return Some(true);
                 }
             }
-            if self.frame.format() != ffi::AV_PIX_FMT_D3D11 {
+            #[cfg(windows)]
+            let is_known = self.frame.format() == ffi::AV_PIX_FMT_D3D11;
+            #[cfg(not(windows))]
+            let is_known = plain::is_known(self.frame.format());
+            if !is_known {
                 if !self.has_picture {
                     return None;
                 }
@@ -501,8 +592,10 @@ impl Worker<'_> {
             let time = self.video.time_base.secs(self.frame.best_pts());
             let time = time.map_or(self.target, |t| (t - self.meta.start_secs).max(0.0));
             let picture = self.take_picture(time)?;
-            self.pace.keep(&picture.gpu);
-            if time < self.target - SAME {
+            let is_on_the_way = time < self.target - SAME;
+            #[cfg(windows)]
+            self.pace.keep(&picture.picture, is_on_the_way);
+            if is_on_the_way {
                 self.before = Some(picture);
                 continue;
             }
@@ -511,8 +604,12 @@ impl Worker<'_> {
                 if before.is_none() && self.go_further_back() {
                     return Some(true);
                 }
+                let before = before.and_then(|before| self.ready(before));
                 self.hand_over_pictures(before);
             }
+            self.video.hurry_to = None;
+            unsafe { ffi::cc_set_skip_frame(self.video.context.0, ffi::AVDISCARD_DEFAULT) };
+            let picture = self.ready(picture)?;
             self.hand_over_pictures(Some(picture));
             return Some(true);
         }
@@ -530,11 +627,34 @@ impl Worker<'_> {
         true
     }
 
-    fn take_picture(&mut self, time: f64) -> Option<QueuedFrame> {
-        static ID: AtomicU64 = AtomicU64::new(1);
+    #[cfg(not(windows))]
+    fn take_picture(&mut self, time: f64) -> Option<Taken> {
+        let next = AvFrame::alloc(self.api)?;
+        Some((time, std::mem::replace(&mut self.frame, next)))
+    }
+
+    /// Makes it as large as it is on the screen.
+    #[cfg(not(windows))]
+    fn ready(&mut self, (time, frame): Taken) -> Option<QueuedFrame> {
+        let room = self.shared.lock().settings.size;
+        let picture = self.painter.paint(&frame, &self.meta, room)?;
+        Some(QueuedFrame {
+            time,
+            id: next_id(),
+            picture: Arc::new(picture),
+        })
+    }
+
+    #[cfg(windows)]
+    fn ready(&mut self, picture: Taken) -> Option<QueuedFrame> {
+        Some(picture)
+    }
+
+    #[cfg(windows)]
+    fn take_picture(&mut self, time: f64) -> Option<Taken> {
         let frame = std::mem::replace(&mut self.frame, AvFrame::alloc(self.api)?);
-        let id = ID.fetch_add(1, Ordering::Relaxed);
-        let gpu = Arc::new(GpuFrame {
+        let id = next_id();
+        let picture = Arc::new(GpuFrame {
             width: frame.width().min(self.meta.width).max(1),
             height: frame.height().min(self.meta.height).max(1),
             frame,
@@ -543,7 +663,7 @@ impl Worker<'_> {
             color: self.meta.color,
             device: Arc::clone(self.device),
         });
-        Some(QueuedFrame { time, id, gpu })
+        Some(QueuedFrame { time, id, picture })
     }
 
     fn hand_over_pictures(&self, picture: Option<QueuedFrame>) {

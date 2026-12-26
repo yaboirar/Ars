@@ -93,6 +93,10 @@ pub fn command(program: &Path) -> Command {
         .args(["-v", "fatal", "-format_whitelist", FORMATS])
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    // The C library gives every thread a pool of its own, and each keeps what it does not need.
+    if cfg!(target_os = "linux") {
+        command.env("MALLOC_ARENA_MAX", "1");
+    }
     command
 }
 

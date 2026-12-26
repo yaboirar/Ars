@@ -328,6 +328,33 @@ fn playback_plays_to_the_end_with_the_right_pictures() {
     assert!(v.number() < 40);
 }
 
+/// A jump that takes long shows a glimpse of where it comes from. When a part starts again, that
+/// would flash up every time.
+#[test]
+fn playback_repeats_a_part_without_other_pictures_in_between() {
+    let Some(ffmpeg) = ffmpeg() else { return };
+    let _gate = together();
+    let folder = Folder::new("repeat");
+    let source = numbered("30", 20.0);
+    let args = "-f lavfi -i SOURCE -c:v libx264 -preset ultrafast -g 900";
+    let args: Vec<&str> = args
+        .split(' ')
+        .map(|arg| if arg == "SOURCE" { &source } else { arg })
+        .collect();
+    let clip = folder.make(&ffmpeg, "clip.mkv", &args);
+    let mut v = Viewer::open(&ffmpeg, &clip, 18.0, quiet());
+    v.wait("start", 20.0, |v| v.player.position() > 18.3);
+    for _ in 0..3 {
+        v.player.repeat_from(18.0);
+        v.last = 18.0;
+        v.wait("part", 20.0, |v| {
+            let number = v.number();
+            assert!((538..=600).contains(&number), "{number} came in between");
+            v.player.state() == State::Playing && v.player.position() > 18.3
+        });
+    }
+}
+
 #[test]
 fn playback_jumps_to_the_exact_picture() {
     let Some(ffmpeg) = ffmpeg() else { return };

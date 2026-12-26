@@ -133,6 +133,8 @@ Section "Ars" Core
   File "..\assets\screenshots\settings.png"
   File "..\assets\screenshots\naming-rules.png"
   File "..\assets\screenshots\player.png"
+  File "..\assets\screenshots\linux.png"
+  File "..\assets\screenshots\linux-player.png"
   SetOutPath "$INSTDIR"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   CreateDirectory "$SMPROGRAMS\Ars"

@@ -21,7 +21,7 @@ Ars can now play your videos, make them smaller, and cut them. Three new tools j
 Good to know:
 
 - **Your originals are kept.** The new tools save a new file, just like the others.
-- **Light.** In our test on Windows, the player needed about 55 MB of memory for a 1080p video.
+- **Light.** In our test on Windows, the player needed about 55 MB of memory for a 1080p video. On Linux without a graphics card, it was 100 to 130 MB.
 - **On Windows,** right-click a video and choose **Open with** to play it in Ars Player. You can also make it your default player.
 
 New icons:
@@ -34,6 +34,13 @@ Fixed:
 - Ars no longer hangs when a folder is on a network drive that isn't connected.
 - On Windows, a file that you open right after closing Ars no longer gets lost.
 - Ars Player no longer needs up to 60 MB more memory for a few seconds after you skip in a video. It also needs less while you watch, when you open a video, and when you move the mouse over it.
+- Ars Player needs much less of the processor and the graphics card, most of all while its buttons are on the video. In our test on Windows, that was a tenth of what it was before.
+- Skipping in a video is up to twice as fast, and videos open faster.
+- **Repeat from here** in the player now works right away and repeats until the end of the video. Before, nothing happened until you also picked where the part ends, and at the end of the video it just stopped.
+- On Windows, zooming into a video in the player no longer fails with some graphics cards.
+- The buttons of the player no longer stay on the video when the mouse is below the window.
+- On Linux, playing a video takes almost half the memory it did before, and less processor time.
+- On Linux, **Compress** now gives large videos the quality it promises. **High** once gave a 4K video no more than a 720p one.
 - Uninstalling Ars on Windows also removes what Windows had stored about its Start menu shortcuts.
 
 The Windows downloads include FFmpeg with x264 and x265, so as a whole they are under the GPLv3. The source code of Ars stays under the MIT license.

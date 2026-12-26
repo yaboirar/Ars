@@ -43,11 +43,11 @@ fn the_libraries_load_and_decode_d3d11_frame() {
         std::thread::sleep(Duration::from_millis(10));
     }
     let frame = got_frame.expect("decoded GPU frame");
-    assert!(frame.gpu.is_some());
+    assert_eq!(frame.gpu.is_some(), cfg!(windows));
     assert_eq!((frame.width, frame.height), (1920, 1080));
     let info = pb.info().expect("probe info");
     assert!(info.duration.is_some_and(|d| d > 50.0));
-    let snap = pb.snapshot().expect("CPU snapshot from GPU frame");
+    let snap = seen(&pb);
     assert_eq!(snap.pixels.len(), 1920 * 1080 * 4);
     assert!(
         snap.pixels
@@ -147,7 +147,7 @@ fn the_libraries_decode_hevc_10bit_sdr_and_respect_speed_fallback() {
     }
     let frame = got.expect("decoded hevc10 GPU frame");
     assert_eq!((frame.width, frame.height), (1920, 1080));
-    let snap = pb.snapshot().expect("hevc10 snapshot");
+    let snap = seen(&pb);
     assert!(
         snap.pixels
             .as_chunks::<4>()
@@ -163,13 +163,10 @@ fn switching_opus_audio_tracks_keeps_video_and_sound_running() {
     let Some(device) = SharedDevice::create() else {
         return;
     };
-    let ffmpeg_bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
-        .join("ffmpeg")
-        .join("ffmpeg.exe");
-    if !ffmpeg_bin.is_file() {
+    let Some(tools) = crate::media::install::discover_ffmpeg(&crate::engine::data_dir()) else {
         return;
-    }
+    };
+    let ffmpeg_bin = tools.ffmpeg;
     let dir = std::env::temp_dir().join(format!("ars-native-audio-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -346,7 +343,7 @@ fn speed_changes_and_seeks_never_deadlock() {
         ffmpeg: ffmpeg_bin,
         ffprobe: ffprobe_bin,
     };
-    let mut pb = super::super::Playback::open_with_d3d11(
+    let mut pb = super::super::Playback::open_light(
         paths,
         trailer,
         19.0,
@@ -468,7 +465,7 @@ impl Lab {
 
     fn open(&self, clip: &Path, settings: Settings) -> Option<super::super::Playback> {
         let device = SharedDevice::create()?;
-        Some(super::super::Playback::open_with_d3d11(
+        Some(super::super::Playback::open_light(
             self.paths.clone(),
             clip.to_owned(),
             0.0,
@@ -494,10 +491,26 @@ fn test_clip(secs: u32, codec: &str) -> String {
     )
 }
 
+/// What is on the screen now.
+fn seen(pb: &NativePlayback) -> VideoFrame {
+    #[cfg(windows)]
+    return pb.snapshot().expect("a picture from the graphics card");
+    #[cfg(not(windows))]
+    return pb
+        .shared
+        .lock()
+        .shown
+        .as_ref()
+        .expect("a picture")
+        .to_show();
+}
+
 fn silent() -> Settings {
     Settings {
         volume: 0.0,
         muted: true,
+        // No clip here is larger, so they all stay as they are.
+        size: [1920, 1080],
         ..Settings::default()
     }
 }
@@ -858,12 +871,13 @@ fn the_graphics_card_decodes_all_it_can() {
             "-hwaccel d3d11va -hwaccel_output_format d3d11 -c:v {decoder} -i {file} -frames:v 1 \
              -vf hwdownload,format={surface} -f rawvideo -"
         ));
-        if by_card.is_empty() {
+        if cfg!(windows) && by_card.is_empty() {
             println!("{name}: not on this graphics card");
             continue;
         }
         let start = Settings {
             paused: true,
+            size: [w, h],
             ..silent()
         };
         let Some(mut pb) = lab.open(&clip, start) else {
@@ -874,7 +888,7 @@ fn the_graphics_card_decodes_all_it_can() {
         assert!(is_native, "{name} is left to the other engine");
         pb.seek(0.51);
         until(&mut pb, name, 6.0, |pb| native(pb).shared.lock().exact);
-        let shown = pb.snapshot().unwrap();
+        let shown = seen(native(&pb));
         assert_eq!([shown.width, shown.height], [w, h], "{name}");
         let matrix = if h > 576 { "bt709" } else { "bt601" };
         let right = ask(format!(
@@ -975,6 +989,7 @@ fn a_jump_in_a_recording_is_fast_and_exact() {
     }
 }
 
+#[cfg(windows)]
 #[test]
 fn the_other_engine_goes_on_when_the_graphics_card_is_gone() {
     let Some(lab) = Lab::new("device") else {
@@ -1011,6 +1026,7 @@ fn a_saved_picture_has_the_shape_that_is_seen() {
     let clip = lab.make("clip.mkv", &part);
     let start = Settings {
         paused: true,
+        size: [720, 360],
         ..silent()
     };
     let Some(mut pb) = lab.open(&clip, start) else {
@@ -1019,7 +1035,7 @@ fn a_saved_picture_has_the_shape_that_is_seen() {
     until(&mut pb, "shows", 6.0, |pb| {
         native(pb).shared.lock().shown.is_some()
     });
-    let picture = pb.snapshot().unwrap();
+    let picture = seen(native(&pb));
     assert_eq!([picture.width, picture.height], [720, 360]);
     assert_eq!(picture.pixels.len(), 720 * 360 * 4);
     let last = picture.pixels.as_chunks::<4>().0.iter().rev().take(720);
@@ -1054,8 +1070,12 @@ fn sound_is_handed_over_for_its_own_time() {
 }
 
 /// A decoded picture on the graphics card, for tests of the window.
+#[cfg(windows)]
 pub(crate) fn one_picture(device: &Arc<SharedDevice>) -> Option<VideoFrame> {
-    let lab = Lab::new("one-picture")?;
+    // Several tests ask for one at the same time.
+    static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let count = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let lab = Lab::new(&format!("one-picture-{count}"))?;
     let start = Settings {
         paused: true,
         ..silent()
@@ -1063,7 +1083,7 @@ pub(crate) fn one_picture(device: &Arc<SharedDevice>) -> Option<VideoFrame> {
     let (tools, clip) = (lab.paths.clone(), lab.clip(1));
     let device = Some(Arc::clone(device));
     let mut pb =
-        super::super::Playback::open_with_d3d11(tools, clip, 0.0, start, Arc::new(|| {}), device);
+        super::super::Playback::open_light(tools, clip, 0.0, start, Arc::new(|| {}), device);
     let end = Instant::now() + Duration::from_secs(8);
     while Instant::now() < end {
         if let Some(frame) = pb.poll().frame {
@@ -1072,4 +1092,64 @@ pub(crate) fn one_picture(device: &Arc<SharedDevice>) -> Option<VideoFrame> {
         std::thread::sleep(Duration::from_millis(5));
     }
     None
+}
+
+/// Where the processor makes the pictures, they follow the window, also while nothing moves.
+#[cfg(not(windows))]
+#[test]
+fn pictures_are_as_large_as_the_window() {
+    let Some(lab) = Lab::new("window") else {
+        return;
+    };
+    let clip = lab.make(
+        "clip.mkv",
+        "-f lavfi -i testsrc2=duration=8:size=1920x1080:rate=24 -c:v libx264 -preset ultrafast \
+         -pix_fmt yuv420p",
+    );
+    let start = Settings {
+        size: [800, 450],
+        ..silent()
+    };
+    let Some(mut pb) = lab.open(&clip, start) else {
+        return;
+    };
+    let size = |pb: &super::super::Playback| {
+        let st = native(pb).shared.lock();
+        st.shown
+            .as_ref()
+            .map(|s| [s.picture.width, s.picture.height])
+    };
+    until(&mut pb, "plays", 6.0, |pb| pb.position() > 0.5);
+    assert_eq!(size(&pb), Some([800, 450]));
+    pb.set_size([1280, 720]);
+    until(&mut pb, "grows", 2.0, |pb| size(pb) == Some([1280, 720]));
+    assert_eq!(pb.state(), State::Playing);
+    pb.pause();
+    let at = pb.position();
+    pb.set_size([640, 360]);
+    until(&mut pb, "shrinks", 3.0, |pb| size(pb) == Some([640, 360]));
+    assert_eq!(pb.state(), State::Paused);
+    assert!((pb.position() - at).abs() < 0.1, "{at} {}", pb.position());
+}
+
+/// A jump leaves out what nobody sees, and still ends at the exact picture.
+#[test]
+fn a_long_way_to_a_picture_is_shortened() {
+    let Some(lab) = Lab::new("shorter") else {
+        return;
+    };
+    let clip = lab.make("clip.mkv", &test_clip(12, "libx264 -g 600 -bf 3"));
+    let start = Settings {
+        paused: true,
+        ..silent()
+    };
+    let Some(mut pb) = lab.open(&clip, start) else {
+        return;
+    };
+    for to in [10.0, 3.5, 11.25, 0.75] {
+        pb.seek(to);
+        until(&mut pb, "jumps", 6.0, |pb| native(pb).shared.lock().exact);
+        let shown = native(&pb).shared.lock().shown.as_ref().unwrap().time;
+        assert!((shown - to).abs() < 0.03, "{shown} instead of {to}");
+    }
 }

@@ -1462,7 +1462,21 @@ fn resize_icon_lanczos(src: &image::RgbaImage, size: u32) -> image::RgbaImage {
     out
 }
 
+/// The C library gives every thread a pool of its own, and each keeps what it does not need any
+/// more. Every video that is opened has new threads, so Ars would grow with each one. Pictures
+/// are big enough to be given back one by one.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn give_memory_back() {
+    // SAFETY: called once, before there is any other thread.
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 1);
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 256 * 1024);
+    }
+}
+
 fn main() -> eframe::Result {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    give_memory_back();
     let args: Vec<_> = std::env::args_os().collect();
     if args.get(1).is_some_and(|s| s == "--benchmark") {
         let dir = args.get(2).expect("Benchmark output directory");
@@ -1494,6 +1508,10 @@ fn main() -> eframe::Result {
     } else {
         (None, selection)
     };
+    #[cfg(windows)]
+    if is_player {
+        media::playback::get_ready();
+    }
     let settings = Settings::load(&data.join("settings.json"));
     let window_size = if is_player {
         ui::player_window_size(&data)

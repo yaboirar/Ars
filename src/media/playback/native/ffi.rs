@@ -4,12 +4,16 @@
 //! Every struct size, field offset, and enum value in this module was verified against the
 //! headers of FFmpeg 9.1. `installer/ffmpeg.ps1` says which build comes with Ars.
 #![allow(non_camel_case_types, clippy::upper_case_acronyms)]
+// Part of it is only for graphics cards on Windows.
+#![cfg_attr(not(windows), allow(dead_code))]
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
+#[cfg(windows)]
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW,
 };
@@ -63,6 +67,10 @@ pub const AV_FIELD_TB: c_int = 4;
 pub const AV_FIELD_BT: c_int = 5;
 
 pub const AVSEEK_FLAG_BACKWARD: c_int = 1;
+
+pub const AVDISCARD_DEFAULT: c_int = 0;
+/// Pictures that no other one needs.
+pub const AVDISCARD_NONREF: c_int = 8;
 
 pub const AV_PKT_DATA_DISPLAYMATRIX: c_int = 5;
 
@@ -317,6 +325,10 @@ pub unsafe fn cc_set_hw_device_ctx(cc: *mut c_void, ctx: *mut AVBufferRef) {
 pub unsafe fn cc_set_thread_count(cc: *mut c_void, count: c_int) {
     unsafe { write_at(cc, 656, count) }
 }
+/// Which pictures the decoder leaves out.
+pub unsafe fn cc_set_skip_frame(cc: *mut c_void, which: c_int) {
+    unsafe { write_at(cc, 704, which) }
+}
 pub unsafe fn cc_sample_rate(cc: *mut c_void) -> c_int {
     unsafe { read_at(cc, 344) }
 }
@@ -337,6 +349,10 @@ pub unsafe fn pkt_stream_index(pkt: *const c_void) -> c_int {
 // AVFrame offsets (sizeof = 424)
 pub unsafe fn frame_data(frame: *const c_void, idx: usize) -> *mut u8 {
     unsafe { read_at(frame, idx * 8) }
+}
+#[cfg(not(windows))]
+pub unsafe fn frame_linesize(frame: *const c_void, idx: usize) -> c_int {
+    unsafe { read_at(frame, 64 + idx * 4) }
 }
 /// One pointer for every channel, or one for all of them.
 pub unsafe fn frame_planes(frame: *const c_void) -> *const *const u8 {
@@ -391,12 +407,7 @@ macro_rules! libraries {
         unsafe fn load_from(dir: &Path) -> Option<FfmpegApi> {
             let mut libraries = Vec::new();
             $(
-                let library = Library::open(&dir.join(concat!($library, "-", $version, ".dll")))?;
-                let version: unsafe extern "C" fn() -> u32 =
-                    unsafe { library.function(concat!($library, "_version\0"))? };
-                if unsafe { version() } >> 16 != $version {
-                    return None;
-                }
+                let library = Library::load(dir, $library, $version)?;
                 $(let $name = unsafe { library.function(concat!(stringify!($name), "\0"))? };)*
                 libraries.push(library);
             )*
@@ -453,8 +464,62 @@ libraries! {
 unsafe impl Send for FfmpegApi {}
 unsafe impl Sync for FfmpegApi {}
 
-struct Library(HMODULE);
+/// One of the FFmpeg libraries.
+#[cfg(windows)]
+pub struct Library(HMODULE);
+#[cfg(not(windows))]
+pub struct Library(*mut c_void);
 
+// It is only a number to the system.
+unsafe impl Send for Library {}
+unsafe impl Sync for Library {}
+
+impl Library {
+    /// `None` when it is missing or is another version.
+    pub fn load(dir: &Path, name: &str, version: u32) -> Option<Self> {
+        let file = if cfg!(windows) {
+            format!("{name}-{version}.dll")
+        } else {
+            format!("lib{name}.so.{version}")
+        };
+        let library = Self::open(&dir.join(file))?;
+        // SAFETY: every library of FFmpeg has this function.
+        let found = unsafe {
+            let ask =
+                library.function::<unsafe extern "C" fn() -> u32>(&format!("{name}_version\0"))?;
+            ask() >> 16
+        };
+        (found == version).then_some(library)
+    }
+}
+
+#[cfg(not(windows))]
+impl Library {
+    fn open(path: &Path) -> Option<Self> {
+        use std::os::unix::ffi::OsStrExt;
+        let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+        // The libraries find each other by their names, once they are there.
+        let library = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+        // Only one that is there may be dropped.
+        (!library.is_null()).then(|| Self(library))
+    }
+
+    /// `name` ends with a zero. `T` has to be the type of that function.
+    pub unsafe fn function<T: Copy>(&self, name: &str) -> Option<T> {
+        const { assert!(size_of::<T>() == size_of::<usize>()) };
+        let function = unsafe { libc::dlsym(self.0, name.as_ptr().cast()) };
+        (!function.is_null()).then(|| unsafe { std::mem::transmute_copy(&function) })
+    }
+}
+
+#[cfg(not(windows))]
+impl Drop for Library {
+    fn drop(&mut self) {
+        unsafe { libc::dlclose(self.0) };
+    }
+}
+
+#[cfg(windows)]
 impl Library {
     fn open(path: &Path) -> Option<Self> {
         use std::os::windows::ffi::OsStrExt;
@@ -466,13 +531,14 @@ impl Library {
     }
 
     /// `name` ends with a zero. `T` has to be the type of that function.
-    unsafe fn function<T: Copy>(&self, name: &str) -> Option<T> {
+    pub unsafe fn function<T: Copy>(&self, name: &str) -> Option<T> {
         const { assert!(size_of::<T>() == size_of::<usize>()) };
         let function = unsafe { GetProcAddress(self.0, name.as_ptr())? };
         Some(unsafe { std::mem::transmute_copy(&function) })
     }
 }
 
+#[cfg(windows)]
 impl Drop for Library {
     fn drop(&mut self) {
         unsafe { FreeLibrary(self.0) };
@@ -484,15 +550,19 @@ pub fn candidate_dirs() -> Vec<PathBuf> {
     if let Ok(exe) = std::env::current_exe()
         && let Some(parent) = exe.parent()
     {
-        dirs.push(parent.join("ffmpeg"));
-        dirs.push(parent.to_path_buf());
+        if cfg!(windows) {
+            dirs.push(parent.join("ffmpeg"));
+            dirs.push(parent.to_path_buf());
+        } else {
+            // Beside the app, or where a package puts it. The programs look for them there too.
+            dirs.push(parent.join("lib"));
+            dirs.extend(parent.parent().map(|prefix| prefix.join("lib/ars/lib")));
+        }
     }
     if cfg!(any(debug_assertions, test)) {
-        dirs.push(
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("target")
-                .join("ffmpeg"),
-        );
+        let folder = if cfg!(windows) { "ffmpeg" } else { "lib" };
+        let target = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target");
+        dirs.push(target.join(folder));
     }
     dirs
 }
@@ -569,6 +639,12 @@ impl AvFrame {
 
     pub fn data(&self, idx: usize) -> *mut u8 {
         unsafe { frame_data(self.raw, idx) }
+    }
+
+    /// From one row to the next.
+    #[cfg(not(windows))]
+    pub fn row_bytes(&self, idx: usize) -> c_int {
+        unsafe { frame_linesize(self.raw, idx) }
     }
 
     pub fn planes(&self) -> *const *const u8 {
@@ -649,6 +725,11 @@ impl AvPacket {
     pub fn due(&self) -> i64 {
         let [pts, dts] = [PKT_PTS, PKT_DTS].map(|field| unsafe { read_at(self.raw, field) });
         if dts == AV_NOPTS_VALUE { pts } else { dts }
+    }
+
+    /// When its picture is shown.
+    pub fn shown_at(&self) -> i64 {
+        unsafe { read_at(self.raw, PKT_PTS) }
     }
 
     /// Moves both of its times.

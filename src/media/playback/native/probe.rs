@@ -33,7 +33,7 @@ fn has_rotation(par: *mut c_void) -> bool {
     false
 }
 
-/// Whether the graphics card can decode it and turn it into what is on the screen: plain colors,
+/// Whether it can be decoded and turned into what is on the screen without any help: plain colors,
 /// whole pictures, not turned.
 fn can_show(api: &FfmpegApi, par: *mut c_void) -> bool {
     let codec_id = unsafe { ffi::par_codec_id(par) };
@@ -54,7 +54,8 @@ fn can_show(api: &FfmpegApi, par: *mut c_void) -> bool {
         ffi::AV_PIX_FMT_YUV420P | ffi::AV_PIX_FMT_YUVJ420P | ffi::AV_PIX_FMT_NV12
     );
     // No graphics card decodes H.264 with 10 bits.
-    let is_known = is_plain || (is_deep && codec_id != ffi::AV_CODEC_ID_H264);
+    let is_known =
+        is_plain || (is_deep && (cfg!(not(windows)) || codec_id != ffi::AV_CODEC_ID_H264));
     let is_interlaced = matches!(
         unsafe { ffi::par_field_order(par) },
         ffi::AV_FIELD_TT | ffi::AV_FIELD_BB | ffi::AV_FIELD_TB | ffi::AV_FIELD_BT
@@ -68,7 +69,24 @@ fn can_show(api: &FfmpegApi, par: *mut c_void) -> bool {
         && !is_hdr
         && unsafe { ffi::par_color_space(par) } != ffi::AVCOL_SPC_RGB
         && !has_rotation(par)
-        && supports_d3d11va(api, decoder_for(api, codec_id))
+        && has_decoder(api, codec_id)
+}
+
+#[cfg(windows)]
+fn has_decoder(api: &FfmpegApi, codec_id: c_int) -> bool {
+    supports_d3d11va(api, decoder_for(api, codec_id))
+}
+
+#[cfg(not(windows))]
+fn has_decoder(api: &FfmpegApi, codec_id: c_int) -> bool {
+    !decoder_for(api, codec_id).is_null()
+}
+
+/// The processor has to do everything there, so what is too much for one or two cores is left to
+/// the other engine. That one can ask a graphics card, and leave out pictures.
+fn is_too_much([w, h]: [u32; 2], fps: f64) -> bool {
+    const MOST: f64 = 1920.0 * 1088.0 * 61.0;
+    cfg!(not(windows)) && f64::from(w) * f64::from(h) * fps > MOST
 }
 
 /// Files without a label are read the way every player does: by their size.
@@ -96,13 +114,14 @@ fn color_of(par: *mut c_void) -> VideoColorSpace {
 }
 
 pub(super) fn decoder_for(api: &FfmpegApi, codec_id: c_int) -> *const c_void {
-    if codec_id == ffi::AV_CODEC_ID_AV1 {
+    if cfg!(windows) && codec_id == ffi::AV_CODEC_ID_AV1 {
         // The usual one is dav1d, which leaves the graphics card out.
         return unsafe { (api.avcodec_find_decoder_by_name)(c"av1".as_ptr()) };
     }
     unsafe { (api.avcodec_find_decoder)(codec_id) }
 }
 
+#[cfg(windows)]
 fn supports_d3d11va(api: &FfmpegApi, codec: *const c_void) -> bool {
     if codec.is_null() {
         return false;
@@ -221,6 +240,9 @@ pub(super) fn look_at(api: &FfmpegApi, fmt: *mut c_void) -> Option<(Info, Stream
                     .as_f64()
                     .filter(|f| (1.0..=240.0).contains(f));
                 let fps = avg.or(rfr).unwrap_or(25.0);
+                if is_too_much([w, h], fps) {
+                    return None;
+                }
                 video_candidates.push((
                     flag(ffi::AV_DISPOSITION_DEFAULT),
                     u64::from(w) * u64::from(h),

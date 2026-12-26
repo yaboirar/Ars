@@ -10,6 +10,7 @@ pub(super) const WINDOW_BAR_H: f32 = 34.;
 /// Where the parts are that lie on the picture.
 #[derive(Clone, Copy)]
 pub(super) struct Places {
+    page: Rect,
     /// The part of the page beside the list.
     pub free: Rect,
     pub list: Option<Rect>,
@@ -48,6 +49,7 @@ impl Places {
             beside
         };
         Self {
+            page,
             free,
             list: list_open.then_some(list),
             play,
@@ -62,7 +64,9 @@ impl Places {
     }
 
     pub(super) fn is_over_controls(&self, pos: Pos2) -> bool {
-        pos.y > self.seek.top() || self.list.is_some_and(|list| list.contains(pos))
+        // On Linux, the mouse can be told to be somewhere outside of the window.
+        let is_below = self.page.contains(pos) && pos.y > self.seek.top();
+        is_below || self.list.is_some_and(|list| list.contains(pos))
     }
 }
 
@@ -383,6 +387,7 @@ impl App {
         let (played, played_w) = text(ui, clock(session.at), Color32::WHITE);
         let at = Pos2::new(row.left(), y - played.size().y * 0.5);
         ui.painter().galley(at, played, Color32::WHITE);
+        session.redraw_at = session.at.floor() + 1.;
         let Some(length) = session.length() else {
             return;
         };
@@ -464,6 +469,13 @@ impl App {
             Rect::from_min_max(Pos2::new(from, y - half), Pos2::new(to, y + half))
         };
         let x = x_of(session.at);
+        // The next pixel of the bar, or the next second of what is left.
+        let pixel = f64::from(area.width() * ctx.pixels_per_point())
+            .max(1.)
+            .recip()
+            * length;
+        let step = pixel.min((length - session.at).fract().abs() + 0.001);
+        session.redraw_at = session.redraw_at.min(session.at + step.max(0.1));
         // One piece for every chapter, with a small gap between them.
         let mut cuts = vec![area.left()];
         for chapter in session.info.iter().flat_map(|info| &info.chapters) {
@@ -481,7 +493,8 @@ impl App {
         }
         if let Some(from) = session.repeat_from {
             let start = x_of(from);
-            let end = session.repeat_to.map_or(start, x_of).max(start + 4.);
+            let end = session.repeat_to.map_or(area.right(), x_of);
+            let end = end.max(start + 4.);
             painter.rect_filled(line(start, end), half, p.accent_control);
         }
         painter.circle_filled(Pos2::new(x, y), 6. + 1.5 * grown, Color32::WHITE);

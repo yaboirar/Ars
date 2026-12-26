@@ -7,8 +7,12 @@ use std::time::{Duration, Instant};
 
 const D3D11_MAP_FLAG_DO_NOT_WAIT: u32 = 0x10_0000;
 const DXGI_ERROR_WAS_STILL_DRAWING: HRESULT = 0x887a_000a_u32 as HRESULT;
-/// The pictures that the card may have at the same time. With two it never runs out of work.
+/// The groups of pictures that the card may have at the same time. With two it never runs out of
+/// work.
 const AT_ONCE: usize = 2;
+/// How many pictures are in a group on the way of a jump. Asking about every single one would take
+/// longer than decoding it.
+const GROUP: usize = 3;
 const CHECK: Duration = Duration::from_micros(200);
 /// Nothing stops for a card that needs longer than this for one picture.
 const PATIENCE: Duration = Duration::from_millis(100);
@@ -24,6 +28,8 @@ pub struct Pace {
     device: Arc<SharedDevice>,
     corners: [Option<Corner>; AT_ONCE],
     next: usize,
+    /// How many pictures were sent since the last look.
+    sent: usize,
 }
 
 impl Pace {
@@ -32,12 +38,18 @@ impl Pace {
             device,
             corners: [const { None }; AT_ONCE],
             next: 0,
+            sent: 0,
         }
     }
 
     /// Takes every picture right after it was sent to the card, and waits until there is room
-    /// for another one.
-    pub fn keep(&mut self, picture: &GpuFrame) {
+    /// for more of them.
+    pub fn keep(&mut self, picture: &GpuFrame, is_on_the_way: bool) {
+        self.sent += 1;
+        if is_on_the_way && self.sent < GROUP {
+            return;
+        }
+        self.sent = 0;
         self.follow(picture);
         self.next = (self.next + 1) % AT_ONCE;
         self.wait();
@@ -142,7 +154,9 @@ mod tests {
         };
         let mut pace = Pace::new(Arc::clone(&device));
         for _ in 0..5 {
-            pace.keep(&picture);
+            for _ in 0..GROUP {
+                pace.keep(&picture, true);
+            }
             let waiting = pace.corners.iter().flatten().filter(|c| c.is_awaited);
             assert_eq!(waiting.count(), AT_ONCE - 1);
         }

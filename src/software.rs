@@ -32,6 +32,10 @@ enum Wake {
 }
 /// How often the app runs while nobody can see it: enough for its timers and for the next video.
 const HIDDEN_PAUSE: Duration = Duration::from_millis(30);
+/// The interface on a video takes up less memory after it has stayed the same for this long.
+const LAYER_REST: Duration = Duration::from_secs(2);
+/// The mouse can move a thousand times per second. This often is enough while a video plays.
+const MOUSE_PAUSE: Duration = Duration::from_millis(17);
 /// A covered window is still drawn this often, for its preview on the taskbar.
 const COVERED_REFRESH: Duration = Duration::from_secs(1);
 #[cfg(windows)]
@@ -121,12 +125,12 @@ struct Card {
 /// The interface only takes up memory for this long after it has changed. It has a picture of its
 /// own on the card, and drawing it again takes a few milliseconds.
 #[cfg(windows)]
-const INTERFACE_REST: Duration = Duration::from_secs(1);
+const INTERFACE_REST: Duration = Duration::from_secs(2);
 
 #[cfg(windows)]
 impl Card {
     fn new(window: &Window) -> Option<Self> {
-        let device = crate::media::playback::SharedDevice::create()?;
+        let device = crate::media::playback::SharedDevice::take()?;
         let size = window.inner_size();
         let size = [size.width, size.height];
         let handle = native_handle(window)?;
@@ -177,6 +181,27 @@ impl Card {
         Ok(!is_empty(region) || is_other_picture)
     }
 
+    /// Shows the next picture of the same video. The interface on it stays as it is. Returns false
+    /// when it does not go into the place of the last one.
+    fn next_picture(
+        &mut self,
+        size: [u32; 2],
+        background: [u8; 4],
+        frame: &VideoFrame,
+    ) -> Result<bool, String> {
+        let (Some(next), Some((shown, ..))) = (&frame.gpu, &mut self.video) else {
+            return Ok(false);
+        };
+        if [next.width, next.height] != [shown.width, shown.height] {
+            return Ok(false);
+        }
+        *shown = Arc::clone(next);
+        if self.changed.elapsed() > INTERFACE_REST {
+            self.interface = Vec::new();
+        }
+        self.present(size, background).map(|()| true)
+    }
+
     /// What `present` shows, as red, green, blue.
     fn picture(&self, size: [u32; 2], background: [u8; 4]) -> Vec<u8> {
         let nothing = vec![[0; 4]; size[0] as usize * size[1] as usize];
@@ -196,6 +221,250 @@ impl Card {
     }
 }
 
+/// The interface on a video that the processor draws. It rarely changes, while pictures of the
+/// video come many times per second, and most of it is empty.
+struct Layer {
+    /// All of it, or only the rows that have anything on them.
+    pixels: Vec<[u8; 4]>,
+    rows: Vec<Row>,
+    width: usize,
+    is_packed: bool,
+    /// When it last looked different.
+    changed: Instant,
+    /// What is where nothing else is.
+    background: [u8; 4],
+    video: CpuVideo,
+}
+
+/// Where a row of the layer lies in its memory, and the part of it that is not empty.
+#[derive(Clone, Copy, Default)]
+struct Row {
+    start: usize,
+    from: usize,
+    to: usize,
+}
+
+/// A picture in memory, where it goes, and the part of that which is seen.
+type CpuVideo = (VideoFrame, Area, Area);
+
+impl Layer {
+    fn new(video: CpuVideo) -> Self {
+        Self {
+            pixels: Vec::new(),
+            rows: Vec::new(),
+            width: 0,
+            is_packed: false,
+            changed: Instant::now(),
+            background: [0; 4],
+            video,
+        }
+    }
+
+    /// Finds out what looks different in the window. While there is a video in it, `layer` takes
+    /// the pieces. Without one they come back, and `scene` has to draw them.
+    fn take(
+        layer: &mut Option<Self>,
+        scene: &mut Scene,
+        size: [u32; 2],
+        pieces: Vec<egui::ClippedPrimitive>,
+        pixels_per_point: f32,
+        background: [u8; 4],
+    ) -> (Vec<egui::ClippedPrimitive>, Area) {
+        let video = pieces.iter().find_map(|p| cpu_video(p, pixels_per_point));
+        scene.start_over |= layer.is_some() != video.is_some();
+        scene.is_below_layer = video.is_some();
+        let Some(video) = video else {
+            *layer = None;
+            let changed = scene.changes(&pieces, size, pixels_per_point, background);
+            return (pieces, changed);
+        };
+        let layer = layer.get_or_insert_with(|| Self::new(video.clone()));
+        let changed = layer.draw(scene, size, pieces, pixels_per_point, background, video);
+        (Vec::new(), changed)
+    }
+
+    /// Takes over a new interface. Returns the part of the window that looks different now.
+    fn draw(
+        &mut self,
+        scene: &mut Scene,
+        size: [u32; 2],
+        pieces: Vec<egui::ClippedPrimitive>,
+        pixels_per_point: f32,
+        background: [u8; 4],
+        video: CpuVideo,
+    ) -> Area {
+        let [width, height] = size.map(|side| side as usize);
+        let (old, before, seen) = (&self.video.0, self.video.2, video.2);
+        let is_same = old.id == video.0.id && self.video.1 == video.1 && before == seen;
+        let picture = if is_same { NOTHING } else { join(before, seen) };
+        self.video = video;
+        self.background = background;
+        let region = scene.changes(&pieces, size, pixels_per_point, background);
+        if is_empty(region) {
+            self.rest();
+            return overlap(picture, scene.window);
+        }
+        if self.width != width || self.rows.len() != height {
+            self.width = width;
+            self.is_packed = false;
+            self.pixels = vec![[0; 4]; width * height];
+            self.rows = vec![Row::default(); height];
+        } else {
+            self.unpack();
+        }
+        scene.draw(&mut self.pixels, pieces, region, true);
+        self.changed = Instant::now();
+        let [_, top, _, bottom] = region.map(|v| v as usize);
+        for (y, row) in self.rows.iter_mut().enumerate() {
+            row.start = y * width;
+            if (top..bottom).contains(&y) {
+                let pixels = &self.pixels[row.start..row.start + width];
+                let is_there = |pixel: &[u8; 4]| *pixel != [0; 4];
+                row.from = pixels.iter().position(is_there).unwrap_or(width);
+                row.to = pixels
+                    .iter()
+                    .rposition(is_there)
+                    .map_or(row.from, |x| x + 1);
+            }
+        }
+        overlap(join(region, picture), scene.window)
+    }
+
+    /// Goes on to the next picture. Returns the part of the window where it is.
+    fn next_picture(&mut self, frame: &VideoFrame) -> Area {
+        self.video.0 = frame.clone();
+        self.rest();
+        self.video.2
+    }
+
+    /// Keeps only the rows with something on them once it has not changed for a while.
+    fn rest(&mut self) {
+        if self.is_packed || self.changed.elapsed() < LAYER_REST {
+            return;
+        }
+        let mut packed = Vec::new();
+        for row in &mut self.rows {
+            if row.from < row.to {
+                let start = packed.len();
+                packed.extend_from_slice(&self.pixels[row.start..row.start + self.width]);
+                row.start = start;
+            }
+        }
+        packed.shrink_to_fit();
+        self.pixels = packed;
+        self.is_packed = true;
+    }
+
+    fn unpack(&mut self) {
+        if !std::mem::take(&mut self.is_packed) {
+            return;
+        }
+        let packed = std::mem::take(&mut self.pixels);
+        self.pixels = vec![[0; 4]; self.width * self.rows.len()];
+        for (row, out) in self
+            .rows
+            .iter()
+            .zip(self.pixels.chunks_exact_mut(self.width))
+        {
+            if row.from < row.to {
+                out.copy_from_slice(&packed[row.start..row.start + self.width]);
+            }
+        }
+    }
+
+    /// Draws the video and what lies on it, but only inside of `region`. `out` is the window.
+    fn compose(&self, out: &mut [[u8; 4]], region: Area) {
+        let width = self.width;
+        let (frame, to, seen) = &self.video;
+        let seen = overlap(*seen, region);
+        let around = [
+            [region[0], region[1], region[2], seen[1]],
+            [region[0], seen[3], region[2], region[3]],
+            [region[0], seen[1], seen[0], seen[3]],
+            [seen[2], seen[1], region[2], seen[3]],
+        ];
+        let around = if is_empty(seen) {
+            &[region][..]
+        } else {
+            &around
+        };
+        for &area in around.iter().filter(|area| !is_empty(**area)) {
+            fill(out, width, area, self.background);
+        }
+        video_layer::draw(out, width, *to, seen, frame);
+        let [left, top, right, bottom] = region.map(|v| v.max(0) as usize);
+        let rows = self.rows.iter().enumerate().skip(top);
+        for (y, row) in rows.take(bottom.saturating_sub(top)) {
+            let (from, to) = (row.from.max(left), row.to.min(right));
+            if from < to {
+                let above = &self.pixels[row.start + from..row.start + to];
+                lay_over(&mut out[y * width + from..y * width + to], above);
+            }
+        }
+    }
+}
+
+/// Puts `above`, whose colors are already multiplied with their opacity, on `below`.
+fn lay_over(below: &mut [[u8; 4]], above: &[[u8; 4]]) {
+    #[cfg(target_arch = "x86_64")]
+    let (below, above) = {
+        let (four_below, below) = below.as_chunks_mut::<4>();
+        let (four_above, above) = above.as_chunks::<4>();
+        for (below, above) in four_below.iter_mut().zip(four_above) {
+            lay_four_over(below, above);
+        }
+        (below, above)
+    };
+    for (below, above) in below.iter_mut().zip(above) {
+        for (below, color) in below.iter_mut().zip(above) {
+            let rest = u16::from(*below) * u16::from(255 - above[3]) + 128;
+            *below = color.saturating_add(((rest + (rest >> 8)) >> 8) as u8);
+        }
+    }
+}
+
+/// The same for four pixels at once, with what every 64-bit processor from Intel and AMD has.
+#[cfg(target_arch = "x86_64")]
+fn lay_four_over(below: &mut [[u8; 4]; 4], above: &[[u8; 4]; 4]) {
+    use std::arch::x86_64::*;
+    // SAFETY: both are 16 bytes long, and SSE2 is always there.
+    unsafe {
+        let (from, to) = (above.as_ptr().cast(), below.as_mut_ptr().cast());
+        let above = _mm_loadu_si128(from);
+        let zero = _mm_setzero_si128();
+        if _mm_movemask_epi8(_mm_cmpeq_epi8(above, zero)) == 0xffff {
+            return;
+        }
+        // 255 minus the opacity of every pixel, in all four of its bytes.
+        let opacity = _mm_srli_epi32::<24>(above);
+        let opacity = _mm_or_si128(opacity, _mm_slli_epi32::<8>(opacity));
+        let opacity = _mm_or_si128(opacity, _mm_slli_epi32::<16>(opacity));
+        let rest = _mm_xor_si128(opacity, _mm_set1_epi8(-1));
+        let below = _mm_loadu_si128(to);
+        let mix = |below, rest| {
+            let mixed = _mm_add_epi16(_mm_mullo_epi16(below, rest), _mm_set1_epi16(128));
+            _mm_srli_epi16::<8>(_mm_add_epi16(mixed, _mm_srli_epi16::<8>(mixed)))
+        };
+        let first = mix(
+            _mm_unpacklo_epi8(below, zero),
+            _mm_unpacklo_epi8(rest, zero),
+        );
+        let second = mix(
+            _mm_unpackhi_epi8(below, zero),
+            _mm_unpackhi_epi8(rest, zero),
+        );
+        let mixed = _mm_packus_epi16(first, second);
+        _mm_storeu_si128(to, _mm_adds_epu8(above, mixed));
+    }
+}
+
+fn cpu_video(piece: &egui::ClippedPrimitive, pixels_per_point: f32) -> Option<CpuVideo> {
+    let (rect, frame) = video(&piece.primitive)?;
+    let to = video_layer::to_pixels(rect, pixels_per_point);
+    let clip = video_layer::to_pixels(piece.clip_rect, pixels_per_point);
+    (frame.gpu.is_none()).then(|| (frame.clone(), to, overlap(to, clip)))
+}
+
 struct Runner {
     // Both must be released before the window, and the surface before its context.
     /// Draws the window on the graphics card. Only the player does.
@@ -210,6 +479,8 @@ struct Runner {
     ctx: Context,
     in_run: Arc<AtomicBool>,
     scene: Scene,
+    /// What lies on a video that the processor draws.
+    layer: Option<Layer>,
     /// The part that the last redraw changed.
     last_change: Area,
     app: Option<App>,
@@ -217,6 +488,8 @@ struct Runner {
     smoke: Option<PathBuf>,
     selection: Option<StartupSelection>,
     due: Option<Instant>,
+    /// When the next picture of the video comes. The interface does not have to run for it.
+    picture_due: Option<Instant>,
     last_frame_start: Option<Instant>,
     frame_interval: Duration,
     needs_paint: bool,
@@ -262,12 +535,23 @@ struct Scene {
     /// Nothing in the buffer can be kept.
     start_over: bool,
     textures_changed: bool,
+    /// Another picture of a video is not a change. See `Layer`.
+    is_below_layer: bool,
 }
 /// One piece of the interface, or a video picture.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(PartialEq)]
 struct Drawn {
+    /// Where it is cut off and what it is painted with.
     hash: u64,
     area: Area,
+    /// The interface can be one single piece, of which only a small part changes.
+    parts: Vec<Part>,
+}
+/// Two triangles, which are mostly one letter or one rectangle.
+#[derive(Clone, Copy, PartialEq)]
+struct Part {
+    hash: u64,
+    area: [i16; 4],
 }
 const NOTHING: Area = [0; 4];
 fn join(a: Area, b: Area) -> Area {
@@ -313,12 +597,39 @@ fn clip_to(clip: &mut egui::Rect, region: Area, pixels_per_point: f32) {
     clip.min = clip.min.max(egui::pos2(near(region[0]), near(region[1])));
     clip.max = clip.max.min(egui::pos2(far(region[2]), far(region[3])));
 }
-fn describe(piece: &egui::ClippedPrimitive, pixels_per_point: f32) -> Drawn {
-    const OFFSET: u64 = 0xcbf29ce484222325;
-    const PRIME: u64 = 0x100000001b3;
-    let mut hash = OFFSET;
-    let mut mix = |v: u64| hash = (hash ^ v).wrapping_mul(PRIME);
+/// Where two lists of parts, painted in this order, look different.
+fn difference(old: &[Part], new: &[Part]) -> Area {
+    let wide = |part: &Part| part.area.map(i32::from);
+    if old.len() == new.len() {
+        let pairs = old.iter().zip(new).filter(|(a, b)| a != b);
+        return pairs.fold(NOTHING, |all, (a, b)| join(all, join(wide(a), wide(b))));
+    }
+    let [old, new] = without_same_ends(old, new);
+    let parts = old.iter().chain(new);
+    parts.fold(NOTHING, |all, part| join(all, wide(part)))
+}
+/// Something came or went: everything before and after it is still the same.
+fn without_same_ends<'a, T: PartialEq>(old: &'a [T], new: &'a [T]) -> [&'a [T]; 2] {
+    let same = |(a, b): &(&T, &T)| a == b;
+    let before = old.iter().zip(new).take_while(same).count();
+    let rest = old.len().min(new.len()) - before;
+    let ends = old.iter().rev().zip(new.iter().rev());
+    let after = ends.take(rest).take_while(same).count();
+    [
+        &old[before..old.len() - after],
+        &new[before..new.len() - after],
+    ]
+}
+const HASH_OFFSET: u64 = 0xcbf29ce484222325;
+fn add_to(hash: u64, value: u64) -> u64 {
+    let hash = (hash ^ value).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    hash ^ hash >> 32
+}
+fn describe(piece: &egui::ClippedPrimitive, pixels_per_point: f32, sees_pictures: bool) -> Drawn {
+    let mut hash = HASH_OFFSET;
+    let mut mix = |v: u64| hash = add_to(hash, v);
     let pair = |a: f32, b: f32| u64::from(a.to_bits()) | (u64::from(b.to_bits()) << 32);
+    let mut parts = Vec::new();
     let clip = piece.clip_rect;
     mix(pair(clip.min.x, clip.min.y));
     mix(pair(clip.max.x, clip.max.y));
@@ -328,29 +639,41 @@ fn describe(piece: &egui::ClippedPrimitive, pixels_per_point: f32) -> Drawn {
                 egui::TextureId::Managed(id) => id,
                 egui::TextureId::User(id) => id ^ 0x9e3779b97f4a7c15,
             });
-            mix(mesh.vertices.len() as u64);
-            mix(mesh.indices.len() as u64);
-            let mut bounds = egui::Rect::NOTHING;
-            for v in &mesh.vertices {
-                bounds.extend_with(v.pos);
-                mix(pair(v.pos.x, v.pos.y));
-                mix(pair(v.uv.x, v.uv.y));
-                mix(u64::from(u32::from_le_bytes(v.color.to_array())));
+            let clip = clip_area(clip, pixels_per_point);
+            let mut whole = NOTHING;
+            parts.reserve_exact(mesh.indices.len().div_ceil(6));
+            for corners in mesh.indices.chunks(6) {
+                let mut bounds = egui::Rect::NOTHING;
+                let mut hash = HASH_OFFSET;
+                for v in corners
+                    .iter()
+                    .filter_map(|i| mesh.vertices.get(*i as usize))
+                {
+                    bounds.extend_with(v.pos);
+                    hash = add_to(hash, pair(v.pos.x, v.pos.y));
+                    hash = add_to(hash, pair(v.uv.x, v.uv.y));
+                    let color = u32::from_le_bytes(v.color.to_array());
+                    hash = add_to(hash, u64::from(color));
+                }
+                let [l, t, r, b] = video_layer::to_pixels(bounds, pixels_per_point);
+                let area = overlap([l - 1, t - 1, r + 1, b + 1], clip);
+                // What nobody sees does not have to be drawn again.
+                let area = if is_empty(area) { NOTHING } else { area };
+                let hash = if is_empty(area) { 0 } else { hash };
+                whole = join(whole, area);
+                parts.push(Part {
+                    hash,
+                    area: area.map(|v| v.clamp(0, i32::from(i16::MAX)) as i16),
+                });
             }
-            for chunk in mesh.indices.chunks(2) {
-                let hi = chunk.get(1).map_or(0, |&x| u64::from(x) << 32);
-                mix(u64::from(chunk[0]) | hi);
-            }
-            let [l, t, r, b] = video_layer::to_pixels(bounds, pixels_per_point);
-            let bounds = [l - 1, t - 1, r + 1, b + 1];
-            overlap(bounds, clip_area(clip, pixels_per_point))
+            whole
         }
         callback => match video(callback) {
             Some((rect, frame)) => {
                 mix(pair(rect.min.x, rect.min.y));
                 mix(pair(rect.max.x, rect.max.y));
                 // The interface stays as it is when the graphics card has another picture below it.
-                if frame.gpu.is_none() {
+                if frame.gpu.is_none() && sees_pictures {
                     mix(frame.id);
                     mix(Arc::as_ptr(&frame.pixels) as u64);
                 }
@@ -362,7 +685,7 @@ fn describe(piece: &egui::ClippedPrimitive, pixels_per_point: f32) -> Drawn {
             None => NOTHING,
         },
     };
-    Drawn { hash, area }
+    Drawn { hash, area, parts }
 }
 #[cfg(windows)]
 fn card_video(piece: &egui::ClippedPrimitive, pixels_per_point: f32) -> Option<CardVideo> {
@@ -390,6 +713,7 @@ impl Scene {
             background: [0; 4],
             start_over: true,
             textures_changed: false,
+            is_below_layer: false,
         }
     }
     /// Takes in new textures and forgets old ones, without drawing anything.
@@ -419,7 +743,7 @@ impl Scene {
         self.background = background;
         let new: Vec<Drawn> = pieces
             .iter()
-            .map(|p| describe(p, pixels_per_point))
+            .map(|p| describe(p, pixels_per_point, !self.is_below_layer))
             .collect();
         let old = std::mem::replace(&mut self.shown, new);
         if std::mem::take(&mut self.textures_changed) || self.start_over {
@@ -427,21 +751,18 @@ impl Scene {
         }
         let new = &self.shown;
         let changed = if old.len() == new.len() {
-            old.iter()
-                .zip(new)
-                .filter(|(a, b)| a != b)
-                .fold(NOTHING, |all, (a, b)| join(all, join(a.area, b.area)))
+            (old.iter().zip(new)).fold(NOTHING, |all, (a, b)| {
+                let changed = if a.hash == b.hash {
+                    difference(&a.parts, &b.parts)
+                } else {
+                    join(a.area, b.area)
+                };
+                join(all, changed)
+            })
         } else {
-            // Something came or went: everything before and after it is still the same.
-            let same = |(a, b): &(&Drawn, &Drawn)| a == b;
-            let before = old.iter().zip(new).take_while(same).count();
-            let rest = old.len().min(new.len()) - before;
-            let ends = old.iter().rev().zip(new.iter().rev());
-            let after = ends.take(rest).take_while(same).count();
-            old[before..old.len() - after]
-                .iter()
-                .chain(&new[before..new.len() - after])
-                .fold(NOTHING, |all, d| join(all, d.area))
+            let [old, new] = without_same_ends(&old, new);
+            let pieces = old.iter().chain(new);
+            pieces.fold(NOTHING, |all, d| join(all, d.area))
         };
         overlap(changed, window)
     }
@@ -501,8 +822,8 @@ impl Scene {
             if let Some((rect, frame)) = video(&piece.primitive) {
                 flush(&mut batch, pixels);
                 let seen = overlap(drawn.area, region);
-                if frame.gpu.is_some() {
-                    // The graphics card puts it there.
+                if over_video || frame.gpu.is_some() {
+                    // The graphics card puts it there, or `Layer` does.
                     fill(pixels, width, seen, [0; 4]);
                 } else {
                     let to = video_layer::to_pixels(rect, pixels_per_point);
@@ -538,6 +859,12 @@ impl Runner {
             self.due,
         ));
     }
+    /// When to draw a change while a video plays: together with its next picture, instead of
+    /// drawing everything twice. That can take too long for a video with few pictures.
+    fn with_next_picture(&self) -> Option<Instant> {
+        let latest = self.last_frame_start? + MOUSE_PAUSE;
+        self.picture_due.map(|picture| picture.min(latest))
+    }
     /// Runs the app again together with the next picture of the screen.
     fn schedule_refresh(&mut self) {
         #[cfg(windows)]
@@ -571,12 +898,77 @@ impl Runner {
         false
     }
     fn paint_if_due(&mut self, el: &ActiveEventLoop) {
-        if self.due.is_some_and(|due| due <= Instant::now())
-            && let Err(e) = self.paint(el, false)
-        {
+        let now = Instant::now();
+        let is_due = |when: Option<Instant>| when.is_some_and(|when| when <= now);
+        let painted = if is_due(self.due) {
+            self.paint(el, false)
+        } else if is_due(self.picture_due) {
+            self.next_picture(el)
+        } else {
+            return;
+        };
+        if let Err(e) = painted {
             self.error = Some(e);
             el.exit();
         }
+    }
+    /// Shows the next picture of the video below the interface that is already there. This takes a
+    /// small part of the work of a `paint`, which is only for when anything else changes.
+    fn next_picture(&mut self, el: &ActiveEventLoop) -> Result<(), String> {
+        self.picture_due = None;
+        let started = Instant::now();
+        let window = &self.window.clone().unwrap();
+        let size = window.inner_size();
+        let is_ready = self.painted_size == Some((size.width, size.height))
+            && !self.close_requested
+            && window.is_minimized() != Some(true)
+            && !self.is_covered();
+        let app = self.app.as_mut().filter(|_| is_ready);
+        if let Some(next) = app.and_then(App::player_next_picture) {
+            let Some(frame) = next.frame else {
+                self.picture_due = Some(next.next);
+                return Ok(());
+            };
+            self.last_frame_start = Some(started);
+            if self.show_picture(window, size.into(), &frame)? {
+                self.painted_at = Some(started);
+                self.picture_due = Some(next.next.max(started + self.frame_interval));
+                if self.smoke.is_some() {
+                    self.paint_ms.push(started.elapsed().as_secs_f64() * 1000.);
+                }
+                return Ok(());
+            }
+        }
+        self.needs_paint = true;
+        self.paint(el, false)
+    }
+    /// Returns false when that is not possible without the interface.
+    fn show_picture(
+        &mut self,
+        window: &Arc<Window>,
+        size: [u32; 2],
+        frame: &VideoFrame,
+    ) -> Result<bool, String> {
+        #[cfg(windows)]
+        let background = self.background();
+        #[cfg(windows)]
+        if let Some(card) = &mut self.card {
+            return match card.next_picture(size, background, frame) {
+                Ok(shown) => Ok(shown),
+                Err(_) => self.replace_card(window).map(|()| true),
+            };
+        }
+        #[cfg(not(windows))]
+        let _ = window;
+        let Some(layer) = &mut self.layer else {
+            return Ok(false);
+        };
+        let changed = layer.next_picture(frame);
+        let Some(size) = NonZeroU32::new(size[0]).zip(NonZeroU32::new(size[1])) else {
+            return Ok(false);
+        };
+        self.put_on_surface(size.into(), Vec::new(), changed, false, false)?;
+        Ok(true)
     }
     fn background(&self) -> [u8; 4] {
         if self.app.as_ref().is_some_and(|a| a.settings.dark_mode) {
@@ -654,6 +1046,7 @@ impl Runner {
         }
         self.needs_paint = false;
         self.due = None;
+        self.picture_due = None;
         self.last_frame_start = Some(started);
         let input = self.input.as_mut().unwrap();
         let mut raw = input.take_egui_input(window);
@@ -782,8 +1175,12 @@ impl Runner {
                 .painted_at
                 .is_some_and(|at| at.elapsed() < COVERED_REFRESH)
             && self.is_covered();
+        let picture_due = self.app.as_ref().and_then(App::player_picture_due);
         if minimized || covered || too_early {
             self.scene.textures(&out.textures_delta);
+            if let Some(due) = picture_due {
+                repaint_delay = repaint_delay.min(due.saturating_duration_since(started));
+            }
             if too_early {
                 self.schedule(started);
             } else if repaint_delay < Duration::MAX {
@@ -795,6 +1192,7 @@ impl Runner {
             return Ok(());
         }
         self.painted_at = Some(started);
+        self.picture_due = picture_due.map(|due| due.max(started + self.frame_interval));
         let background = self.background();
         let free = std::mem::take(&mut out.textures_delta.free);
         self.scene.textures(&out.textures_delta);
@@ -856,7 +1254,10 @@ impl Runner {
             free,
         });
         if repaint_delay == Duration::ZERO {
-            self.schedule_refresh();
+            match self.with_next_picture() {
+                Some(soon) => self.schedule(soon),
+                None => self.schedule_refresh(),
+            }
         } else if repaint_delay < Duration::MAX {
             self.schedule(Instant::now() + repaint_delay);
         }
@@ -865,7 +1266,7 @@ impl Runner {
         }
         Ok(())
     }
-    /// Draws what has changed and shows it. Returns the window as red, green, blue for a `shot`.
+    /// Shows the interface, and a video in it. Returns the window as red, green, blue for a `shot`.
     fn show_on_surface(
         &mut self,
         size: [NonZeroU32; 2],
@@ -875,8 +1276,26 @@ impl Runner {
         exposed: bool,
         shot: bool,
     ) -> Result<Option<Vec<u8>>, String> {
+        let (pieces, changed) = Layer::take(
+            &mut self.layer,
+            &mut self.scene,
+            size.map(NonZeroU32::get),
+            pieces,
+            pixels_per_point,
+            background,
+        );
+        self.put_on_surface(size, pieces, changed, exposed, shot)
+    }
+    /// Draws what has `changed`: the `layer` with its video when there is one, or else `pieces`.
+    fn put_on_surface(
+        &mut self,
+        size: [NonZeroU32; 2],
+        pieces: Vec<egui::ClippedPrimitive>,
+        changed: Area,
+        exposed: bool,
+        shot: bool,
+    ) -> Result<Option<Vec<u8>>, String> {
         let [width, height] = size.map(NonZeroU32::get);
-        let changed = (self.scene).changes(&pieces, [width, height], pixels_per_point, background);
         if is_empty(changed) && !exposed && !shot {
             return Ok(None);
         }
@@ -898,13 +1317,15 @@ impl Runner {
             1 => changed,
             2 => join(changed, self.last_change),
             _ => {
-                self.scene.start_over = true;
+                self.scene.start_over |= self.layer.is_none();
                 self.scene.window
             }
         };
         self.last_change = changed;
         let pixels: &mut [[u8; 4]] = &mut bytemuck::cast_slice_mut(&mut buffer)[..expected];
-        if !is_empty(region) {
+        if let Some(layer) = self.layer.as_ref().filter(|_| !is_empty(region)) {
+            layer.compose(pixels, region);
+        } else if !is_empty(region) {
             self.scene.draw(pixels, pieces, region, false);
         }
         let rgb = shot.then(|| pixels.iter().flat_map(|p| [p[2], p[1], p[0]]).collect());
@@ -1316,6 +1737,20 @@ impl ApplicationHandler<Wake> for Runner {
                     }
                 }
             }
+            let input = egui_winit::State::new(
+                self.ctx.clone(),
+                ViewportId::ROOT,
+                &window,
+                Some(window.scale_factor() as f32),
+                None,
+                None,
+            );
+            let mut app = App::initialize_core(
+                &self.ctx,
+                self.smoke.clone(),
+                self.selection.is_none(),
+                hwnd,
+            );
             #[cfg(windows)]
             let is_on_card = {
                 self.card = if crate::IS_PLAYER.load(Ordering::Relaxed) {
@@ -1336,20 +1771,6 @@ impl ApplicationHandler<Wake> for Runner {
                 self.surface = Some(surface.map_err(|e| e.to_string())?);
                 self.buffer_context = Some(context);
             }
-            let input = egui_winit::State::new(
-                self.ctx.clone(),
-                ViewportId::ROOT,
-                &window,
-                Some(window.scale_factor() as f32),
-                None,
-                None,
-            );
-            let mut app = App::initialize_core(
-                &self.ctx,
-                self.smoke.clone(),
-                self.selection.is_none(),
-                hwnd,
-            );
             if let Some(dir) = &self.smoke {
                 let info = if is_on_card {
                     r#"{"adapter":"D3D11 VideoProcessor","backend":"D3D11 zero-copy","type":"Hardware"}"#
@@ -1419,9 +1840,22 @@ impl ApplicationHandler<Wake> for Runner {
         ) {
             self.frame_interval = monitor_frame_interval(window);
         }
+        let is_mouse = matches!(
+            event,
+            WindowEvent::CursorMoved { .. }
+                | WindowEvent::CursorEntered { .. }
+                | WindowEvent::CursorLeft { .. }
+        );
         let response = self.input.as_mut().unwrap().on_window_event(window, &event);
         if response.repaint || self.close_requested {
             let now = Instant::now();
+            if let Some(soon) = self.with_next_picture()
+                && is_mouse
+                && !self.close_requested
+            {
+                self.schedule(soon);
+                return;
+            }
             let due_now = self
                 .last_frame_start
                 .is_none_or(|start| now.duration_since(start) >= self.frame_interval);
@@ -1441,7 +1875,7 @@ impl ApplicationHandler<Wake> for Runner {
         if el.exiting() {
             // On Windows, winit only looks at this after its next wait, which could be endless.
             el.set_control_flow(ControlFlow::Poll);
-        } else if let Some(due) = self.due {
+        } else if let Some(due) = self.due.into_iter().chain(self.picture_due).min() {
             el.set_control_flow(ControlFlow::WaitUntil(due));
         } else {
             el.set_control_flow(ControlFlow::Wait);
@@ -1514,12 +1948,14 @@ pub fn run(
         ctx,
         in_run,
         scene: Scene::new(),
+        layer: None,
         last_change: NOTHING,
         app: None,
         viewport,
         smoke,
         selection,
         due: None,
+        picture_due: None,
         last_frame_start: None,
         frame_interval: frame_interval_from_mhz(None),
         needs_paint: true,
@@ -1654,6 +2090,8 @@ mod scene_tests {
         ctx: Context,
         scenes: [Scene; 2],
         buffers: [Vec<[u8; 4]>; 2],
+        /// The same window once more, with the interface in a layer.
+        layered: (Scene, Option<Layer>, Vec<[u8; 4]>),
         size: [u32; 2],
         scale: f32,
         events: Vec<egui::Event>,
@@ -1667,6 +2105,7 @@ mod scene_tests {
                 ctx,
                 scenes: [Scene::new(), Scene::new()],
                 buffers: [Vec::new(), Vec::new()],
+                layered: (Scene::new(), None, Vec::new()),
                 size,
                 scale,
                 events: Vec::new(),
@@ -1707,6 +2146,34 @@ mod scene_tests {
                 if i == 0 {
                     drawn = area;
                 }
+            }
+            let (scene, layer, buffer) = &mut self.layered;
+            scene.textures(&out.textures_delta);
+            buffer.resize((self.size[0] * self.size[1]) as usize, [0; 4]);
+            let (left, area) = Layer::take(
+                layer,
+                scene,
+                self.size,
+                pieces,
+                out.pixels_per_point,
+                [20, 20, 20, 255],
+            );
+            match layer {
+                Some(layer) => layer.compose(buffer, area),
+                None if is_empty(area) => {}
+                None => scene.draw(buffer, left, area, false),
+            }
+            scene.textures(&egui::TexturesDelta {
+                set: Vec::new(),
+                free,
+            });
+            // Colors that are mixed in another order are rounded in another way.
+            let near = |(a, b): (&[u8; 4], &[u8; 4])| (0..3).all(|i| a[i].abs_diff(b[i]) <= 4);
+            let wrong = (buffer.iter().zip(&self.buffers[1])).position(|pair| !near(pair));
+            if let Some(i) = wrong {
+                let (x, y) = (i % self.size[0] as usize, i / self.size[0] as usize);
+                let (is, right) = (buffer[i], self.buffers[1][i]);
+                panic!("{x},{y} is {is:?} instead of {right:?} with a layer, drew {area:?}");
             }
             let [part, full] = &self.buffers;
             let wrong = part.iter().zip(full).position(|(a, b)| a != b);
@@ -1817,6 +2284,31 @@ mod scene_tests {
     }
 
     #[test]
+    fn four_pixels_at_once_are_mixed_like_one() {
+        for opacity in 0..=255_u8 {
+            let most = u16::from(opacity) + 1;
+            let above: Vec<[u8; 4]> = (0..259_u16)
+                .map(|i| [i % most, i * 7 % most, i * 31 % most, u16::from(opacity)])
+                .map(|pixel| pixel.map(|v| v as u8))
+                .collect();
+            let mut below: Vec<[u8; 4]> = (0..259_u32)
+                .map(|i| [i as u8, (i * 5) as u8, (255 - i % 256) as u8, 255])
+                .collect();
+            let right: Vec<[u8; 4]> = (below.iter().zip(&above))
+                .map(|(below, above)| {
+                    let mix = |i: usize| {
+                        let rest = f64::from(below[i]) * f64::from(255 - opacity) / 255.0;
+                        (f64::from(above[i]) + rest.round()).min(255.0) as u8
+                    };
+                    [mix(0), mix(1), mix(2), mix(3)]
+                })
+                .collect();
+            lay_over(&mut below, &above);
+            assert!(below == right, "at {opacity}");
+        }
+    }
+
+    #[test]
     fn drawing_only_the_changes_looks_the_same_as_drawing_everything() {
         for (size, scale) in [([400, 260], 1.), ([441, 283], 1.25), ([520, 380], 1.7)] {
             let mut pair = Pair::new(size, scale);
@@ -1843,6 +2335,17 @@ mod scene_tests {
                         random(230) as f32,
                     ))),
                     _ => {}
+                }
+                // The layer packs itself up now and then, and shows pictures by itself in between.
+                let (_, layer, buffer) = &mut pair.layered;
+                if let Some(layer) = layer {
+                    if random(4) == 0 {
+                        layer.changed -= LAYER_REST;
+                    }
+                    if random(3) == 0 {
+                        let area = layer.next_picture(&picture(1000 + step, 120, 80));
+                        layer.compose(buffer, area);
+                    }
                 }
                 // The picture stays the same now and then, and is not always the right size.
                 let id = step - step % (1 + random(2));

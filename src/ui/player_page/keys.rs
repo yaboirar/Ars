@@ -26,7 +26,9 @@ pub(super) enum Act {
     NextAudio,
     SubtitleTiming(f64),
     AudioTiming(f64),
+    /// Sets the first mark, then the second one, and then removes both.
     RepeatPart,
+    StopRepeating,
 }
 
 /// The speeds that `[`, `]` and the menu go through.

@@ -5,14 +5,24 @@
 //! 1.0, missing DLLs, or hardware decode failure) trigger a seamless fallback to the existing
 //! `ffmpeg.exe` engine.
 pub mod audio;
+#[cfg(windows)]
 pub mod d3d11;
 pub mod ffi;
+#[cfg(not(windows))]
+mod plain;
 mod probe;
 #[cfg(test)]
 pub(crate) mod tests;
 mod worker;
 
-pub use d3d11::{GpuFrame, Pace, Presenter, SharedDevice, VideoColorSpace};
+#[cfg(windows)]
+use d3d11::GpuFrame as Picture;
+#[cfg(windows)]
+pub use d3d11::{GpuFrame, Pace, Presenter, SharedDevice, get_ready};
+#[cfg(not(windows))]
+use plain::Picture;
+#[cfg(not(windows))]
+pub use plain::SharedDevice;
 
 use super::clock::{Clock, Heard};
 use super::probe::FORMATS;
@@ -33,10 +43,22 @@ use std::time::{Duration, Instant};
 
 const SAME: f64 = 0.002;
 /// Decoded pictures that wait to be shown, and shown ones that are kept for a step back.
-const VIDEO_QUEUE_MAX: usize = 4;
-const KEPT_MAX: usize = 2;
+const VIDEO_QUEUE_MAX: usize = if cfg!(windows) { 4 } else { 3 };
+/// The next ones are decoded when only this many are left.
+const VIDEO_QUEUE_LOW: usize = 2;
+const KEPT_MAX: usize = if cfg!(windows) { 2 } else { 1 };
+/// Changes of the size come in dozens while a window is being resized.
+#[cfg(not(windows))]
+const SIZE_RESTS: Duration = Duration::from_millis(250);
+/// The pictures may be behind the sound for this long before the other engine has to help, which
+/// can leave some of them out.
+#[cfg(not(windows))]
+const LATE_LIMIT: Duration = Duration::from_millis(1500);
+#[cfg(not(windows))]
+const LATE: f64 = 0.35;
 /// Surfaces on top of the ones FFmpeg needs for itself: everything above, the picture on the
 /// screen and the one before it, less the three that FFmpeg always adds.
+#[cfg(windows)]
 const EXTRA_SURFACES: &CStr = c"6";
 /// The most that is read ahead for one stream while looking for the other one.
 const MAX_VIDEO_PKTS: usize = 4096;
@@ -52,6 +74,16 @@ const MAX_CHAPTERS: usize = 5000;
 const MAX_SIDE: u32 = 16_384;
 const SOUND_WAIT: Duration = Duration::from_millis(600);
 
+/// Video color signaling carried with each picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoColorSpace {
+    Bt601Studio,
+    Bt601Full,
+    Bt709Studio,
+    Bt709Full,
+    Bt2020Studio,
+}
+
 struct StreamMeta {
     index: i32,
     start_secs: f64,
@@ -65,7 +97,25 @@ struct StreamMeta {
 struct QueuedFrame {
     time: f64,
     id: u64,
-    gpu: Arc<GpuFrame>,
+    picture: Arc<Picture>,
+}
+
+impl QueuedFrame {
+    fn to_show(&self) -> VideoFrame {
+        VideoFrame {
+            id: self.id,
+            width: self.picture.width,
+            height: self.picture.height,
+            #[cfg(windows)]
+            pixels: Arc::new(Vec::new()),
+            #[cfg(windows)]
+            gpu: Some(Arc::clone(&self.picture)),
+            #[cfg(not(windows))]
+            pixels: Arc::clone(&self.picture.pixels),
+            #[cfg(not(windows))]
+            gpu: None,
+        }
+    }
 }
 
 struct SharedState {
@@ -98,6 +148,12 @@ struct SharedState {
     /// The worker was told something since it last looked.
     is_woken: bool,
     closing: bool,
+    /// When the pictures should have got another size.
+    #[cfg(not(windows))]
+    resized: Option<Instant>,
+    /// Since when they come too late.
+    #[cfg(not(windows))]
+    late_since: Option<Instant>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -209,6 +265,10 @@ impl NativePlayback {
                 has_new_subtitle: false,
                 is_woken: false,
                 closing: false,
+                #[cfg(not(windows))]
+                resized: None,
+                #[cfg(not(windows))]
+                late_since: None,
             }),
             work: Condvar::new(),
             repaint,
@@ -289,6 +349,8 @@ impl NativePlayback {
             };
         }
         let at = advance_clock(&mut st, now);
+        #[cfg(not(windows))]
+        look_after(&self.shared, &mut st, at, now);
         if st.running {
             if let Some(a) = &st.audio
                 && a.out.is_ready()
@@ -297,7 +359,7 @@ impl NativePlayback {
                 a.start_once();
                 st.clock.expect_sound();
             }
-            if show_frames(&mut st, at) {
+            if show_frames(&mut st, at) && st.frames.len() <= VIDEO_QUEUE_LOW {
                 self.shared.wake_worker(&mut st);
             }
             let audio_done = st.audio.as_ref().is_none_or(|a| a.is_silent());
@@ -363,16 +425,12 @@ impl NativePlayback {
             }
         }
         let frame = std::mem::take(&mut st.is_new)
-            .then(|| {
-                st.shown.as_ref().map(|f| VideoFrame {
-                    id: f.id,
-                    width: f.gpu.width,
-                    height: f.gpu.height,
-                    pixels: Arc::new(Vec::new()),
-                    gpu: Some(Arc::clone(&f.gpu)),
-                })
-            })
+            .then(|| st.shown.as_ref().map(QueuedFrame::to_show))
             .flatten();
+        #[cfg(not(windows))]
+        let is_resizing = st.resized.is_some();
+        #[cfg(windows)]
+        let is_resizing = false;
         let next = if st.running {
             let wait = st
                 .frames
@@ -383,6 +441,8 @@ impl NativePlayback {
             Some(Duration::from_millis(4))
         } else if st.step_budget > 0 {
             Some(Duration::from_millis(8))
+        } else if is_resizing {
+            Some(Duration::from_millis(50))
         } else {
             None
         };
@@ -552,6 +612,13 @@ impl NativePlayback {
     pub fn set_size(&mut self, size: [u32; 2]) {
         // The GPU video processor scales directly from the full-size decoded surface on every
         // present, so changing the window size costs nothing and needs zero decoder restart.
+        #[cfg(not(windows))]
+        if self.settings.size != size && size.iter().all(|side| *side >= 16) {
+            let mut st = self.shared.lock();
+            st.settings.size = size;
+            st.resized = Some(Instant::now());
+            self.shared.wake_worker(&mut st);
+        }
         self.settings.size = size;
     }
 
@@ -574,11 +641,12 @@ impl NativePlayback {
 
     /// Reads back the current GPU frame into a CPU BGRA `VideoFrame` only when explicitly asked
     /// (e.g. Save Picture). It has the shape that is seen, also when the file stores another one.
+    #[cfg(windows)]
     pub fn snapshot(&self) -> Option<VideoFrame> {
         let (id, gpu) = {
             let st = self.shared.lock();
             let shown = st.shown.as_ref()?;
-            (shown.id, Arc::clone(&shown.gpu))
+            (shown.id, Arc::clone(&shown.picture))
         };
         let stored = VideoFrame {
             id,
@@ -640,6 +708,32 @@ fn hand_over(st: &mut SharedState, at: f64, is_final: bool) {
     }
 }
 
+/// The processor does not have endless time. A picture that stands still is made again when the
+/// window has another size, and the other engine takes over from one that is too slow.
+#[cfg(not(windows))]
+fn look_after(shared: &Shared, st: &mut SharedState, at: f64, now: Instant) {
+    let is_still = st.settings.paused && st.exact && st.step_budget == 0;
+    if let Some(since) = st.resized
+        && (st.running || now.saturating_duration_since(since) > SIZE_RESTS)
+    {
+        st.resized = None;
+        if is_still && let Some(time) = st.shown.as_ref().map(|shown| shown.time) {
+            reset_for_seek(st, time.max(0.0));
+            shared.wake_worker(st);
+        }
+    }
+    // The next picture is always there before its time when the processor is fast enough.
+    let newest = st.frames.back().or(st.shown.as_ref());
+    let behind = newest.map_or(0.0, |picture| at - picture.time);
+    let is_late = st.running && !st.video_eof && behind > LATE;
+    if !is_late {
+        st.late_since = None;
+    } else if now.saturating_duration_since(*st.late_since.get_or_insert(now)) > LATE_LIMIT {
+        hand_over(st, at, true);
+        shared.wake_worker(st);
+    }
+}
+
 fn advance_clock(st: &mut SharedState, now: Instant) -> f64 {
     let heard = st.audio.as_ref().map(|a| Heard {
         base: a.base,
@@ -671,6 +765,7 @@ fn show_frame(st: &mut SharedState, frame: QueuedFrame) {
     }
 }
 
+#[cfg(windows)]
 unsafe extern "C" fn pick_d3d11_format(_ctx: *mut c_void, pix_fmts: *const c_int) -> c_int {
     unsafe {
         let mut p = pix_fmts;

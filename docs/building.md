@@ -69,7 +69,7 @@ cargo test --locked -p ars
 cargo clippy --locked -p ars --all-targets -- -D warnings
 ```
 
-The portable archive and the `.deb` include FFmpeg, checked by checksum. Set `ARS_FFMPEG_DIR` to a folder with `ffmpeg`, `ffprobe`, and `LICENSE.txt` to use your own. A build run straight from `target` uses `ffmpeg` from `PATH`, or downloads it.
+The portable archive and the `.deb` include FFmpeg, checked by checksum. Set `ARS_FFMPEG_DIR` to an unpacked shared build of FFmpeg 9.1, with `bin`, `lib`, and `LICENSE.txt`, to use your own. A build run straight from `target` uses `ffmpeg` from `PATH`, or downloads it.
 
 Run `target/release/ars`, or open selected videos with `--files`, `--remux`, `--diagnose`, `--recover`, or `--tracks` followed by file paths. Later launches pass their files to the existing window. Settings, downloaded tools, and undo history are stored under `${XDG_DATA_HOME:-$HOME/.local/share}/ars`.
 

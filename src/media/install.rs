@@ -50,12 +50,26 @@ fn find_on_path(name: &str) -> Option<PathBuf> {
 /// Where the FFmpeg that comes with Ars can be: beside the app, or in `lib` after a Linux install.
 fn bundled_dirs(app_dir: &Path) -> Vec<PathBuf> {
     let mut dirs = vec![app_dir.join("ffmpeg"), app_dir.to_path_buf()];
-    if cfg!(not(windows))
-        && let Some(prefix) = app_dir.parent()
-    {
-        dirs.push(prefix.join("lib/ars/ffmpeg"));
-    }
+    dirs.extend(installed_dir(app_dir));
     dirs
+}
+
+/// Where a Linux install keeps it.
+fn installed_dir(app_dir: &Path) -> Option<PathBuf> {
+    let prefix = app_dir.parent().filter(|_| cfg!(not(windows)))?;
+    Some(prefix.join("lib/ars/ffmpeg"))
+}
+
+/// The FFmpeg for playing. An installed Ars is in `/usr/bin`, beside the one of the system, which
+/// the tools use because it can have better encoders. Ours needs less memory.
+pub fn discover_ffmpeg_for_player(data_dir: &Path) -> Option<FfmpegPaths> {
+    let app = std::env::current_exe().ok();
+    let own = app
+        .as_deref()
+        .and_then(Path::parent)
+        .and_then(installed_dir);
+    own.and_then(|dir| pair_in_dir(&dir))
+        .or_else(|| discover_ffmpeg(data_dir))
 }
 
 /// Checks (1) the FFmpeg that comes with Ars, (2) `<data_dir>/tools/ffmpeg/`, (3) `PATH`.
