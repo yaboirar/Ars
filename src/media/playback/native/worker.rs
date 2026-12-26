@@ -42,6 +42,7 @@ pub(super) fn run(
         usual,
         sound: None,
         frame: AvFrame::alloc(api)?,
+        pace: Pace::new(Arc::clone(device)),
         generation: GENERATION.fetch_add(1, Ordering::Relaxed),
         seek_gen: 0,
         target: 0.0,
@@ -259,6 +260,7 @@ struct Worker<'a> {
     usual: usize,
     sound: Option<Sound>,
     frame: AvFrame,
+    pace: Pace,
     generation: u64,
     /// The jump that everything here belongs to.
     seek_gen: u64,
@@ -499,6 +501,7 @@ impl Worker<'_> {
             let time = self.video.time_base.secs(self.frame.best_pts());
             let time = time.map_or(self.target, |t| (t - self.meta.start_secs).max(0.0));
             let picture = self.take_picture(time)?;
+            self.pace.keep(&picture.gpu);
             if time < self.target - SAME {
                 self.before = Some(picture);
                 continue;

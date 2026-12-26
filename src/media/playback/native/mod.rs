@@ -12,7 +12,7 @@ mod probe;
 pub(crate) mod tests;
 mod worker;
 
-pub use d3d11::{GpuFrame, Presenter, SharedDevice, VideoColorSpace};
+pub use d3d11::{GpuFrame, Pace, Presenter, SharedDevice, VideoColorSpace};
 
 use super::clock::{Clock, Heard};
 use super::probe::FORMATS;

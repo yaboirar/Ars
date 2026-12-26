@@ -100,18 +100,6 @@ const _: () = assert!(size_of::<Viewport>() == 24);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct Box3d {
-    left: u32,
-    top: u32,
-    front: u32,
-    right: u32,
-    bottom: u32,
-    back: u32,
-}
-const _: () = assert!(size_of::<Box3d>() == 24);
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
 struct SwapChainDesc1 {
     width: u32,
     height: u32,
@@ -147,6 +135,31 @@ struct Overlay {
     size: [u32; 2],
     texture: ComPtr,
     view: ComPtr,
+    /// What `digest` said about every tile when it was sent, row by row.
+    tiles: Vec<u64>,
+}
+
+/// The interface is sent in squares of this many pixels, and only those that look different.
+/// The driver keeps the memory for everything that it was sent for about ten seconds.
+const TILE: usize = 64;
+
+/// Tells whether a tile still looks the same. `rows` are its pixels. It is 0 when nothing is there.
+fn digest<'a>(rows: impl Iterator<Item = &'a [[u8; 4]]>) -> u64 {
+    let mut digest = 0;
+    let mut mix = |value: u64| {
+        digest = (digest ^ value).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        digest ^= digest >> 32;
+    };
+    for row in rows {
+        let (pairs, last) = row.as_chunks::<2>();
+        for [a, b] in pairs {
+            mix(u64::from(u32::from_le_bytes(*a)) << 32 | u64::from(u32::from_le_bytes(*b)));
+        }
+        for pixel in last {
+            mix(u64::from(u32::from_le_bytes(*pixel)));
+        }
+    }
+    digest
 }
 
 struct BackBuffer {
@@ -387,66 +400,98 @@ impl Presenter {
         Ok(())
     }
 
-    /// Takes over `region` of the interface. `pixels` is all of it.
+    /// Takes over `region` of the interface. `pixels` is all of it. Returns how many pixels were
+    /// sent to the card.
     pub fn upload(
         &mut self,
         size: [u32; 2],
         pixels: &[[u8; 4]],
         region: [i32; 4],
-    ) -> Result<(), String> {
-        let [width, height] = size;
-        if pixels.len() < width as usize * height as usize {
+    ) -> Result<usize, String> {
+        let [width, height] = size.map(|side| side as usize);
+        if pixels.len() < width * height {
             return Err("The interface does not fill the window".into());
         }
         let _guard = self.device.lock();
-        let mut region = [
-            region[0].clamp(0, width as i32),
-            region[1].clamp(0, height as i32),
-            region[2].clamp(0, width as i32),
-            region[3].clamp(0, height as i32),
-        ]
-        .map(|v| v as u32);
-        let overlay = match self.overlay.take().filter(|o| o.size == size) {
-            Some(overlay) => overlay,
-            None => {
-                region = [0, 0, width, height];
-                let desc = picture_desc(size, D3D11_BIND_SHADER_RESOURCE);
-                let texture = (self.device.create_texture2d(&desc)).ok_or("No overlay")?;
-                let view = (self.device.create_srv(&texture)).ok_or("No overlay view")?;
-                Overlay {
-                    size,
-                    texture,
-                    view,
+        let (overlay, region) = match self.overlay.take().filter(|o| o.size == size) {
+            Some(overlay) => (overlay, region),
+            None => (self.create_overlay(size)?, [0, 0, i32::MAX, i32::MAX]),
+        };
+        let overlay = self.overlay.insert(overlay);
+        let [left, right] = [region[0], region[2]].map(|x| x.clamp(0, width as i32) as usize);
+        let [top, bottom] = [region[1], region[3]].map(|y| y.clamp(0, height as i32) as usize);
+        let mut sent = 0;
+        if left >= right || top >= bottom {
+            return Ok(sent);
+        }
+        let columns = width.div_ceil(TILE);
+        for tile_y in top / TILE..bottom.div_ceil(TILE) {
+            let rows = tile_y * TILE..((tile_y + 1) * TILE).min(height);
+            // Neighbours go together. The one behind the last is never there.
+            let mut first = None;
+            for tile_x in left / TILE..=right.div_ceil(TILE) {
+                let part = tile_x * TILE..((tile_x + 1) * TILE).min(width);
+                let is_new = tile_x < right.div_ceil(TILE) && {
+                    let rows = rows.clone().map(|y| &pixels[y * width..][part.clone()]);
+                    let now = digest(rows);
+                    std::mem::replace(&mut overlay.tiles[tile_y * columns + tile_x], now) != now
+                };
+                if is_new {
+                    first.get_or_insert(part.start);
+                } else if let Some(left) = first.take() {
+                    let right = part.start.min(width);
+                    let to = Box3d {
+                        left: left as u32,
+                        top: rows.start as u32,
+                        front: 0,
+                        right: right as u32,
+                        bottom: rows.end as u32,
+                        back: 1,
+                    };
+                    let from = &pixels[rows.start * width + left..];
+                    unsafe {
+                        call!(
+                            self.device.context,
+                            48,
+                            fn(*mut c_void, u32, *const Box3d, *const u8, u32, u32),
+                            overlay.texture.as_ptr(),
+                            0,
+                            &to,
+                            from.as_ptr().cast(),
+                            size[0] * 4,
+                            0,
+                        );
+                    }
+                    sent += (right - left) * rows.len();
                 }
             }
-        };
-        let [left, top, right, bottom] = region;
-        if left < right && top < bottom {
-            let to = Box3d {
-                left,
-                top,
-                front: 0,
-                right,
-                bottom,
-                back: 1,
-            };
-            let from = &pixels[top as usize * width as usize + left as usize..];
-            unsafe {
-                call!(
-                    self.device.context,
-                    48,
-                    fn(*mut c_void, u32, *const Box3d, *const u8, u32, u32),
-                    overlay.texture.as_ptr(),
-                    0,
-                    &to,
-                    from.as_ptr().cast(),
-                    width * 4,
-                    0,
-                );
-            }
         }
-        self.overlay = Some(overlay);
-        Ok(())
+        Ok(sent)
+    }
+
+    /// Nothing is on it yet.
+    fn create_overlay(&self, size: [u32; 2]) -> Result<Overlay, String> {
+        let device = &self.device;
+        let desc = picture_desc(size, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET);
+        let texture = device.create_texture2d(&desc).ok_or("No overlay")?;
+        let view = device.create_srv(&texture).ok_or("No overlay view")?;
+        let target = device.create_rtv(&texture).ok_or("No overlay target")?;
+        unsafe {
+            call!(
+                device.context,
+                50,
+                fn(*mut c_void, *const [f32; 4]),
+                target.as_ptr(),
+                &[0.0; 4],
+            );
+        }
+        let [columns, rows] = size.map(|side| (side as usize).div_ceil(TILE));
+        Ok(Overlay {
+            size,
+            texture,
+            view,
+            tiles: vec![0; columns * rows],
+        })
     }
 
     /// Nothing is on the video any more.
@@ -725,8 +770,10 @@ mod tests {
                     let right = 128 + u32::from(*back) * 127 / 255;
                     assert!(u32::from(*mixed).abs_diff(right) <= 1, "{mixed} {right}");
                 }
-                // Only the part that changes is replaced.
-                picture.fill([255; 4]);
+                // A part of it changes.
+                for y in 4..8 {
+                    picture[y * width + 4..y * width + 8].fill([255; 4]);
+                }
                 presenter.upload(size, &picture, [4, 4, 8, 8]).unwrap();
                 presenter.present(size, background, None).unwrap();
                 presenter.draw(size, background, None).unwrap();
@@ -739,5 +786,51 @@ mod tests {
                 presenter.present([32, 32], background, None).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn only_what_looks_different_is_sent() {
+        let Some(device) = SharedDevice::create() else {
+            return;
+        };
+        let window = hidden_window();
+        // Two whole tiles and a narrow one, in one whole row and a low one.
+        let (width, height) = (TILE * 2 + 10, TILE + 7);
+        let size = [width as u32, height as u32];
+        let all = [0, 0, width as i32, height as i32];
+        let mut presenter = Presenter::open(device, window.0, size, false).expect("a presenter");
+        let mut picture = vec![[0; 4]; width * height];
+        let mut send = |picture: &[[u8; 4]], region| {
+            let sent = presenter.upload(size, picture, region).unwrap();
+            presenter.draw(size, [0, 0, 0, 255], None).unwrap();
+            let right = seen(&presenter)
+                .iter()
+                .zip(picture)
+                .all(|(a, b)| a[..3] == b[..3]);
+            assert!(right, "it does not look like the interface");
+            sent
+        };
+        assert_eq!(send(&picture, all), 0, "there is nothing on it");
+        picture.fill([9, 8, 7, 255]);
+        assert_eq!(send(&picture, all), width * height);
+        assert_eq!(send(&picture, all), 0, "it is still the same");
+        // The last pixel is in the smallest tile.
+        *picture.last_mut().unwrap() = [1, 2, 3, 255];
+        assert_eq!(send(&picture, all), 10 * 7);
+        // One change in the middle tile, and one in all three.
+        picture[TILE + 5] = [4, 5, 6, 255];
+        assert_eq!(
+            send(&picture, [TILE as i32 + 5, 0, TILE as i32 + 6, 1]),
+            TILE * TILE
+        );
+        picture[width * 3..width * 4].fill([50, 60, 70, 255]);
+        assert_eq!(send(&picture, [0, 3, width as i32, 4]), width * TILE);
+        picture.fill([0; 4]);
+        assert_eq!(send(&picture, all), width * height);
+        // Two pixels that change places are a change as well.
+        picture[..2].copy_from_slice(&[[5, 5, 5, 255], [6, 6, 6, 255]]);
+        assert_eq!(send(&picture, [0, 0, 2, 1]), TILE * TILE);
+        picture.swap(0, 1);
+        assert_eq!(send(&picture, [0, 0, 2, 1]), TILE * TILE);
     }
 }

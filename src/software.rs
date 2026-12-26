@@ -109,10 +109,19 @@ type CardVideo = (Arc<crate::media::playback::GpuFrame>, Area, Area);
 #[cfg(windows)]
 struct Card {
     presenter: crate::media::playback::Presenter,
-    /// The whole interface. Empty while nothing is on the video, which is most of the time.
+    /// The whole interface. Empty while nothing is on the video, and while it stays the same.
     interface: Vec<[u8; 4]>,
+    /// How many pixels of it are on the card.
+    area: usize,
+    /// When it last looked different.
+    changed: Instant,
     video: Option<CardVideo>,
 }
+
+/// The interface only takes up memory for this long after it has changed. It has a picture of its
+/// own on the card, and drawing it again takes a few milliseconds.
+#[cfg(windows)]
+const INTERFACE_REST: Duration = Duration::from_secs(1);
 
 #[cfg(windows)]
 impl Card {
@@ -124,6 +133,8 @@ impl Card {
         Some(Self {
             presenter: crate::media::playback::Presenter::new(device, handle, size)?,
             interface: Vec::new(),
+            area: 0,
+            changed: Instant::now(),
             video: None,
         })
     }
@@ -141,17 +152,26 @@ impl Card {
         let video = pieces.iter().find_map(|p| card_video(p, pixels_per_point));
         let id = |video: &Option<CardVideo>| video.as_ref().map(|(frame, ..)| frame.id);
         let is_other_picture = id(&self.video) != id(&video);
-        scene.start_over |= self.interface.len() != area || self.video.is_some() != video.is_some();
-        let region = scene.changes(&pieces, size, pixels_per_point, background);
+        scene.start_over |= self.area != area || self.video.is_some() != video.is_some();
+        let mut region = scene.changes(&pieces, size, pixels_per_point, background);
         let shown = scene.shown.iter().filter(|d| !is_empty(d.area));
         if video.is_some() && shown.count() == 1 {
             // Only the video: there is nothing to draw, to keep or to blend.
             self.interface = Vec::new();
+            self.area = 0;
             self.presenter.remove_overlay();
         } else if !is_empty(region) {
+            if self.interface.is_empty() {
+                scene.start_over = true;
+                region = scene.window;
+            }
             self.interface.resize(area, [0; 4]);
+            self.area = area;
+            self.changed = Instant::now();
             scene.draw(&mut self.interface, pieces, region, video.is_some());
             self.presenter.upload(size, &self.interface, region)?;
+        } else if video.is_some() && self.changed.elapsed() > INTERFACE_REST {
+            self.interface = Vec::new();
         }
         self.video = video;
         Ok(!is_empty(region) || is_other_picture)
@@ -967,6 +987,7 @@ impl Runner {
         let size = size.map(NonZeroU32::get);
         let card = self.card.as_mut().ok_or("No graphics card")?;
         let is_resized = self.painted_size != Some((size[0], size[1]));
+        self.scene.start_over |= shot;
         if card.draw(&mut self.scene, size, pieces, pixels_per_point, background)?
             || exposed
             || is_resized
@@ -1243,6 +1264,8 @@ impl ApplicationHandler<Wake> for Runner {
                 egui_winit::create_window(&self.ctx, el, &self.viewport)
                     .map_err(|e| e.to_string())?,
             );
+            // The window has its own now, and this one is a whole megabyte.
+            self.viewport.icon = None;
             self.frame_interval = monitor_frame_interval(&window);
             let hwnd = match window.window_handle().map_err(|e| e.to_string())?.as_raw() {
                 RawWindowHandle::Win32(w) => Some(w.hwnd.get() as usize),
@@ -1718,6 +1741,8 @@ mod scene_tests {
         let mut card = Card {
             presenter: presenter.expect("a presenter"),
             interface: Vec::new(),
+            area: 0,
+            changed: Instant::now(),
             video: None,
         };
         let mut scene = Scene::new();
@@ -1725,7 +1750,11 @@ mod scene_tests {
         video_layer::draw_directly(&ctx);
         let all = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320., 180.));
         let button = egui::Rect::from_min_size(egui::pos2(20., 20.), egui::vec2(40., 30.));
-        let mut show = |has_video: bool, has_button: bool| {
+        let is_resting = std::cell::Cell::new(false);
+        let mut show = |has_video: bool, buttons: u8| {
+            if is_resting.get() {
+                card.changed -= INTERFACE_REST;
+            }
             let input = egui::RawInput {
                 screen_rect: Some(all),
                 ..Default::default()
@@ -1738,7 +1767,8 @@ mod scene_tests {
                     } else {
                         ui.painter().rect_filled(all, 0., egui::Color32::BLUE);
                     }
-                    if has_button {
+                    for i in 0..buttons {
+                        let button = button.translate(egui::vec2(f32::from(i) * 200., 0.));
                         ui.painter().rect_filled(button, 0., egui::Color32::GREEN);
                     }
                 });
@@ -1755,25 +1785,35 @@ mod scene_tests {
             [picture[i], picture[i + 1], picture[i + 2]]
         };
         let whole = 320 * 180;
-        let (_, kept, bare) = show(true, false);
+        let (_, kept, bare) = show(true, 0);
         assert_eq!(kept, 0);
         assert_ne!(at(&bare, 40, 35), [0, 255, 0]);
         assert!(bare.iter().any(|v| *v > 60), "the video itself is missing");
-        let (changed, kept, with_button) = show(true, true);
+        let (changed, kept, with_button) = show(true, 1);
         assert!(changed && kept == whole);
         assert_eq!(at(&with_button, 40, 35), [0, 255, 0]);
         assert_eq!(at(&with_button, 200, 100), at(&bare, 200, 100));
         // Nothing moved, so nothing is drawn.
-        assert!(!show(true, true).0);
-        assert!(show(true, false).2 == bare, "something was left behind");
-        assert!(show(true, true).2 == with_button);
+        assert!(!show(true, 1).0);
+        assert!(show(true, 0).2 == bare, "something was left behind");
+        assert!(show(true, 1).2 == with_button);
+        // It gives its memory back while it stays the same, and is whole again after a change.
+        is_resting.set(true);
+        let (changed, kept, _) = show(true, 1);
+        assert!(!changed && kept == 0);
+        is_resting.set(false);
+        let (changed, kept, two) = show(true, 2);
+        assert!(changed && kept == whole);
+        assert_eq!([at(&two, 40, 35), at(&two, 240, 35)], [[0, 255, 0]; 2]);
+        assert_eq!(at(&two, 200, 100), at(&bare, 200, 100));
+        assert!(show(true, 1).2 == with_button);
         // The video is closed.
-        let (_, _, empty) = show(false, true);
+        let (_, _, empty) = show(false, 1);
         assert_eq!(
             [at(&empty, 40, 35), at(&empty, 200, 100)],
             [[0, 255, 0], [0, 0, 255]]
         );
-        assert!(show(true, false).2 == bare);
+        assert!(show(true, 0).2 == bare);
     }
 
     #[test]

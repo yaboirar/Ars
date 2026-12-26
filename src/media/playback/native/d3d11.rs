@@ -2,8 +2,10 @@
 //!
 //! Each video frame stays on the card: the hardware video processor scales and color-converts
 //! FFmpeg's `ID3D11Texture2D` slice straight to where it is shown.
+mod pace;
 mod presenter;
 
+pub use pace::Pace;
 pub use presenter::Presenter;
 
 use super::ffi::{self, AvFrame};
@@ -25,6 +27,8 @@ const D3D11_SDK_VERSION: u32 = 7;
 const D3D_DRIVER_TYPE_HARDWARE: u32 = 1;
 const D3D_FEATURE_LEVEL_11_1: u32 = 0xb100;
 const D3D_FEATURE_LEVEL_11_0: u32 = 0xb000;
+/// The driver starts several threads for games that draw a lot, and memory for each of them.
+const D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS: u32 = 0x8;
 const D3D11_CREATE_DEVICE_BGRA_SUPPORT: u32 = 0x20;
 const D3D11_CREATE_DEVICE_VIDEO_SUPPORT: u32 = 0x800;
 
@@ -156,6 +160,18 @@ struct MappedSubresource {
     depth_pitch: u32,
 }
 const _: () = assert!(size_of::<MappedSubresource>() == 16);
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Box3d {
+    left: u32,
+    top: u32,
+    front: u32,
+    right: u32,
+    bottom: u32,
+    back: u32,
+}
+const _: () = assert!(size_of::<Box3d>() == 24);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -423,7 +439,9 @@ impl SharedDevice {
                 null_mut(),
                 D3D_DRIVER_TYPE_HARDWARE,
                 null_mut(),
-                D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                D3D11_CREATE_DEVICE_VIDEO_SUPPORT
+                    | D3D11_CREATE_DEVICE_BGRA_SUPPORT
+                    | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS,
                 levels.as_ptr(),
                 levels.len() as u32,
                 D3D11_SDK_VERSION,

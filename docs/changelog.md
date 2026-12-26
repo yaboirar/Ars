@@ -24,10 +24,17 @@ Good to know:
 - **Light.** In our test on Windows, the player needed about 55 MB of memory for a 1080p video.
 - **On Windows,** right-click a video and choose **Open with** to play it in Ars Player. You can also make it your default player.
 
+New icons:
+
+- **Diagnose & Fix** now has the wrench, and **Recover Video** has the heartbeat line. In 0.0.1 it was the other way around.
+- **Compress**, **Trim & Join**, and **Ars Player** have icons of their own. The player opens with the small play button at the top right, next to minimize.
+
 Fixed:
 
 - Ars no longer hangs when a folder is on a network drive that isn't connected.
 - On Windows, a file that you open right after closing Ars no longer gets lost.
+- Ars Player no longer needs up to 60 MB more memory for a few seconds after you skip in a video. It also needs less while you watch, when you open a video, and when you move the mouse over it.
+- Uninstalling Ars on Windows also removes what Windows had stored about its Start menu shortcuts.
 
 The Windows downloads include FFmpeg with x264 and x265, so as a whole they are under the GPLv3. The source code of Ars stays under the MIT license.
 
