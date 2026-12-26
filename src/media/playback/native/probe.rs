@@ -306,7 +306,7 @@ pub(super) fn look_at(api: &FfmpegApi, fmt: *mut c_void) -> Option<(Info, Stream
 
     let fmt_dur = unsafe { ffi::fmt_duration(fmt) };
     let fmt_dur = (fmt_dur != ffi::AV_NOPTS_VALUE && fmt_dur > 0)
-        .then(|| fmt_dur as f64 / ffi::AV_TIME_BASE as f64)
+        .then_some(fmt_dur as f64 / ffi::AV_TIME_BASE as f64)
         .and_then(from_start);
     info.duration = fmt_dur.or(longest_end).filter(|d| *d < 3_600_000.0);
     let nb_chap = unsafe { ffi::fmt_nb_chapters(fmt) } as usize;
