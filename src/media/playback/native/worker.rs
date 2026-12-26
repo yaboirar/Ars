@@ -39,6 +39,7 @@ pub(super) fn run(
             st.has_new_subtitle = true;
         }
         st.info = Some(info);
+        st.queue = video.queue;
         st.stage = Stage::Open;
     }
     shared.repaint();
@@ -177,6 +178,7 @@ pub(super) struct Decoder {
     /// Failures in a row.
     errors: u32,
     is_done: bool,
+    pub(super) queue: Queue,
     /// A jump goes there. Pictures on the way are left out when no other one needs them.
     pub(super) hurry_to: Option<i64>,
 }
@@ -195,6 +197,7 @@ impl Decoder {
             let st = ffi::fmt_stream(format.0, stream as u32);
             let par = ffi::stream_codecpar(st);
             let time_base = ffi::stream_time_base(st);
+            let queue = Queue::for_size([ffi::par_width(par), ffi::par_height(par)]);
             let decoder = probe::decoder_for(api, ffi::par_codec_id(par));
             if decoder.is_null() {
                 return None;
@@ -218,7 +221,8 @@ impl Decoder {
                 ffi::cc_set_get_format(context.0, Some(pick_d3d11_format));
                 // The decoder owns it from here on.
                 ffi::cc_set_hw_device_ctx(context.0, device.make_ffmpeg_hw_device(api)?);
-                options.set(api, c"extra_hw_frames", EXTRA_SURFACES);
+                let extra = CString::new((queue.most + EXTRA_SURFACES).to_string()).ok()?;
+                options.set(api, c"extra_hw_frames", &extra);
             }
             if (api.avcodec_open2)(context.0, decoder, options.as_mut_ptr()) < 0 {
                 return None;
@@ -232,6 +236,7 @@ impl Decoder {
                 last: None,
                 errors: 0,
                 is_done: false,
+                queue,
                 hurry_to: None,
             })
         }
@@ -416,9 +421,9 @@ impl Worker<'_> {
     /// full. `queued` pictures wait to be shown.
     fn work(&mut self, queued: usize) -> Option<bool> {
         // A few at a time: the graphics card and this thread can rest longer in between.
-        if queued <= VIDEO_QUEUE_LOW {
+        if queued <= self.video.queue.low {
             self.is_filling = true;
-        } else if queued >= VIDEO_QUEUE_MAX {
+        } else if queued >= self.video.queue.most {
             self.is_filling = false;
         }
         let wants_picture = self.is_filling && !self.video.is_done;

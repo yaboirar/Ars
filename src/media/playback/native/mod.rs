@@ -34,7 +34,9 @@ use crate::video_layer::VideoFrame;
 use audio::{Feed, NativeAudio, Resampler};
 use ffi::{AVRational, AvCodecCtx, AvDict, AvFormat, AvFrame, AvPacket, FfmpegApi};
 use std::collections::VecDeque;
-use std::ffi::{CStr, CString, c_int, c_void};
+#[cfg(not(windows))]
+use std::ffi::CStr;
+use std::ffi::{CString, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -42,10 +44,28 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 const SAME: f64 = 0.002;
-/// Decoded pictures that wait to be shown, and shown ones that are kept for a step back.
-const VIDEO_QUEUE_MAX: usize = if cfg!(windows) { 4 } else { 3 };
-/// The next ones are decoded when only this many are left.
-const VIDEO_QUEUE_LOW: usize = 2;
+/// Decoded pictures that wait to be shown. When only `low` of them are left, they are filled up to
+/// `most` in one go: a graphics card needs more power for pictures that come one by one.
+#[derive(Clone, Copy)]
+struct Queue {
+    low: usize,
+    most: usize,
+}
+
+impl Queue {
+    /// Large pictures would take up too much of the memory.
+    fn for_size([width, height]: [c_int; 2]) -> Self {
+        let (low, most) = match i64::from(width) * i64::from(height) {
+            _ if cfg!(not(windows)) => (2, 3),
+            0..=2_500_000 => (1, 8),
+            2_500_001..=9_000_000 => (1, 6),
+            _ => (2, 4),
+        };
+        Self { low, most }
+    }
+}
+
+/// Shown pictures that are kept for a step back.
 const KEPT_MAX: usize = if cfg!(windows) { 2 } else { 1 };
 /// Changes of the size come in dozens while a window is being resized.
 #[cfg(not(windows))]
@@ -56,10 +76,10 @@ const SIZE_RESTS: Duration = Duration::from_millis(250);
 const LATE_LIMIT: Duration = Duration::from_millis(1500);
 #[cfg(not(windows))]
 const LATE: f64 = 0.35;
-/// Surfaces on top of the ones FFmpeg needs for itself: everything above, the picture on the
-/// screen and the one before it, less the three that FFmpeg always adds.
+/// Surfaces on top of the queue and of the ones FFmpeg needs for itself: those that are kept, the
+/// picture on the screen and the one before it, less the three that FFmpeg always adds.
 #[cfg(windows)]
-const EXTRA_SURFACES: &CStr = c"6";
+const EXTRA_SURFACES: usize = 2;
 /// The most that is read ahead for one stream while looking for the other one.
 const MAX_VIDEO_PKTS: usize = 4096;
 const MAX_VIDEO_BYTES: usize = 64 * 1024 * 1024;
@@ -129,6 +149,7 @@ struct SharedState {
     /// True once the seek target frame is on screen (or we reached EOF).
     exact: bool,
     frames: VecDeque<QueuedFrame>,
+    queue: Queue,
     kept: VecDeque<QueuedFrame>,
     shown: Option<QueuedFrame>,
     is_new: bool,
@@ -248,6 +269,7 @@ impl NativePlayback {
                 ended: false,
                 exact: false,
                 frames: VecDeque::new(),
+                queue: Queue::for_size([0; 2]),
                 kept: VecDeque::new(),
                 shown: None,
                 is_new: false,
@@ -359,7 +381,7 @@ impl NativePlayback {
                 a.start_once();
                 st.clock.expect_sound();
             }
-            if show_frames(&mut st, at) && st.frames.len() <= VIDEO_QUEUE_LOW {
+            if show_frames(&mut st, at) && st.frames.len() <= st.queue.low {
                 self.shared.wake_worker(&mut st);
             }
             let audio_done = st.audio.as_ref().is_none_or(|a| a.is_silent());
