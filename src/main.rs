@@ -1,5 +1,6 @@
 // Not for the tests: without a console, Windows opens a terminal for each program they start.
 #![cfg_attr(not(any(debug_assertions, test)), windows_subsystem = "windows")]
+mod cli;
 mod containers;
 mod elevation;
 mod engine;
@@ -1483,7 +1484,13 @@ fn main() -> eframe::Result {
         perf::run(Path::new(dir)).expect("Isolated benchmark failed");
         return Ok(());
     }
-    let smoke = if args.get(1).is_some_and(|s| s == "--smoke-test") {
+    let play_override = match cli::dispatch(&args) {
+        cli::Dispatch::Gui => None,
+        cli::Dispatch::Play(files) => Some(files),
+        cli::Dispatch::Handled(0) => return Ok(()),
+        cli::Dispatch::Handled(code) => std::process::exit(code),
+    };
+    let smoke = if play_override.is_none() && args.get(1).is_some_and(|s| s == "--smoke-test") {
         args.get(2).map(PathBuf::from)
     } else {
         None
@@ -1494,8 +1501,13 @@ fn main() -> eframe::Result {
     let data = smoke
         .as_ref()
         .map_or_else(engine::data_dir, |p| p.join("settings"));
-    let selection = parse_startup_selection(&args);
-    let is_player = opens_player(&args, smoke.is_some());
+    let (selection, is_player) = match play_override {
+        Some(files) => (Some(StartupSelection::PlayFiles(files)), true),
+        None => (
+            parse_startup_selection(&args),
+            opens_player(&args, smoke.is_some()),
+        ),
+    };
     IS_PLAYER.store(is_player, std::sync::atomic::Ordering::Relaxed);
     let title = if is_player { PLAYER_NAME } else { APP_NAME };
     let (_instance, selection) = if smoke.is_none() {

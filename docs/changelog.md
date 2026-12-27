@@ -17,6 +17,7 @@ Ars can now play your videos, make them smaller, and cut them. Three new tools j
 - **Ars Player.** Watch nearly any video or music file in its own window, with subtitles, audio tracks, chapters, and speeds from 0.25x to 4x. Open one episode, and the rest of the folder is next in line. It goes on where you stopped.
 - **Compress.** Make a video smaller. Pick High, Medium, or Small, or type the size it should have, like 25 MB. You see the estimated size before you start.
 - **Trim & Join.** Keep a part of a video, cut a part out, or put several videos together. **Fast** keeps the original quality. **Exact** cuts exactly where you want.
+- **Command line (CLI).** Run every Ars tool straight from the terminal on Linux (`ars rename`, `ars undo`, `ars remux`, `ars compress`, `ars trim`, `ars join`, `ars diagnose`, `ars fix`, `ars recover`, `ars tracks`, `ars info`, `ars play`, and `ars ffmpeg`), with `--dry-run`, `--json`, and `--help`. Works headless over SSH without opening a window, and shares undo history with the desktop app.
 
 Good to know:
 
