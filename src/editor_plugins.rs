@@ -1400,9 +1400,9 @@ pub fn discover_effectcraft() -> Vec<EffectCraftInstallation> {
 /// Offline scan of EffectCraft helper directory, comparing installed `effectcraft-helper-ars.exe`
 /// against `source` (`Ars.exe`) via NTFS file identity + SHA-256.
 pub fn discover_effectcraft_with_source(source: Option<&Path>) -> Vec<EffectCraftInstallation> {
-    let mut found = Vec::new();
     #[cfg(windows)]
     {
+        let mut found = Vec::new();
         if let Some(helpers_dir) = default_effectcraft_helpers_dir() {
             let appdata_ec = std::env::var_os("APPDATA")
                 .map(PathBuf::from)
@@ -1419,10 +1419,13 @@ pub fn discover_effectcraft_with_source(source: Option<&Path>) -> Vec<EffectCraf
                 source,
             ));
         }
+        found
     }
     #[cfg(not(windows))]
-    let _ = source;
-    found
+    {
+        let _ = source;
+        Vec::new()
+    }
 }
 
 #[cfg(windows)]
