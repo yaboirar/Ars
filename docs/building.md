@@ -33,10 +33,13 @@ cargo build --release --locked --workspace
 
 | Output in `target/release` | Purpose |
 | :--- | :--- |
-| `ars.exe` | Main app |
+| `ars.exe` | Main app (also serves as the EffectCraft helper via `--effectcraft-helper`) |
 | `ars-broker.exe` | Separate Explorer menu host |
 | `ars_shell.dll` | Shared shell implementation |
-| `ars-maintenance.exe` | Installation and cleanup helper |
+| `ars-maintenance.exe` | Installation, cleanup, and editor plugin sync helper |
+| `ars_ae.dll` | After Effects plugin (bundled as `plugins\Ars.aex`) |
+| `ars_premiere.dll` | Premiere Pro & Media Encoder importer/exporter (bundled as `plugins\ArsPremiere.prm`) |
+| `ars_pr_fx.dll` | Premiere Pro & Media Encoder video effects (bundled as `plugins\ArsPremiereEffects.aex`) |
 
 Normal launches share one window per Windows user/session. A later launch forwards its file selection to that window. The handoff uses a message-only Windows window and a named lock, so Windows package identity does not split it into separate app instances. It does not poll the filesystem while idle.
 
@@ -81,7 +84,7 @@ The launcher also makes Ars available through compatible file managers' **Open W
 
 ## Build the installer
 
-The Linux packaging script also creates a `.deb` when `dpkg-deb` is available. Install the downloaded file with `sudo apt install ./Ars-0.0.2-linux-amd64.deb`; remove it with `sudo apt remove ars`. Package-managed app files are removed; your saved settings and undo history are kept. The package uses standard system folders. Use the portable installer if you prefer a custom location.
+The Linux packaging script also creates a `.deb` when `dpkg-deb` is available. Install the downloaded file with `sudo apt install ./Ars-0.0.3-linux-amd64.deb`; remove it with `sudo apt remove ars`. Package-managed app files are removed; your saved settings and undo history are kept. The package uses standard system folders. Use the portable installer if you prefer a custom location.
 
 Install [NSIS](https://nsis.sourceforge.io/Download), put `makensis.exe` on PATH, and run:
 

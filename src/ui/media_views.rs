@@ -8,7 +8,7 @@ use crate::media::{
     recover::{BrokenAssessment, RecoverOutcome, RecoveryMode},
 };
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 type ThumbQueue = Arc<(
     std::sync::Mutex<VecDeque<(PathBuf, Option<f64>)>>,
@@ -61,6 +61,7 @@ pub(crate) enum HomeTool {
     Remux,
     Compress,
     TrimJoin,
+    Crop,
     Diagnose,
     Recover,
     Tracks,
@@ -479,7 +480,11 @@ fn shared_slot(tool: HomeTool) -> Option<usize> {
         HomeTool::Diagnose => Some(1),
         HomeTool::Tracks => Some(2),
         HomeTool::Compress => Some(3),
-        HomeTool::Player | HomeTool::Rename | HomeTool::TrimJoin | HomeTool::Recover => None,
+        HomeTool::Player
+        | HomeTool::Rename
+        | HomeTool::TrimJoin
+        | HomeTool::Crop
+        | HomeTool::Recover => None,
     }
 }
 
@@ -528,18 +533,50 @@ pub(crate) enum MediaEvent {
     TracksBatchFinished,
 }
 
+impl MediaEvent {
+    fn is_progress(&self) -> bool {
+        matches!(
+            self,
+            Self::FfmpegDownloadStatus(_)
+                | Self::RemuxProgress(..)
+                | Self::CompressProgress(..)
+                | Self::TrimProgress(..)
+                | Self::JoinProgress(..)
+                | Self::DiagnoseProgress(..)
+                | Self::RecoverProgress(..)
+                | Self::TracksProgress(..)
+        )
+    }
+}
+
 /// Work in the background, as seen by the thread that does it.
 struct Job {
     id: u64,
     tx: mpsc::Sender<(u64, MediaEvent)>,
     cancel: Arc<AtomicBool>,
-    repaint: Context,
+    ctx: Context,
+    started: Instant,
+    last_repaint_ms: AtomicU64,
 }
 
 impl Job {
     fn send(&self, event: MediaEvent) {
-        let _ = self.tx.send((self.id, event));
-        self.repaint.request_repaint();
+        let is_progress = event.is_progress();
+        if self.tx.send((self.id, event)).is_ok() {
+            if !is_progress {
+                self.ctx.request_repaint();
+            } else {
+                let now_ms = (self.started.elapsed().as_millis() as u64).max(1);
+                let prev_ms = self.last_repaint_ms.load(Ordering::Relaxed);
+                if prev_ms == 0 || now_ms.saturating_sub(prev_ms) >= 50 {
+                    self.last_repaint_ms.store(now_ms, Ordering::Relaxed);
+                    self.ctx.request_repaint();
+                } else {
+                    self.ctx
+                        .request_repaint_after(std::time::Duration::from_millis(50));
+                }
+            }
+        }
     }
 
     fn is_canceled(&self) -> bool {
@@ -665,6 +702,14 @@ pub(crate) struct Finished {
     pub(super) folder: Option<PathBuf>,
 }
 
+pub(super) type SampleEstimateKey = (
+    PathBuf,
+    u64,
+    media::compress::CompressPreset,
+    media::compress::VideoCodec,
+    media::compress::EncodeAccel,
+);
+
 pub(crate) struct MediaState {
     pub ffmpeg_paths: Option<install::FfmpegPaths>,
     pub ffmpeg_checked: bool,
@@ -672,6 +717,8 @@ pub(crate) struct MediaState {
     pub ffmpeg_status: String,
     pub ffmpeg_error: Option<String>,
     pub encoder_caps: Option<media::compress::EncoderCaps>,
+    pub encoder_caps_probing: bool,
+    encoder_caps_rx: Option<mpsc::Receiver<Option<media::compress::EncoderCaps>>>,
     pub remux_items: Vec<RemuxItem>,
     pub remux_selected: Option<usize>,
     pub remux_target: Option<TargetContainer>,
@@ -682,12 +729,17 @@ pub(crate) struct MediaState {
     pub compress_items: Vec<CompressItem>,
     pub compress_selected: Option<usize>,
     pub compress_preset: media::compress::CompressPreset,
+    pub compress_codec: media::compress::VideoCodec,
+    pub compress_accel: media::compress::EncodeAccel,
     pub compress_target_text: String,
     pub compress_parse_error: Option<String>,
     pub compress_replace: bool,
     pub compress_running: bool,
     pub compress_probing: bool,
     pub compress_active_idx: Option<usize>,
+    pub compress_sample_cache: HashMap<SampleEstimateKey, u64>,
+    pub compress_sample_in_flight: Option<(SampleEstimateKey, Arc<AtomicBool>)>,
+    compress_sample_rx: Option<mpsc::Receiver<(SampleEstimateKey, Option<u64>)>>,
     pub trim_items: Vec<TrimItem>,
     pub trim_selected: Option<usize>,
     pub trim_join_tab: bool,
@@ -739,6 +791,7 @@ pub(crate) struct MediaState {
     pub tracks_running: bool,
     pub tracks_probing: bool,
     pub tracks_active_idx: Option<usize>,
+    pub crop: super::crop_page::CropState,
     pub meter: Option<JobMeter>,
     pub finished: Option<Finished>,
     /// Counts up when files are added to Change Format, Compress, Diagnose or Audio & Subtitles.
@@ -747,7 +800,7 @@ pub(crate) struct MediaState {
     files_seen: [u64; 4],
     pub(super) notice: Option<ToolNotice>,
     /// Tools whose files still need their first check now that FFmpeg is installed.
-    waiting_tools: Vec<HomeTool>,
+    pub(super) waiting_tools: Vec<HomeTool>,
     pub inspector_width: f32,
     pub thumbs: HashMap<PathBuf, ThumbState>,
     thumb_order: VecDeque<PathBuf>,
@@ -775,6 +828,8 @@ impl Default for MediaState {
             ffmpeg_status: String::new(),
             ffmpeg_error: None,
             encoder_caps: None,
+            encoder_caps_probing: false,
+            encoder_caps_rx: None,
             remux_items: Vec::new(),
             remux_selected: None,
             remux_target: None,
@@ -785,12 +840,17 @@ impl Default for MediaState {
             compress_items: Vec::new(),
             compress_selected: None,
             compress_preset: media::compress::CompressPreset::Medium,
+            compress_codec: media::compress::VideoCodec::H264,
+            compress_accel: media::compress::EncodeAccel::Gpu,
             compress_target_text: "25 MB".into(),
             compress_parse_error: None,
             compress_replace: false,
             compress_running: false,
             compress_probing: false,
             compress_active_idx: None,
+            compress_sample_cache: HashMap::new(),
+            compress_sample_in_flight: None,
+            compress_sample_rx: None,
             trim_items: Vec::new(),
             trim_selected: None,
             trim_join_tab: false,
@@ -842,6 +902,7 @@ impl Default for MediaState {
             tracks_running: false,
             tracks_probing: false,
             tracks_active_idx: None,
+            crop: Default::default(),
             meter: None,
             finished: None,
             files_added: 0,
@@ -880,6 +941,7 @@ impl MediaState {
             || self.remux_running
             || self.compress_running
             || self.trim_running
+            || self.crop.running
             || self.diagnose_running
             || self.recover_running
             || self.tracks_running
@@ -890,6 +952,7 @@ impl MediaState {
             || self.remux_probing
             || self.compress_probing
             || self.trim_probing
+            || self.crop.checking()
             || self.recover_checking
             || self.tracks_probing
     }
@@ -1281,6 +1344,8 @@ impl MediaState {
         if tool == HomeTool::TrimJoin {
             self.join_note = None;
             self.join_duration_secs = None;
+        } else if tool == HomeTool::Crop {
+            self.crop.done_summary = None;
         }
     }
 
@@ -1338,6 +1403,10 @@ impl MediaState {
             item.running = false;
             item.progress = None;
         }
+        for item in &mut self.crop.items {
+            item.detecting = false;
+            item.progress = None;
+        }
     }
 
     fn file_done(&mut self) {
@@ -1358,7 +1427,9 @@ impl MediaState {
             id: self.next_job_id,
             tx,
             cancel: Arc::clone(&self.cancel),
-            repaint: ctx.clone(),
+            ctx: ctx.clone(),
+            started: Instant::now(),
+            last_repaint_ms: AtomicU64::new(0),
         }
     }
 
@@ -1674,9 +1745,109 @@ impl MediaState {
         }
     }
 
+    pub(super) fn ensure_encoders_probed(&mut self, ctx: &Context) {
+        if self.encoder_caps.is_some() || self.encoder_caps_probing {
+            return;
+        }
+        let Some(ff) = self.ffmpeg_paths.clone() else {
+            return;
+        };
+        self.encoder_caps_probing = true;
+        let (tx, rx) = mpsc::channel();
+        self.encoder_caps_rx = Some(rx);
+        let repaint = ctx.clone();
+        std::thread::spawn(move || {
+            let found = media::compress::probe_encoders(&ff.ffmpeg).ok();
+            let _ = tx.send(found);
+            repaint.request_repaint();
+        });
+    }
+
+    pub(super) fn cancel_compress_sample(&mut self) {
+        if let Some((_, cancel)) = self.compress_sample_in_flight.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn is_compress_sampling(&self, idx: usize) -> bool {
+        let Some((in_flight_key, _)) = &self.compress_sample_in_flight else {
+            return false;
+        };
+        let Some(item) = self.compress_items.get(idx) else {
+            return false;
+        };
+        let Some(probe) = &item.probe else {
+            return false;
+        };
+        in_flight_key.0 == item.path
+            && in_flight_key.1 == probe.size_bytes
+            && in_flight_key.2 == self.compress_preset
+            && in_flight_key.3 == self.compress_codec
+            && in_flight_key.4 == self.compress_accel
+    }
+
+    pub(super) fn ensure_compress_sample(&mut self, idx: usize, ctx: &Context) {
+        use media::compress::CompressPreset;
+        if self.compress_running
+            || self.compress_probing
+            || self.compress_preset == CompressPreset::TargetSize
+        {
+            return;
+        }
+        let Some(caps) = self.encoder_caps.clone() else {
+            return;
+        };
+        let Some(ff) = self.ffmpeg_paths.clone() else {
+            return;
+        };
+        let Some(item) = self.compress_items.get(idx) else {
+            return;
+        };
+        let (Some(probe), Some(plan)) = (item.probe.clone(), item.plan.clone()) else {
+            return;
+        };
+        let source = item.path.clone();
+        if plan.blocked {
+            return;
+        }
+        let key: SampleEstimateKey = (
+            source.clone(),
+            probe.size_bytes,
+            plan.preset,
+            plan.codec,
+            plan.accel,
+        );
+        if self.compress_sample_cache.contains_key(&key) {
+            return;
+        }
+        if self
+            .compress_sample_in_flight
+            .as_ref()
+            .is_some_and(|(k, _)| k == &key)
+        {
+            return;
+        }
+        self.cancel_compress_sample();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.compress_sample_in_flight = Some((key.clone(), Arc::clone(&cancel)));
+        let (tx, rx) = mpsc::channel();
+        self.compress_sample_rx = Some(rx);
+        let repaint = ctx.clone();
+        std::thread::spawn(move || {
+            let est = media::compress::estimate_compressed_size(
+                &ff.ffmpeg, &source, &probe, &plan, &caps, &cancel,
+            )
+            .ok();
+            let _ = tx.send((key, est));
+            repaint.request_repaint();
+        });
+    }
+
     pub fn recompute_compress_plans(&mut self) {
         use media::compress::CompressPreset;
         let preset = self.compress_preset;
+        let codec = self.compress_codec;
+        let accel = self.compress_accel;
         let replace = self.compress_replace;
         let (target_bytes, parse_err) = if preset == CompressPreset::TargetSize {
             match media::compress::parse_target_size_bytes(&self.compress_target_text) {
@@ -1697,12 +1868,22 @@ impl MediaState {
                     .map(Path::to_path_buf)
                     .unwrap_or_default();
                 let reserved = reserved_by_dir.entry(parent).or_default();
-                let plan = media::compress::plan_compress(
+                let sampled = if preset == CompressPreset::TargetSize {
+                    None
+                } else {
+                    self.compress_sample_cache
+                        .get(&(item.path.clone(), probe.size_bytes, preset, codec, accel))
+                        .copied()
+                };
+                let plan = media::compress::plan_compress_with_options(
                     probe,
                     preset,
                     target_bytes,
                     replace,
                     Some(reserved),
+                    codec,
+                    accel,
+                    sampled,
                 );
                 if !plan.blocked {
                     reserved.insert(engine::key(&plan.output_path));
@@ -1864,6 +2045,7 @@ impl App {
 
     pub(crate) fn cancel_media_job(&mut self) {
         self.media.stop_trim_playback();
+        self.media.crop.cancel_job();
         self.media
             .cancel
             .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1947,6 +2129,7 @@ impl App {
                     (self.media.remux_probing && tool == HomeTool::Remux)
                         || (self.media.compress_probing && tool == HomeTool::Compress)
                         || (self.media.trim_probing && tool == HomeTool::TrimJoin)
+                        || (self.media.crop.checking() && tool == HomeTool::Crop)
                         || (self.media.tracks_probing && tool == HomeTool::Tracks)
                         || (self.media.recover_checking && tool == HomeTool::Recover)
                         || (self.media.loading_paths && self.home_tool == tool)
@@ -1991,6 +2174,10 @@ impl App {
 
     pub(crate) fn load_files_for_trim(&mut self, paths: Vec<PathBuf>, ctx: &Context) {
         self.enqueue_path_load(HomeTool::TrimJoin, paths, ctx);
+    }
+
+    pub(crate) fn load_files_for_crop(&mut self, paths: Vec<PathBuf>, ctx: &Context) {
+        self.enqueue_path_load(HomeTool::Crop, paths, ctx);
     }
 
     pub(crate) fn load_files_for_diagnose(&mut self, paths: Vec<PathBuf>, ctx: &Context) {
@@ -2058,6 +2245,9 @@ impl App {
         let old = engine::key(old);
         let queued = || "Queued".to_owned();
         let media = &mut self.media;
+        media
+            .compress_sample_cache
+            .retain(|k, _| engine::key(&k.0) != old);
         if tool != HomeTool::Remux {
             for item in media
                 .remux_items
@@ -2096,6 +2286,16 @@ impl App {
                 *item = TracksItem::new(new.to_path_buf(), nearby, queued());
             }
         }
+        if tool != HomeTool::Crop {
+            for item in media
+                .crop
+                .items
+                .iter_mut()
+                .filter(|i| engine::key(&i.path) == old)
+            {
+                *item = super::crop_page::CropItem::new(new.to_path_buf());
+            }
+        }
         media.previews.remove(new);
         media.timelines.remove(new);
         media.zoom_tiles.clear();
@@ -2105,6 +2305,7 @@ impl App {
             HomeTool::Compress,
             HomeTool::Diagnose,
             HomeTool::Tracks,
+            HomeTool::Crop,
         ] {
             if other != tool && !media.waiting_tools.contains(&other) {
                 media.waiting_tools.push(other);
@@ -2157,6 +2358,10 @@ impl App {
                 }
                 None
             }
+            HomeTool::Crop => {
+                media.crop.remove(idx);
+                None
+            }
             HomeTool::Rename | HomeTool::Player => None,
         };
         let Some(gone) = gone else { return };
@@ -2177,6 +2382,8 @@ impl App {
         if tool == HomeTool::Recover {
             media.recover_items.clear();
             media.recover_selected = None;
+        } else if tool == HomeTool::Crop {
+            media.crop.clear();
         } else if tool == HomeTool::TrimJoin {
             media.trim_items.clear();
             media.trim_selected = None;
@@ -2203,6 +2410,8 @@ impl App {
             media.remux_selected = None;
             media.compress_items.clear();
             media.compress_selected = None;
+            media.cancel_compress_sample();
+            media.compress_sample_cache.clear();
             media.diagnose_items.clear();
             media.diagnose_selected = None;
             media.diagnose_batch_tab = false;
@@ -2481,12 +2690,14 @@ impl App {
         if jobs.is_empty() {
             return;
         }
+        self.media.cancel_compress_sample();
         let job = self.media.start_job(ctx);
         self.media.compress_running = true;
         self.media.compress_active_idx = jobs.first().map(|(i, _)| *i);
         self.begin_meter(HomeTool::Compress, jobs.iter().map(|(i, _)| *i).collect());
         for (idx, _) in &jobs {
             let item = &mut self.media.compress_items[*idx];
+            item.output_size_bytes = None;
             if item.failed {
                 item.failed = false;
                 item.status = "Ready".into();
@@ -3167,6 +3378,80 @@ impl App {
 
     pub(crate) fn poll_media(&mut self, ctx: &Context) {
         self.media.ensure_ffmpeg_checked(&self.data);
+        for (old, new) in self.media.crop.poll() {
+            self.file_replaced(HomeTool::Crop, &old, &new);
+        }
+        if let Some(rx) = &self.media.encoder_caps_rx {
+            match rx.try_recv() {
+                Ok(found) => {
+                    self.media.encoder_caps_probing = false;
+                    self.media.encoder_caps_rx = None;
+                    if let Some(caps) = found {
+                        self.media.encoder_caps = Some(caps);
+                        self.media.recompute_compress_plans();
+                    }
+                    ctx.request_repaint();
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.media.encoder_caps_probing = false;
+                    self.media.encoder_caps_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.media.compress_sample_rx {
+            match rx.try_recv() {
+                Ok((key, opt_bytes)) => {
+                    if self
+                        .media
+                        .compress_sample_in_flight
+                        .as_ref()
+                        .is_some_and(|(k, _)| k == &key)
+                    {
+                        self.media.compress_sample_in_flight = None;
+                    }
+                    self.media.compress_sample_rx = None;
+                    if let Some(bytes) = opt_bytes {
+                        const COMPRESS_SAMPLE_CACHE_CAP: usize = 64;
+                        if self.media.compress_sample_cache.len() >= COMPRESS_SAMPLE_CACHE_CAP {
+                            let keep: std::collections::HashSet<_> = self
+                                .media
+                                .compress_items
+                                .iter()
+                                .filter_map(|item| {
+                                    item.probe.as_ref().map(|probe| {
+                                        (
+                                            item.path.clone(),
+                                            probe.size_bytes,
+                                            self.media.compress_preset,
+                                            self.media.compress_codec,
+                                            self.media.compress_accel,
+                                        )
+                                    })
+                                })
+                                .collect();
+                            self.media
+                                .compress_sample_cache
+                                .retain(|k, _| keep.contains(k));
+                            if self.media.compress_sample_cache.len() >= COMPRESS_SAMPLE_CACHE_CAP
+                                && let Some(evict) =
+                                    self.media.compress_sample_cache.keys().next().cloned()
+                            {
+                                self.media.compress_sample_cache.remove(&evict);
+                            }
+                        }
+                        self.media.compress_sample_cache.insert(key, bytes);
+                        self.media.recompute_compress_plans();
+                    }
+                    ctx.request_repaint();
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.media.compress_sample_in_flight = None;
+                    self.media.compress_sample_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
         if self.media.thumb_rx.is_some() {
             let mut loaded = Vec::new();
             let mut thumb_dead = false;
@@ -3434,6 +3719,7 @@ impl App {
             }
         }
         let active_id = self.media.active_job_id;
+        let had_events = !events.is_empty();
         for (jid, ev) in events {
             if jid != active_id {
                 continue;
@@ -3456,6 +3742,7 @@ impl App {
                         HomeTool::Diagnose => self.finish_collect_diagnose(paths, ctx),
                         HomeTool::Tracks => self.finish_collect_tracks(paths, &dir_subs, ctx),
                         HomeTool::Recover => self.finish_collect_recover(paths, from_folder, ctx),
+                        HomeTool::Crop => self.finish_collect_crop(paths, ctx),
                         HomeTool::Rename | HomeTool::Player => {}
                     }
                     self.media.prune_dir_entries_cache();
@@ -3480,6 +3767,7 @@ impl App {
                                 HomeTool::Diagnose,
                                 HomeTool::Tracks,
                                 HomeTool::Recover,
+                                HomeTool::Crop,
                             ];
                             self.media.waiting_tools.sort_by_key(|tool| *tool == open);
                         }
@@ -3968,6 +4256,9 @@ impl App {
                 }
             }
         }
+        if had_events || disconnected {
+            ctx.request_repaint();
+        }
         if disconnected && self.media.active_job_id == active_id {
             self.media.loading_paths = false;
             if self.media.ffmpeg_downloading {
@@ -4010,6 +4301,7 @@ impl App {
                 HomeTool::Diagnose => self.check_waiting_diagnose(ctx),
                 HomeTool::Tracks => self.check_waiting_tracks(ctx),
                 HomeTool::Recover => self.check_waiting_recover(ctx),
+                HomeTool::Crop => self.check_waiting_crop(ctx),
                 HomeTool::Rename | HomeTool::Player => {}
             }
         }

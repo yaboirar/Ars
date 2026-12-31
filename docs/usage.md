@@ -18,10 +18,13 @@ Each fresh launch opens on a **Welcome screen**. Pick any tool in the left sideb
 | :--- | :--- |
 | **Rename Videos** | Clean up filenames. **Files** is where you pick and rename videos. **Naming rules** is where you choose how the new names look |
 | **Change Format** | Turn a video into another type, such as MKV to MP4, with no loss of quality |
+| **Compress** | Shrink a video with H.264, H.265, or AV1, optional GPU acceleration, and a target size estimate |
+| **Trim & Join** | Cut out or keep part of a video, or join several clips together |
+| **Crop** | Auto-detect and remove black bars, or reframe with **Crop**, **Fill**, or **Fit** |
 | **Diagnose & Fix** | Find out why a video won't play properly, and repair it when possible |
 | **Recover Video** | Rescue MP4 and MKV videos that were cut off or won't open |
 | **Audio & Subtitles** | Remove or reorder audio and subtitles, choose which language plays first, fix subtitle timing, and add or save subtitle files |
-| **Settings** | Dark or light mode, compact view, zoom, language, the Windows right-click menu, repair, and uninstall |
+| **Settings** | Dark or light mode, compact view, zoom, language, the Windows right-click menu, updates, video editor plugins (Windows), repair, and uninstall |
 | **About** | App info and answers to common questions |
 
 Click the info (`i`) icon next to an option in **Rename Videos → Naming rules** to read what it does on the **About** page.
@@ -30,7 +33,7 @@ Click the info (`i`) icon next to an option in **Rename Videos → Naming rules*
 
 ## Your first rename
 
-1. On Windows, run **Ars-Setup-0.0.2.exe** (or unzip the no-install download and open **Ars.exe**). On Linux, install the `.deb` or unzip the archive and run **ars**.
+1. On Windows, run **Ars-Setup-0.0.3.exe** (or unzip the no-install download and open **Ars.exe**). On Linux, install the `.deb` or unzip the archive and run **ars**.
 2. Click **Rename Videos**, then click **Browse**, paste a folder path, or drag and drop a folder into the window.
 3. Check the **Show name** box. Edit it if you want, or click its refresh icon to bring back the name guessed from your folder. **Name style** next to it changes how the new names look.
 4. Look over the **New filename** column and make sure only the files you want renamed are checked.
@@ -45,6 +48,9 @@ Only the filenames change. Your actual videos, audio, and subtitles are never to
 **Change Format**, **Diagnose & Fix**, and **Audio & Subtitles** share one list of videos, so you only add them once. Each file has a checkbox, and the button works on the checked files.
 
 - **Change Format:** Pick a format and click **Convert**. The picture and sound are kept exactly as they are, so it takes seconds and nothing gets worse. Files already in that format are skipped. Some formats can't hold every kind of video. When that happens, Ars tells you why before it starts.
+- **Compress:** Pick **High**, **Medium**, **Small**, or **Target**, choose **H.264**, **H.265**, or **AV1**, and toggle **Hardware acceleration** (NVIDIA NVENC, Intel QSV, or AMD AMF, with CPU fallback) before encoding. Ars shows a sample-calibrated size estimate right away.
+- **Trim & Join:** Mark the in and out points on the filmstrip to keep or cut a section, or switch to **Join** to combine multiple clips. **Fast** copies streams with no re-encoding; **Exact** cuts frame-accurately.
+- **Crop:** Click **Auto-detect** to find letterbox and pillarbox black bars, fine-tune **Top**, **Bottom**, **Left**, and **Right** pixels over the live preview, and pick **Crop** (remove bars), **Fill** (stretch without cutting off content), or **Fit** (preserve aspect ratio).
 - **Diagnose & Fix:** Ars does a quick check when you add a video. A **Deep Scan** goes through the whole video to find hidden damage. It takes longer, and you can cancel it at any time. If something can be repaired, click **Fix**.
 - **Recover Video:** Drop in the broken video and Ars rebuilds what it can. Some need a good video from the same camera to copy from. Ars looks for one in the same folder, and only shows **Add video** if there is none.
 - **Audio & Subtitles:** Untick what you don't want, and choose which audio and subtitles play by default. You can also make subtitles appear earlier or later, turn fancy subtitles into plain text, add a subtitle file, or save the subtitles as separate files. **All files** does the same to every checked video.
@@ -170,6 +176,8 @@ Right-click any file (or several highlighted files):
 ## Undo, repair, and uninstall
 
 - **Undo last batch** works even if you close and reopen Ars, as long as you haven't moved or renamed those files somewhere else.
+- **Settings → Updates** checks GitHub Releases over HTTPS for new versions and lets you turn automatic checks on or off.
+- **Settings → Video editors** (Windows) installs, updates, or removes Ars's bundled pure-Rust plugins offline for **After Effects** (`Ars.aex`), **Premiere Pro & Media Encoder** (`ArsPremiere.prm` + `ArsPremiereEffects.aex`), and **EffectCraft** (`effectcraft-helper-ars.exe`).
 - **Settings → Repair Ars** reloads your saved settings and fixes the Windows right-click menu without touching your videos or undo history.
 - **Settings → Uninstall Ars** cleanly removes Ars and its saved settings while leaving all of your videos completely untouched.
 

@@ -3,7 +3,16 @@ use super::sha256::Sha256;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::{OnceLock, atomic::AtomicBool};
+
+static EXTRA_BUNDLE_DIRS: OnceLock<Vec<PathBuf>> = OnceLock::new();
+
+/// Registers additional local directories to search for bundled `ffmpeg`/`ffprobe`
+/// when Ars runs embedded inside a host plugin (e.g. `Ars.aex`). Never called by
+/// standalone `ars.exe`.
+pub fn register_plugin_dirs(dirs: Vec<PathBuf>) {
+    let _ = EXTRA_BUNDLE_DIRS.set(dirs);
+}
 
 #[derive(Clone, Debug)]
 pub struct FfmpegPaths {
@@ -72,13 +81,21 @@ pub fn discover_ffmpeg_for_player(data_dir: &Path) -> Option<FfmpegPaths> {
         .or_else(|| discover_ffmpeg(data_dir))
 }
 
-/// Checks (1) the FFmpeg that comes with Ars, (2) `<data_dir>/tools/ffmpeg/`, (3) `PATH`.
+/// Checks (1) the FFmpeg that comes with Ars, (2) registered plugin/Ars dirs (embedded mode),
+/// (3) `<data_dir>/tools/ffmpeg/`, (4) `PATH`.
 pub fn discover_ffmpeg(data_dir: &Path) -> Option<FfmpegPaths> {
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
         && let Some(found) = bundled_dirs(dir).iter().find_map(|dir| pair_in_dir(dir))
     {
         return Some(found);
+    }
+    if let Some(extra) = EXTRA_BUNDLE_DIRS.get() {
+        for base in extra {
+            if let Some(found) = bundled_dirs(base).iter().find_map(|dir| pair_in_dir(dir)) {
+                return Some(found);
+            }
+        }
     }
     if let Some(found) = pair_in_dir(&managed_dir(data_dir)) {
         return Some(found);

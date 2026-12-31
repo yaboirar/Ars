@@ -24,16 +24,19 @@ try {
     $shell = Join-Path $TargetDir 'release\ars_shell.dll'
     $maintenance = Join-Path $TargetDir 'release\ars-maintenance.exe'
     $broker = Join-Path $TargetDir 'release\ars-broker.exe'
+    $aePlugin = Join-Path $TargetDir 'release\ars_ae.dll'
+    $premierePlugin = Join-Path $TargetDir 'release\ars_premiere.dll'
+    $premiereEffects = Join-Path $TargetDir 'release\ars_pr_fx.dll'
     $signArgs = @()
     if ($ReleaseCertificateThumbprint) {
         if ($env:ARS_INTEGRATION_CERT) { throw 'Do not set ARS_INTEGRATION_CERT for a signed release build.' }
         & (Join-Path $PSScriptRoot 'sign.ps1') -CertificateThumbprint $ReleaseCertificateThumbprint -ValidateOnly
         if (-not $SignTool) { $SignTool = (Get-Command signtool.exe -ErrorAction Stop).Source }
         $SignTool = (Resolve-Path -LiteralPath $SignTool).Path
-        & (Join-Path $PSScriptRoot 'sign.ps1') -CertificateThumbprint $ReleaseCertificateThumbprint -SignTool $SignTool -Files @($app,$maintenance,$broker,$shell)
+        & (Join-Path $PSScriptRoot 'sign.ps1') -CertificateThumbprint $ReleaseCertificateThumbprint -SignTool $SignTool -Files @($app,$maintenance,$broker,$shell,$aePlugin,$premierePlugin,$premiereEffects)
         $signArgs = @("/DRELEASE_CERT=$ReleaseCertificateThumbprint", "/DSIGN_TOOL=$SignTool", "/DSIGN_SCRIPT=$(Join-Path $PSScriptRoot 'sign.ps1')", "/DSIGN_POWERSHELL=$((Get-Command powershell.exe).Source)")
     }
-    $buildFiles = @($app, $shell, $maintenance, $broker, (Join-Path $PSScriptRoot 'Ars.nsi'), (Join-Path $PSScriptRoot 'maintenance.nsh'), $PSCommandPath) + $ffmpeg.FullName
+    $buildFiles = @($app, $shell, $maintenance, $broker, $aePlugin, $premierePlugin, $premiereEffects, (Join-Path $PSScriptRoot 'Ars.nsi'), (Join-Path $PSScriptRoot 'maintenance.nsh'), $PSCommandPath) + $ffmpeg.FullName
     $buildHashes = ($buildFiles | ForEach-Object { (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash }) -join ':'
     $hasher = [Security.Cryptography.SHA256]::Create()
     try { $buildId = [BitConverter]::ToString($hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($buildHashes))).Replace('-', '').ToLowerInvariant() } finally { $hasher.Dispose() }
@@ -50,7 +53,7 @@ try {
     $register = Join-Path $generated 'register.nsh'
     $containers | ForEach-Object { '!insertmacro RegisterVideo ' + $_ } | Set-Content -LiteralPath $register -Encoding utf8
     $output = Join-Path $OutputDir "Ars-Setup-$version.exe"
-    $kb = [math]::Ceiling(((Get-Item $app).Length + (Get-Item $shell).Length + (Get-Item docs/licenses/dependency-licenses.md).Length + ($ffmpeg | Measure-Object -Property Length -Sum).Sum) / 1024)
+    $kb = [math]::Ceiling(((Get-Item $app).Length + (Get-Item $shell).Length + (Get-Item $aePlugin).Length + (Get-Item $premierePlugin).Length + (Get-Item $premiereEffects).Length + (Get-Item docs/licenses/dependency-licenses.md).Length + ($ffmpeg | Measure-Object -Property Length -Sum).Sum) / 1024)
     if (-not $ModernPackage) {
         $cachedIdentity = Join-Path $TargetDir 'modern-integration\Ars.identity.msix'
         if ((Test-Path -LiteralPath $cachedIdentity) -and (Get-AuthenticodeSignature -LiteralPath $cachedIdentity).SignerCertificate) {
@@ -81,7 +84,7 @@ try {
     # A 32-bit makensis may not have the memory for the largest setting. The next one makes a
     # larger installer that is otherwise the same.
     foreach ($dictionary in 128, 64, 32) {
-        & makensis.exe /V2 "/DDICT_MB=$dictionary" "/DAPP_VERSION=$version" "/DAPP_EXE=$app" "/DMAINTENANCE_EXE=$maintenance" "/DBROKER_EXE=$broker" "/DFFMPEG_DIR=$FfmpegDir" "/DSHELL_DLL=$shell" "/DSHELL_NAME=ars-shell-$hash.dll" "/DOUTPUT_FILE=$output" "/DUNREGISTER_INCLUDE=$unregister" "/DREGISTER_INCLUDE=$register" "/DINSTALLED_KB=$kb" @modernArgs @signArgs (Join-Path $PSScriptRoot 'Ars.nsi')
+        & makensis.exe /V2 "/DDICT_MB=$dictionary" "/DAPP_VERSION=$version" "/DAPP_EXE=$app" "/DMAINTENANCE_EXE=$maintenance" "/DBROKER_EXE=$broker" "/DAE_PLUGIN=$aePlugin" "/DPREMIERE_PLUGIN=$premierePlugin" "/DPREMIERE_EFFECTS=$premiereEffects" "/DFFMPEG_DIR=$FfmpegDir" "/DSHELL_DLL=$shell" "/DSHELL_NAME=ars-shell-$hash.dll" "/DOUTPUT_FILE=$output" "/DUNREGISTER_INCLUDE=$unregister" "/DREGISTER_INCLUDE=$register" "/DINSTALLED_KB=$kb" @modernArgs @signArgs (Join-Path $PSScriptRoot 'Ars.nsi')
         if ($LASTEXITCODE -eq 0) { break }
     }
     if ($LASTEXITCODE -ne 0) { throw 'Installer build failed.' }

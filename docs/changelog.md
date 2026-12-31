@@ -10,6 +10,31 @@ Plain-English notes for every release.
 
 ---
 
+## 0.0.3 - 2026-12-31
+
+Ars gains black bar cropping, faster GPU-accelerated compression with codec choices, update alerts, and native pure-Rust plugins for After Effects, Premiere Pro, Media Encoder, and EffectCraft on Windows.
+
+New tools and features:
+
+- **Crop.** Automatically detect and remove letterbox and pillarbox black bars, fine-tune Top, Bottom, Left, and Right pixel edges over a live shaded preview, and export with **Crop**, **Fill** (stretch without cutting off content), or **Fit** framing.
+- **Faster Compress with GPU and codecs.** Choose **H.264**, **H.265**, or **AV1**, toggle optional hardware acceleration on NVIDIA NVENC, Intel QSV, and AMD AMF (with automatic CPU fallback), and see sample-calibrated size estimates before encoding.
+- **Update notifications.** Ars can check GitHub Releases automatically over HTTPS and notify you when a new version is available, controlled from **Settings -> Updates**.
+- **Native video editor plugins (Windows, pure Rust).** All plugins are bundled in the single Ars package and synced offline from **Settings -> Video editors** (zero C++, zero Creative Cloud or online editor calls):
+  - **Adobe After Effects (`Ars.aex`):** Native MKV, WebM, FLV, TS, and related container import; dockable `Ars` panel with multi-track audio switching, embedded and text-layer subtitles synced to clip cuts, and crop; GPU-accelerated `Ars Render` output module (MP4, WebM, MKV, MOV ProRes, GIF); and native `Ars Subtitles` effect with Multi-Frame Rendering support.
+  - **Adobe Premiere Pro & Media Encoder (`ArsPremiere.prm` + `ArsPremiereEffects.aex`):** Native multi-track container importer, GPU-accelerated `Ars Render` exporter, and pure `eFKT` video effects (`Ars Subtitles` and `Ars Black Bar Crop`).
+  - **EffectCraft (`--effectcraft-helper`):** Built-in External Effect Helper Protocol v1 providing `Ars Black Bar Crop` and `Ars Subtitles`.
+
+Fixed and hardened:
+
+- Refused symlinks and junctions on editor plugin sync/install paths and serialized concurrent startup syncs with a named mutex.
+- Kept background progress bars responsive while throttling high-frequency repaint wakeups so CPU stays low.
+- Added a safety cap on parsed subtitle cues (`100,000`) to protect memory against malformed SRT, VTT, and ASS files.
+- Fixed multi-track Premiere importer stream isolation so closing or quieting one stream does not tear down active sibling streams, and moved `ffprobe` outside the shared registry lock.
+- Fixed small-frame subtitle clamping in EffectCraft and scoped handle locking in Premiere effects.
+- Added an internal safety guard against accidental double-free on reused importer instance pointers, and verified `ars-maintenance` builds cleanly alongside `ars`.
+
+The Windows downloads include FFmpeg with x264 and x265, so as a whole they are under the GPLv3. The source code of Ars stays under the MIT license.
+
 ## 0.0.2 - 2026-12-26
 
 Ars can now play your videos, make them smaller, and cut them. Three new tools join the five from 0.0.1:

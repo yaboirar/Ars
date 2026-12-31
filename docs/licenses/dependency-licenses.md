@@ -10,7 +10,29 @@
 
 ---
 
-License information and notices from the registry packages in the Windows and Linux dependency graphs for Ars 0.0.1. Generated from the locked source packages. These licenses apply to their respective dependencies, independently of Ars’s MIT license.
+License information and notices from the registry packages in the Windows and Linux dependency graphs for Ars 0.0.3. Generated from the locked source packages. These licenses apply to their respective dependencies, independently of Ars’s MIT license.
+
+
+## after-effects-sys 0.4.0
+
+Declared license: Apache-2.0 OR BSD-3-Clause OR MIT OR Zlib
+
+Upstream package: https://github.com/virtualritz/after-effects/
+
+Authors: Adrian Eddy <adrian.eddy@gmail.com>, Moritz Moeller <virtualritz@protonmail.com>
+
+Used under the MIT license (see Ars root `LICENSE` terms for MIT wording).
+
+
+## premiere-sys 0.4.0
+
+Declared license: Apache-2.0 OR BSD-3-Clause OR MIT OR Zlib
+
+Upstream package: https://github.com/virtualritz/after-effects/
+
+Authors: Adrian <adrian.eddy@gmail.com>
+
+Used under the MIT license (see Ars root `LICENSE` terms for MIT wording).
 
 
 ## ab_glyph 0.2.32

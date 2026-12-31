@@ -74,6 +74,10 @@ jobs:
           Copy-Item 'target\release\ars.exe' (Join-Path $pkg 'Ars.exe')
           New-Item -ItemType Directory -Path (Join-Path $pkg 'ffmpeg') -Force | Out-Null
           Copy-Item 'target\ffmpeg\*' (Join-Path $pkg 'ffmpeg') -Include '*.exe', '*.dll', 'LICENSE.txt'
+          New-Item -ItemType Directory -Path (Join-Path $pkg 'plugins') -Force | Out-Null
+          Copy-Item 'target\release\ars_ae.dll' (Join-Path $pkg 'plugins\Ars.aex')
+          Copy-Item 'target\release\ars_premiere.dll' (Join-Path $pkg 'plugins\ArsPremiere.prm')
+          Copy-Item 'target\release\ars_pr_fx.dll' (Join-Path $pkg 'plugins\ArsPremiereEffects.aex')
           Copy-Item 'LICENSE' (Join-Path $pkg 'LICENSE')
           Copy-Item 'README.md' (Join-Path $pkg 'README.md')
           Copy-Item 'docs\licenses\third-party-notices.md' (Join-Path $pkg 'licenses\third-party-notices.md')

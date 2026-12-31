@@ -203,6 +203,9 @@ impl App {
                 .painter()
                 .layout_no_wrap(text.to_owned(), font.clone(), p.muted);
             let bw = g.size().x + 14.;
+            if actions_left - bw < tabs_right {
+                return false;
+            }
             let bh = if compact { 22. } else { 24. };
             let r = Rect::from_min_size(
                 Pos2::new(actions_left - bw, bar.center().y - bh * 0.5 - 1.),
@@ -376,7 +379,13 @@ impl App {
         let gap_footer_top = if short { 10. } else { 14. };
         let div_h = 1.0_f32;
         let gap_footer_in = if short { 8. } else { 10. };
+        let stack_footer = avail_w < 380.;
         let footer_h = if short { 32. } else { 36. };
+        let footer_total_h = if stack_footer {
+            28. + 6. + 30.
+        } else {
+            footer_h
+        };
         // Errors and notes share the bottom bar when they fit, and get their own line when not.
         let finished_here = self
             .media
@@ -385,6 +394,9 @@ impl App {
             .is_some_and(|f| f.tool == HomeTool::TrimJoin);
         let message = self.trim_message(&ctx, idx, finished_here, p);
         let message_below = message.as_ref().is_some_and(|(text, _)| {
+            if stack_footer {
+                return true;
+            }
             let font = FontId::proportional(12.);
             let text_w = ui
                 .painter()
@@ -404,7 +416,7 @@ impl App {
             + gap_footer_top
             + div_h
             + gap_footer_in
-            + footer_h;
+            + footer_total_h;
         let stage_h = (avail_h - fixed_h).max(80.);
 
         ui.add_space(top_gap);
@@ -569,8 +581,14 @@ impl App {
             cur_g.clone(),
             p.text,
         );
-        let box_w = if avail_w < 560. { 64. } else { 74. };
-        let dash_w = 13.0_f32;
+        let box_w = if avail_w < 300. {
+            60.
+        } else if avail_w < 560. {
+            64.
+        } else {
+            74.
+        };
+        let dash_w = if avail_w < 300. { 10.0_f32 } else { 13.0_f32 };
         let reset_w = if trimmed && !busy {
             let text = tr(&ctx, "Reset").to_owned();
             let galley = ui.painter().layout_no_wrap(text, semibold(12.5), p.muted);
@@ -645,11 +663,11 @@ impl App {
                             !busy,
                             egui::TextEdit::singleline(text)
                                 .id(Id::new(id))
-                                .desired_width(box_w - 8.)
+                                .desired_width(box_w - 6.)
                                 .frame(false)
                                 .horizontal_align(egui::Align::Center)
                                 .vertical_align(egui::Align::Center)
-                                .font(FontId::proportional(12.)),
+                                .font(FontId::proportional(if avail_w < 300. { 11. } else { 12. })),
                         )
                     },
                 );
@@ -810,6 +828,98 @@ impl App {
         );
         ui.add_space(gap_footer_in);
 
+        let active_prog = self.media.trim_items[idx].progress;
+
+        if stack_footer {
+            // Narrow panel layout (<380px): clean 2-row footer so controls never collide with Trim.
+            let seg_h = 28.0_f32;
+            let (seg_row, _) = ui.allocate_exact_size(Vec2::new(avail_w, seg_h), Sense::hover());
+            let gap = 6.0_f32;
+            let mode_w = ((avail_w - gap) * 0.56).round().max(90.);
+            let acc_w = (avail_w - gap - mode_w).max(76.);
+            let modes = [(CutMode::Keep, "Keep part"), (CutMode::CutOut, "Cut out")];
+            {
+                let m_r = Rect::from_min_size(seg_row.min, Vec2::new(mode_w, seg_h));
+                let mut c_ui = ui.new_child(egui::UiBuilder::new().max_rect(m_r));
+                if let Some(next) = segmented_row_sized(
+                    &mut c_ui,
+                    "trim_mode",
+                    &modes,
+                    &self.media.trim_mode,
+                    !busy,
+                    mode_w,
+                    seg_h,
+                    p,
+                ) && next != self.media.trim_mode
+                {
+                    self.media.trim_mode = next;
+                    self.media.forget_finished(HomeTool::TrimJoin);
+                }
+            }
+            let acc_r = Rect::from_min_size(
+                Pos2::new(seg_row.left() + mode_w + gap, seg_row.top()),
+                Vec2::new(acc_w, seg_h),
+            );
+            let accs = [(CutAccuracy::Fast, "Fast"), (CutAccuracy::Exact, "Exact")];
+            {
+                let mut c_ui = ui.new_child(egui::UiBuilder::new().max_rect(acc_r));
+                if let Some(next) = segmented_row_sized(
+                    &mut c_ui,
+                    "trim_acc",
+                    &accs,
+                    &self.media.trim_accuracy,
+                    !busy,
+                    acc_w,
+                    seg_h,
+                    p,
+                ) {
+                    self.media.trim_accuracy = next;
+                }
+            }
+            let acc_short = match self.media.trim_accuracy {
+                CutAccuracy::Fast => tr(&ctx, "Lossless, snaps to keyframe"),
+                CutAccuracy::Exact => tr(&ctx, "Exact frame, re-encodes"),
+            };
+            ui.interact(acc_r, Id::new("trim_acc_tip"), Sense::hover())
+                .on_hover_text(acc_short);
+
+            self.media.trim_replace = false;
+            ui.add_space(6.);
+            let cta_h = 30.0_f32;
+            let (cta_row, _) = ui.allocate_exact_size(Vec2::new(avail_w, cta_h), Sense::hover());
+            if self.media.trim_running {
+                let stop_w = 88.0_f32.min(avail_w * 0.4);
+                let stop_r = Rect::from_min_size(
+                    Pos2::new(cta_row.right() - stop_w, cta_row.top()),
+                    Vec2::new(stop_w, cta_h),
+                );
+                self.trim_running_bar(
+                    ui,
+                    cta_row,
+                    stop_r,
+                    tr(&ctx, "Trimming…"),
+                    active_prog.unwrap_or(0.0),
+                    p,
+                );
+                return;
+            }
+            if !self.trim_folder_button(ui, cta_row, p) {
+                let can_run =
+                    !busy && self.media.trim_item_ready(idx) && self.media.ffmpeg_paths.is_some();
+                let label = match self.media.trim_mode {
+                    CutMode::Keep => tr(&ctx, "Trim"),
+                    CutMode::CutOut => tr(&ctx, "Cut out"),
+                };
+                let mut place = ui.new_child(egui::UiBuilder::new().max_rect(cta_row));
+                if primary_button(&mut place, label, cta_row.size(), p, can_run).clicked()
+                    && can_run
+                {
+                    self.start_trim_job(idx, &ctx);
+                }
+            }
+            return;
+        }
+
         let (bar_row, _) = ui.allocate_exact_size(Vec2::new(avail_w, footer_h), Sense::hover());
         let btn_w = if avail_w < 430. {
             96.
@@ -822,8 +932,6 @@ impl App {
             Pos2::new(bar_row.right() - btn_w, bar_row.top()),
             Vec2::new(btn_w, footer_h),
         );
-
-        let active_prog = self.media.trim_items[idx].progress;
 
         if self.media.trim_running {
             self.trim_running_bar(
@@ -848,8 +956,9 @@ impl App {
             126.
         };
         if !mode_in_header {
-            // Long words need all the room there is.
-            let mode_w = (btn_r.left() - 14. - acc_w - 8. - lx).clamp(132., 190.);
+            // Long words need all the room there is, while never colliding with acc_r or btn_r.
+            let max_mode = (btn_r.left() - 12. - acc_w - 8. - lx).max(110.);
+            let mode_w = max_mode.min(190.);
             let m_r = Rect::from_min_size(Pos2::new(lx, seg_y), Vec2::new(mode_w, seg_h));
             let modes = [(CutMode::Keep, "Keep part"), (CutMode::CutOut, "Cut out")];
             let mut c_ui = ui.new_child(egui::UiBuilder::new().max_rect(m_r));
@@ -1847,9 +1956,15 @@ impl App {
         ui.add_space(if compact { 8. } else { 10. });
 
         let footer_h = if compact { 32. } else { 36. };
+        let join_avail_w = ui.available_width();
         let (bar_row, _) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), footer_h), Sense::hover());
-        let btn_w = 136.;
+            ui.allocate_exact_size(Vec2::new(join_avail_w, footer_h), Sense::hover());
+        let (acc_w, btn_w) = if join_avail_w < 310. {
+            let aw = ((join_avail_w - 8.) * 0.46).round().max(84.);
+            (aw, (join_avail_w - aw - 8.).max(84.))
+        } else {
+            (136., 136.)
+        };
         let btn_r = Rect::from_min_size(
             Pos2::new(bar_row.right() - btn_w, bar_row.top()),
             Vec2::new(btn_w, footer_h),
@@ -1865,7 +1980,6 @@ impl App {
             );
             return;
         }
-        let acc_w = 136.;
         let seg_h = if compact { 28. } else { 30. };
         let accs = [(CutAccuracy::Fast, "Fast"), (CutAccuracy::Exact, "Exact")];
         {

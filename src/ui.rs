@@ -1,6 +1,7 @@
 use super::*;
 use crate::i18n::tr;
 mod compress_page;
+mod crop_page;
 mod icons;
 mod media_pages;
 mod media_parts;
@@ -346,8 +347,8 @@ mod title_bar_tests {
                 first_rects = Some(app.sidebar_rects);
             }
         }
-        assert!(app.sidebar_rects[..7].iter().all(|r| r.width() > 120.));
-        assert!(app.sidebar_rects[7..].iter().all(|r| r.width() > 60.));
+        assert!(app.sidebar_rects[..8].iter().all(|r| r.width() > 120.));
+        assert!(app.sidebar_rects[8..].iter().all(|r| r.width() > 60.));
         app.navigate(Page::Configuration, &ctx);
         assert!(app.page == Page::Configuration);
         // Narrow viewport collapses to icon-only rail.
@@ -968,8 +969,8 @@ mod title_bar_tests {
     }
 }
 #[derive(Clone, Copy)]
-struct Palette {
-    bg: Color32,
+pub(crate) struct Palette {
+    pub(crate) bg: Color32,
     title_bar: Color32,
     surface: Color32,
     input: Color32,
@@ -1041,7 +1042,7 @@ fn lighten_for_contrast(c: Color32, bg: Color32, min_ratio: f32) -> Color32 {
 }
 
 impl App {
-    fn palette(&self) -> Palette {
+    pub(crate) fn palette(&self) -> Palette {
         Self::palette_of(self.settings.dark_mode)
     }
     fn palette_of(d: bool) -> Palette {
@@ -1192,7 +1193,7 @@ impl App {
             } else {
                 APP_NAME
             },
-            font,
+            font.clone(),
             p.text,
         );
         let div_y = rect.bottom().round() - 0.5;
@@ -1445,11 +1446,12 @@ impl App {
 
         let mut clicked = None;
         type Icon = fn(&egui::Painter, Pos2, Color32);
-        let tools: [(HomeTool, &str, Icon); 7] = [
+        let tools: [(HomeTool, &str, Icon); 8] = [
             (HomeTool::Rename, "Rename Videos", icons::rename_tool),
             (HomeTool::Remux, "Change Format", icons::remux_tool),
             (HomeTool::Compress, "Compress", icons::compress_tool),
             (HomeTool::TrimJoin, "Trim & Join", icons::trim_tool),
+            (HomeTool::Crop, "Crop", icons::crop_tool),
             (HomeTool::Diagnose, "Diagnose & Fix", icons::diagnose_tool),
             (HomeTool::Recover, "Recover Video", icons::recover_tool),
             (HomeTool::Tracks, "Audio & Subtitles", icons::tracks_tool),

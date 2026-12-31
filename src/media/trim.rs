@@ -334,6 +334,10 @@ fn push_reencode_args(args: &mut Vec<OsString>, encoder: VideoEncoder, ext: &str
             args.push(OsString::from("-b:v"));
             args.push(OsString::from("2M"));
         }
+        _ => {
+            args.push(OsString::from("-pix_fmt"));
+            args.push(OsString::from("yuv420p"));
+        }
     }
     if has_audio {
         let a_enc = if ext == "webm" { "libopus" } else { "aac" };

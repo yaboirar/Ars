@@ -422,7 +422,291 @@ fn readme_shots() {
     c.stage.app.page = crate::Page::Configuration;
     c.shoot("naming-rules");
     c.stage.app.page = crate::Page::Settings;
+    #[cfg(windows)]
+    {
+        let ep = &mut c.stage.app.editor_plugins;
+        ep.scanned = true;
+        ep.plugin_source = Some(PathBuf::from(r"C:\Program Files\Ars\plugins\Ars.aex"));
+        ep.premiere_sources = crate::editor_plugins::PremierePluginBinaries {
+            importer_exporter: Some(PathBuf::from(
+                r"C:\Program Files\Ars\plugins\ArsPremiere.prm",
+            )),
+            effects: Some(PathBuf::from(
+                r"C:\Program Files\Ars\plugins\ArsPremiereEffects.aex",
+            )),
+        };
+        ep.effectcraft_source = Some(PathBuf::from(r"C:\Program Files\Ars\Ars.exe"));
+        ep.ae_installs = vec![crate::editor_plugins::AeInstallation {
+            label: "Adobe After Effects 2024".into(),
+            plugin_dir: PathBuf::from(
+                r"C:\Program Files\Adobe\Adobe After Effects 2024\Support Files\Plug-ins",
+            ),
+            installed: true,
+            installed_bytes: Some(4_128_256),
+            installed_outdated: false,
+        }];
+        ep.premiere_installs = vec![crate::editor_plugins::PremiereInstallation {
+            label: "Premiere Pro & Media Encoder".into(),
+            plugin_dir: PathBuf::from(r"C:\Program Files\Adobe\Common\Plug-ins\7.0\MediaCore"),
+            installed: true,
+            prm_installed: true,
+            effects_installed: true,
+            installed_outdated: false,
+        }];
+        ep.effectcraft_installs = vec![crate::editor_plugins::EffectCraftInstallation {
+            label: "EffectCraft".into(),
+            helpers_dir: PathBuf::from(r"%APPDATA%\EffectCraft\helpers"),
+            detected: true,
+            installed: true,
+            installed_bytes: Some(16_889_856),
+            installed_outdated: false,
+        }];
+    }
+    c.resize(1080., 840.);
     c.shoot("settings");
+    c.resize(1080., 740.);
+
+    // 0.0.3 Compress screenshot
+    {
+        use crate::media::compress::{
+            CompressPreset, EncodeAccel, EncoderCaps, VideoCodec, VideoEncoder,
+            plan_compress_with_options,
+        };
+        use crate::media::{MediaProbe, StreamInfo, StreamKind};
+        use crate::ui::media_views::{CompressItem, PreviewFramesState};
+
+        let app = &mut c.stage.app;
+        app.page = crate::Page::Home;
+        app.home_tool = HomeTool::Compress;
+        app.media.ffmpeg_checked = true;
+        app.media.ffmpeg_downloading = false;
+        app.media.ffmpeg_status.clear();
+        app.media.ffmpeg_error = None;
+        app.media.ffmpeg_paths = Some(crate::media::install::FfmpegPaths {
+            ffmpeg: PathBuf::from("ffmpeg"),
+            ffprobe: PathBuf::from("ffprobe"),
+        });
+        app.media.encoder_caps = Some(EncoderCaps {
+            libx264: true,
+            libx265: true,
+            libsvtav1: true,
+            h264_nvenc: true,
+            hevc_nvenc: true,
+            av1_nvenc: true,
+            hw_h264: Some(VideoEncoder::H264Nvenc),
+            hw_h265: Some(VideoEncoder::HevcNvenc),
+            hw_av1: Some(VideoEncoder::Av1Nvenc),
+            cuda_scale: true,
+            aac: true,
+            libopus: true,
+            ..Default::default()
+        });
+        app.media.compress_preset = CompressPreset::Medium;
+        app.media.compress_codec = VideoCodec::H265;
+        app.media.compress_accel = EncodeAccel::Gpu;
+        app.media.compress_items.clear();
+        for n in 1..=4usize {
+            let p = PathBuf::from(format!(r"D:\Videos\Frieren\Frieren S01E{n:02}.mkv"));
+            let probe = MediaProbe {
+                path: p.clone(),
+                format_name: "matroska,webm".into(),
+                duration_secs: Some(1451.0),
+                size_bytes: 1_450_000_000 - (n as u64 - 1) * 45_000_000,
+                start_time_secs: Some(0.0),
+                streams: vec![
+                    StreamInfo {
+                        index: 0,
+                        kind: StreamKind::Video,
+                        codec: "h264".into(),
+                        language: None,
+                        title: None,
+                        width: Some(1920),
+                        height: Some(1080),
+                        channels: None,
+                        fps: Some((24000, 1001)),
+                        pix_fmt: Some("yuv420p".into()),
+                        sample_rate: None,
+                        bit_rate: Some(7_600_000),
+                        is_attached_pic: false,
+                        is_default: true,
+                        is_forced: false,
+                    },
+                    StreamInfo {
+                        index: 1,
+                        kind: StreamKind::Audio,
+                        codec: "aac".into(),
+                        language: Some("jpn".into()),
+                        title: None,
+                        width: None,
+                        height: None,
+                        channels: Some(2),
+                        fps: None,
+                        pix_fmt: None,
+                        sample_rate: Some(48_000),
+                        bit_rate: Some(192_000),
+                        is_attached_pic: false,
+                        is_default: true,
+                        is_forced: false,
+                    },
+                ],
+                mp4_faststart: None,
+            };
+            let plan = plan_compress_with_options(
+                &probe,
+                CompressPreset::Medium,
+                None,
+                false,
+                None,
+                VideoCodec::H265,
+                EncodeAccel::Gpu,
+                Some(362_000_000 - (n as u64 - 1) * 12_000_000),
+            );
+            let small = image::imageops::thumbnail(&read([2, 1, 4, 3][n - 1]), 160, 90);
+            let pixels = egui::ColorImage::from_rgba_unmultiplied([160, 90], small.as_raw());
+            let tex = ctx.load_texture(
+                format!("shot:compress:{n}"),
+                pixels,
+                egui::TextureOptions::LINEAR,
+            );
+            app.media
+                .thumbs
+                .insert(p.clone(), ThumbState::Ready(tex.clone()));
+            let mut frames = Vec::new();
+            for fi in 0..5usize {
+                let fimg = image::imageops::thumbnail(&read(((n + fi - 1) % 8) + 1), 320, 180);
+                let ci = egui::ColorImage::from_rgba_unmultiplied([320, 180], fimg.as_raw());
+                frames.push(ctx.load_texture(
+                    format!("shot:cprev:{n}:{fi}"),
+                    ci,
+                    egui::TextureOptions::LINEAR,
+                ));
+            }
+            app.media
+                .previews
+                .insert(p.clone(), PreviewFramesState::Ready { frames, active: 0 });
+            app.media.compress_items.push(CompressItem {
+                path: p,
+                ticked: true,
+                probe: Some(probe),
+                probe_error: None,
+                plan: Some(plan),
+                progress: None,
+                secs_left: None,
+                status: String::new(),
+                done: false,
+                failed: false,
+                output_path: None,
+                output_size_bytes: None,
+                original_trashed: false,
+            });
+        }
+        app.media.compress_selected = Some(0);
+    }
+    c.resize(1080., 800.);
+    c.shoot("compress");
+    c.resize(1080., 740.);
+
+    // 0.0.3 Crop screenshot
+    {
+        use crate::media::crop::{CropBox, CropMode};
+        use crate::media::{MediaProbe, StreamInfo, StreamKind};
+        use crate::ui::crop_page::CropItem;
+        use crate::ui::media_views::PreviewFramesState;
+
+        let app = &mut c.stage.app;
+        app.page = crate::Page::Home;
+        app.home_tool = HomeTool::Crop;
+        app.media.crop.mode = CropMode::Exact;
+        app.media.crop.items.clear();
+        for n in 1..=3usize {
+            let p = PathBuf::from(format!(r"D:\Videos\Cinema\Horizon Clip {n:02}.mkv"));
+            let probe = MediaProbe {
+                path: p.clone(),
+                format_name: "matroska,webm".into(),
+                duration_secs: Some(320.0 + n as f64 * 45.0),
+                size_bytes: 580_000_000 - (n as u64 - 1) * 60_000_000,
+                start_time_secs: Some(0.0),
+                streams: vec![StreamInfo {
+                    index: 0,
+                    kind: StreamKind::Video,
+                    codec: "hevc".into(),
+                    language: None,
+                    title: None,
+                    width: Some(1920),
+                    height: Some(1080),
+                    channels: None,
+                    fps: Some((24000, 1001)),
+                    pix_fmt: Some("yuv420p".into()),
+                    sample_rate: None,
+                    bit_rate: Some(12_000_000),
+                    is_attached_pic: false,
+                    is_default: true,
+                    is_forced: false,
+                }],
+                mp4_faststart: None,
+            };
+            let mut img = image::imageops::thumbnail(&read([1, 3, 5][n - 1]), 640, 360);
+            let bar = 44u32;
+            for y in 0..360u32 {
+                if y < bar || y >= 360 - bar {
+                    for x in 0..640u32 {
+                        img.put_pixel(x, y, image::Rgba([0, 0, 0, 255]));
+                    }
+                }
+            }
+            let thumb_img = image::imageops::thumbnail(&img, 160, 90);
+            let t_tex = ctx.load_texture(
+                format!("shot:crop:t:{n}"),
+                egui::ColorImage::from_rgba_unmultiplied([160, 90], thumb_img.as_raw()),
+                egui::TextureOptions::LINEAR,
+            );
+            let mut frames = Vec::new();
+            for fi in 0..5usize {
+                let mut fimg = image::imageops::thumbnail(&read(((n + fi - 1) % 8) + 1), 640, 360);
+                for y in 0..360u32 {
+                    if y < bar || y >= 360 - bar {
+                        for x in 0..640u32 {
+                            fimg.put_pixel(x, y, image::Rgba([0, 0, 0, 255]));
+                        }
+                    }
+                }
+                let p_tex = ctx.load_texture(
+                    format!("shot:crop:p:{n}:{fi}"),
+                    egui::ColorImage::from_rgba_unmultiplied([640, 360], fimg.as_raw()),
+                    egui::TextureOptions::LINEAR,
+                );
+                frames.push(p_tex);
+            }
+            app.media.thumbs.insert(p.clone(), ThumbState::Ready(t_tex));
+            app.media
+                .previews
+                .insert(p.clone(), PreviewFramesState::Ready { frames, active: 0 });
+            app.media.crop.items.push(CropItem {
+                path: p,
+                ticked: true,
+                probe: Some(probe),
+                display_dims: Some((1920, 1080)),
+                probe_error: None,
+                crop: Some(CropBox {
+                    x: 0,
+                    y: 132,
+                    w: 1920,
+                    h: 816,
+                    src_w: 1920,
+                    src_h: 1080,
+                }),
+                detecting: false,
+                progress: None,
+                status: "1920x816 (top 132, bottom 132)".into(),
+                done: false,
+                failed: false,
+                output_path: None,
+                original_trashed: false,
+            });
+        }
+        app.media.crop.selected = Some(0);
+    }
+    c.shoot("crop");
 
     let _ = std::fs::remove_dir_all(&videos);
 

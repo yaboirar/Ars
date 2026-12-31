@@ -120,6 +120,10 @@ Section "Ars" Core
   File "${FFMPEG_DIR}\swresample-7.dll"
   File "${FFMPEG_DIR}\swscale-10.dll"
   File "${FFMPEG_DIR}\LICENSE.txt"
+  SetOutPath "$INSTDIR\plugins"
+  File /oname=Ars.aex "${AE_PLUGIN}"
+  File /oname=ArsPremiere.prm "${PREMIERE_PLUGIN}"
+  File /oname=ArsPremiereEffects.aex "${PREMIERE_EFFECTS}"
   SetOutPath "$INSTDIR\docs"
   ; Notes for whoever works on Ars, not for whoever uses it.
   File /x "compress-and-trim-join.md" "..\docs\*.md"
@@ -183,6 +187,13 @@ Section -ExplorerIntegration
     MessageBox MB_OK|MB_ICONEXCLAMATION "Explorer integration could not be configured.$\r$\n$1" /SD IDOK
     SetErrorLevel 1
     Abort
+  ${EndIf}
+  ; Keep any already-connected editor plugins (After Effects, Premiere Pro, EffectCraft) in sync.
+  nsExec::ExecToStack '$\"$PLUGINSDIR\ars-maintenance.exe$\" sync-editor-plugins $\"$INSTDIR$\"'
+  Pop $0
+  Pop $1
+  ${If} $1 != ""
+    DetailPrint "$1"
   ${EndIf}
   ; "Open with" and the default apps in the Windows settings.
   WriteRegStr HKCU "Software\Classes\Ars.Video" "" "Video"

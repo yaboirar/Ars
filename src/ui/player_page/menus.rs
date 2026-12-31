@@ -726,8 +726,9 @@ impl App {
 
     fn player_tools(&mut self, ui: &mut Ui, p: Palette) {
         let ctx = ui.ctx().clone();
-        let tools: [(&str, HomeTool, super::controls::Icon); 6] = [
+        let tools: [(&str, HomeTool, super::controls::Icon); 7] = [
             ("Trim & Join", HomeTool::TrimJoin, icons::trim_tool),
+            ("Crop", HomeTool::Crop, icons::crop_tool),
             ("Change Format", HomeTool::Remux, icons::remux_tool),
             ("Compress", HomeTool::Compress, icons::compress_tool),
             ("Audio & Subtitles", HomeTool::Tracks, icons::tracks_tool),

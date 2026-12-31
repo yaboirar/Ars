@@ -290,7 +290,9 @@ fn list_header(ui: &mut Ui, pane: Rect, spec: &ListSpec, out: &mut ListEvents, p
     if spec.count > 0 {
         out.clear = action("clear", "Clear").0;
     }
-    out.pick_folder = action("folder", "+ Folder").0;
+    if pane.width() >= 260. {
+        out.pick_folder = action("folder", "+ Folder").0;
+    }
     let (files, actions_left) = action("files", "+ Files");
     out.pick_files = files;
 
@@ -628,6 +630,34 @@ pub(super) fn preview(
     allow_spawn: bool,
     p: Palette,
 ) {
+    let _ = preview_inner(ui, path, duration_secs, None, media, allow_spawn, p, true);
+}
+
+/// Renders the preview frame uncropped (`cover = false`) and returns the exact fitted video rect
+/// so overlays such as Crop black-bar shading match the visible picture pixel-for-pixel.
+pub(super) fn preview_fitted(
+    ui: &mut Ui,
+    path: &Path,
+    duration_secs: Option<f64>,
+    dims: Option<(u32, u32)>,
+    media: &mut MediaState,
+    allow_spawn: bool,
+    p: Palette,
+) -> Rect {
+    preview_inner(ui, path, duration_secs, dims, media, allow_spawn, p, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn preview_inner(
+    ui: &mut Ui,
+    path: &Path,
+    duration_secs: Option<f64>,
+    dims: Option<(u32, u32)>,
+    media: &mut MediaState,
+    allow_spawn: bool,
+    p: Palette,
+    cover: bool,
+) -> Rect {
     const FRAMES: usize = 5;
     const GAP: f32 = 4.;
     let w = ui.available_width().max(120.);
@@ -642,11 +672,37 @@ pub(super) fn preview(
         let x = area.left() + (frame_w + GAP) * i as f32;
         Rect::from_min_size(Pos2::new(x, big.bottom() + 6.), Vec2::new(frame_w, strip_h))
     };
+    let fitted_rect = |tex: Option<&egui::TextureHandle>| -> Rect {
+        let img_ar = tex
+            .and_then(|t| {
+                let s = t.size_vec2();
+                (s.x > 0.0 && s.y > 0.0).then_some(s.x / s.y)
+            })
+            .or_else(|| {
+                dims.filter(|&(dw, dh)| dw > 0 && dh > 0)
+                    .map(|(dw, dh)| dw as f32 / dh as f32)
+            });
+        let Some(ar) = img_ar else {
+            return big;
+        };
+        let rect_ar = big.width() / big.height().max(1.0);
+        let size = if ar > rect_ar {
+            Vec2::new(big.width(), big.width() / ar)
+        } else {
+            Vec2::new(big.height() * ar, big.height())
+        };
+        Rect::from_center_size(big.center(), size)
+    };
     let mut picked = None;
-    match media.previews.get(path) {
+    let drawn = match media.previews.get(path) {
         Some(PreviewFramesState::Ready { frames, active }) if !frames.is_empty() => {
             let active = (*active).min(frames.len() - 1);
-            paint_thumb(ui, big, Some(&frames[active]), p, 8.0, true);
+            let drawn = if cover {
+                big
+            } else {
+                fitted_rect(Some(&frames[active]))
+            };
+            paint_thumb(ui, big, Some(&frames[active]), p, 8.0, cover);
             for i in 0..FRAMES {
                 let rect = frame_rect(i);
                 let frame = frames.get(i);
@@ -671,23 +727,31 @@ pub(super) fn preview(
                     ui.painter().rect_filled(rect, 3., p.bg.gamma_multiply(0.4));
                 }
             }
+            drawn
         }
         _ => {
             let texture = match media.thumbs.get(path) {
                 Some(ThumbState::Ready(h)) => Some(h.clone()),
                 _ => None,
             };
-            paint_thumb(ui, big, texture.as_ref(), p, 8.0, true);
+            let drawn = if cover {
+                big
+            } else {
+                fitted_rect(texture.as_ref())
+            };
+            paint_thumb(ui, big, texture.as_ref(), p, 8.0, cover);
             for i in 0..FRAMES {
                 empty_box(ui, frame_rect(i), 3.0, p);
             }
+            drawn
         }
-    }
+    };
     if let Some(i) = picked
         && let Some(PreviewFramesState::Ready { active, .. }) = media.previews.get_mut(path)
     {
         *active = i;
     }
+    drawn
 }
 
 fn empty_box(ui: &Ui, rect: Rect, radius: f32, p: Palette) {
@@ -1664,6 +1728,69 @@ pub(super) fn subtitle_timing_row(
         *shift_ms = 0;
     }
     *shift_ms != before
+}
+
+/// A label with a caption and native pill switch on its right. Returns true when toggled.
+pub(super) fn switch_row_with_caption(
+    ui: &mut Ui,
+    id_salt: &str,
+    label: &str,
+    caption: &str,
+    value: &mut bool,
+    enabled: bool,
+    p: Palette,
+) -> bool {
+    let w = ui.available_width();
+    let text_w = (w - 50.).max(90.);
+    let title_col = if enabled { p.text } else { p.muted };
+    let cap_col = if enabled && *value {
+        p.muted
+    } else {
+        p.muted.gamma_multiply(0.8)
+    };
+    let title = ui.painter().layout(
+        label.to_owned(),
+        FontId::proportional(13.),
+        title_col,
+        text_w,
+    );
+    let cap = ui.painter().layout(
+        caption.to_owned(),
+        FontId::proportional(11.5),
+        cap_col,
+        text_w,
+    );
+    let title_h = title.size().y;
+    let gap = 2.0_f32;
+    let text_h = title_h + gap + cap.size().y;
+    let total_h = (text_h + 8.0).max(40.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, total_h), click_if(enabled));
+    let popup_open = egui::Popup::is_any_open(ui.ctx());
+    if enabled && !popup_open && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        squircle::paint_squircle_filled(
+            ui.painter(),
+            rect.expand2(Vec2::new(6., 0.)),
+            8.0,
+            blend(p.text, p.bg, 0.04),
+        );
+    }
+    let mut changed = false;
+    if enabled && !popup_open && resp.clicked() {
+        *value = !*value;
+        changed = true;
+    }
+    let top = rect.top() + (rect.height() - text_h) * 0.5;
+    ui.painter()
+        .galley(Pos2::new(rect.left(), top), title, title_col);
+    ui.painter()
+        .galley(Pos2::new(rect.left(), top + title_h + gap), cap, cap_col);
+    let track = Rect::from_center_size(
+        Pos2::new(rect.right() - 19., rect.center().y),
+        Vec2::new(38., 22.),
+    );
+    paint_switch(ui, track, Id::new((id_salt, "switch")), *value, p);
+    changed
 }
 
 /// The closed part of a dropdown. The arrow turns orange while its list is open.

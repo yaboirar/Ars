@@ -121,7 +121,6 @@ fn run_subcommand(f: impl FnOnce() -> Result<i32, CliError>) -> Dispatch {
             1
         }
     };
-    media::sandbox::end_starts();
     Dispatch::Handled(code)
 }
 

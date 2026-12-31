@@ -217,6 +217,7 @@ impl App {
                 HomeTool::Remux => self.load_files_for_remux(picked, ctx),
                 HomeTool::Compress => self.load_files_for_compress(picked, ctx),
                 HomeTool::TrimJoin => self.load_files_for_trim(picked, ctx),
+                HomeTool::Crop => self.load_files_for_crop(picked, ctx),
                 HomeTool::Diagnose => self.load_files_for_diagnose(picked, ctx),
                 HomeTool::Tracks => self.load_files_for_tracks(picked, ctx),
                 HomeTool::Recover => self.load_files_for_recover(picked, ctx),
@@ -380,6 +381,7 @@ impl App {
             false
         });
         let event = self.media_bar(ui, HomeTool::Remux, &page, bar, divider, state, note, p);
+        self.media.remux_replace = replace;
 
         if let Some(target) = chosen.filter(|t| *t != self.media.target()) {
             self.media.remux_target = Some(target);
@@ -402,7 +404,6 @@ impl App {
                 self.start_remux_jobs(&failed, &ctx);
             }
             Some(BarEvent::ReplaceChanged) => {
-                self.media.remux_replace = !self.media.remux_replace;
                 self.media.recompute_remux_plans();
             }
             _ => {}
@@ -648,6 +649,7 @@ impl App {
             true
         });
         let event = self.media_bar(ui, HomeTool::Diagnose, &page, bar, divider, state, note, p);
+        self.media.diagnose_replace = replace;
 
         match event {
             Some(BarEvent::Start) => self.start_fix_items(to_fix, &ctx),
@@ -656,9 +658,6 @@ impl App {
                 let failed = items.filter(|(_, i)| i.error.is_some() && i.can_fix());
                 let failed = failed.map(|(i, _)| i).collect();
                 self.start_fix_items(failed, &ctx);
-            }
-            Some(BarEvent::ReplaceChanged) => {
-                self.media.diagnose_replace = !self.media.diagnose_replace;
             }
             _ => {}
         }
@@ -1224,6 +1223,7 @@ impl App {
             true
         });
         let event = self.media_bar(ui, HomeTool::Tracks, &page, bar, divider, state, note, p);
+        self.media.tracks_replace = replace;
 
         if rules_changed {
             self.apply_tracks_batch_rules();
@@ -1246,9 +1246,6 @@ impl App {
                 let items = self.media.tracks_items.iter().enumerate();
                 let failed: Vec<usize> = items.filter(|(_, i)| i.failed).map(|(i, _)| i).collect();
                 self.start_tracks_jobs(&failed, &ctx);
-            }
-            Some(BarEvent::ReplaceChanged) => {
-                self.media.tracks_replace = !self.media.tracks_replace;
             }
             _ => {}
         }

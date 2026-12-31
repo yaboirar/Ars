@@ -177,8 +177,13 @@ fn program_leftovers(root: &Path, count: &mut usize) -> Result<(), String> {
     let ffmpeg = root.join("ffmpeg");
     // Where the player had its own copy once.
     let ffmpeg_lgpl = root.join("ffmpeg-lgpl");
+    let plugins = root.join("plugins");
     for (folder, names) in [
         (&integration, &["Ars.identity.msix", "icon.png"][..]),
+        (
+            &plugins,
+            &["Ars.aex", "ArsPremiere.prm", "ArsPremiereEffects.aex"][..],
+        ),
         (
             &ffmpeg,
             &[

@@ -375,6 +375,16 @@ Function ${PREFIX}RemoveProgramFiles
       RMDir "$2\ffmpeg-lgpl"
     ${EndIf}
   ${EndIf}
+  System::Call 'kernel32::GetFileAttributesW(t "$2\plugins") i.r4'
+  ${If} $4 != -1
+    IntOp $5 $4 & 0x400
+    ${If} $5 == 0
+      Delete "$2\plugins\Ars.aex"
+      Delete "$2\plugins\ArsPremiere.prm"
+      Delete "$2\plugins\ArsPremiereEffects.aex"
+      RMDir "$2\plugins"
+    ${EndIf}
+  ${EndIf}
   System::Call 'kernel32::GetFileAttributesW(t "$2\Ars.Integration") i.r4'
   ${If} $4 != -1
     IntOp $5 $4 & 0x400
@@ -432,6 +442,9 @@ Function ${PREFIX}RemoveProgramFiles
   ${OrIf} ${FileExists} "$2\ffmpeg-lgpl\swresample-7.dll"
   ${OrIf} ${FileExists} "$2\ffmpeg-lgpl\COPYING.LGPLv3.txt"
   ${OrIf} ${FileExists} "$2\ffmpeg-lgpl\COPYING.GPLv3.txt"
+  ${OrIf} ${FileExists} "$2\plugins\Ars.aex"
+  ${OrIf} ${FileExists} "$2\plugins\ArsPremiere.prm"
+  ${OrIf} ${FileExists} "$2\plugins\ArsPremiereEffects.aex"
   ${OrIf} ${FileExists} "$2\Ars.Integration\Ars.identity.msix"
   ${OrIf} ${FileExists} "$2\Ars.Integration\icon.png"
     files_locked:

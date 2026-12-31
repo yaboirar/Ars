@@ -139,6 +139,7 @@ impl App {
                 HomeTool::Remux => icons::remux_tool(ui.painter(), icon_c, p.accent_ink),
                 HomeTool::Compress => icons::compress_tool(ui.painter(), icon_c, p.accent_ink),
                 HomeTool::TrimJoin => icons::trim_tool(ui.painter(), icon_c, p.accent_ink),
+                HomeTool::Crop => icons::crop_tool(ui.painter(), icon_c, p.accent_ink),
                 HomeTool::Diagnose => icons::diagnose_tool(ui.painter(), icon_c, p.accent_ink),
                 HomeTool::Recover => icons::recover_tool(ui.painter(), icon_c, p.accent_ink),
                 HomeTool::Tracks => icons::tracks_tool(ui.painter(), icon_c, p.accent_ink),
@@ -1666,6 +1667,8 @@ impl App {
             if system_row(ui, "Repair Ars", Some(caption), "Repair", idle, p) {
                 self.repair(ui.ctx());
             }
+            ui.add_space(22.);
+            self.updates_settings(ui, p);
             return;
         }
         section_heading(ui, "Windows", p);
@@ -1724,7 +1727,317 @@ impl App {
             let error = tr_message(ui.ctx(), &self.uninstall_error);
             ui.label(RichText::new(error).color(p.danger));
         }
+
+        ui.add_space(22.);
+        self.updates_settings(ui, p);
+
+        #[cfg(windows)]
+        {
+            ui.add_space(22.);
+            self.editor_plugins_settings(ui, folder.as_deref(), p);
+        }
     }
+
+    fn updates_settings(&mut self, ui: &mut Ui, p: Palette) {
+        let compact = is_compact_ui(ui.ctx());
+        let row_h = if compact { 38. } else { 46. };
+        section_heading(ui, "Updates", p);
+        ui.add_space(8.);
+
+        let row = settings_row(ui, "Notify about new updates", row_h, 60., p);
+        let resp = ui.interact(row, Id::new("auto_update_check"), Sense::click());
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let on = self.updates.prefs.auto_check;
+        if resp.clicked() {
+            self.updates.set_auto_check(!on);
+        }
+        let track = Rect::from_center_size(
+            Pos2::new(row.right() - 19., row.center().y),
+            Vec2::new(38., 22.),
+        );
+        paint_switch(ui, track, resp.id, self.updates.prefs.auto_check, p);
+
+        if let Some(info) = self.updates.available_update().cloned() {
+            let title =
+                tr(ui.ctx(), "Ars {version} is available.").replace("{version}", &info.version);
+            let caption = if cfg!(windows) {
+                "Includes Ars and the bundled editor plugins."
+            } else {
+                "A new release is ready on GitHub."
+            };
+            if system_row(ui, &title, Some(caption), "Download", true, p)
+                && crate::updates::is_trusted_release_url(&info.url)
+            {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(&info.url));
+            }
+        } else {
+            let title = format!("Ars v{APP_VERSION}");
+            let checking = self.updates.is_checking();
+            let caption = match self.updates.notice {
+                crate::updates::UpdateNotice::Checking => "Checking for updates…",
+                crate::updates::UpdateNotice::UpToDate => "You are up to date.",
+                crate::updates::UpdateNotice::Failed => "Could not check for updates.",
+                _ => "Checks GitHub releases automatically.",
+            };
+            let btn = if checking { "Checking…" } else { "Check" };
+            if system_row(ui, &title, Some(caption), btn, !checking, p) {
+                self.updates.check_now(ui.ctx());
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn editor_plugins_settings(&mut self, ui: &mut Ui, app_root: Option<&Path>, p: Palette) {
+        self.editor_plugins.ensure_scanned(app_root);
+        section_heading(ui, "Video editors", p);
+        ui.add_space(8.);
+
+        // After Effects
+        let has_ae = self.editor_plugins.plugin_source.is_some();
+        let ae_installs = self.editor_plugins.ae_installs.clone();
+        if ae_installs.is_empty() {
+            let caption = if has_ae {
+                "No After Effects folder found automatically. Choose its Plug-ins folder to connect Ars."
+            } else {
+                "Ars.aex was not found beside Ars. Reinstall Ars to restore it."
+            };
+            if system_row(ui, "After Effects", Some(caption), "Browse", has_ae, p)
+                && let Some(dir) = rfd::FileDialog::new()
+                    .set_title(tr(ui.ctx(), "Select After Effects Plug-ins folder"))
+                    .pick_folder()
+            {
+                self.editor_plugins.install_to(&dir);
+            }
+        } else {
+            for inst in ae_installs {
+                let (caption, btn, do_install) = if inst.installed && inst.installed_outdated {
+                    (
+                        format!(
+                            "{} · {}",
+                            tr(ui.ctx(), "Update available"),
+                            inst.plugin_dir.display()
+                        ),
+                        "Update",
+                        true,
+                    )
+                } else if inst.installed {
+                    (
+                        format!(
+                            "{} · {}",
+                            tr(ui.ctx(), "Installed"),
+                            inst.plugin_dir.display()
+                        ),
+                        "Remove",
+                        false,
+                    )
+                } else {
+                    (
+                        format!(
+                            "{} · {}",
+                            tr(ui.ctx(), "Not installed"),
+                            inst.plugin_dir.display()
+                        ),
+                        "Install",
+                        true,
+                    )
+                };
+                if system_row(
+                    ui,
+                    &inst.label,
+                    Some(&caption),
+                    btn,
+                    has_ae || inst.installed,
+                    p,
+                ) {
+                    if do_install {
+                        self.editor_plugins.install_to(&inst.plugin_dir);
+                    } else {
+                        self.editor_plugins.remove_from(&inst.plugin_dir);
+                    }
+                }
+            }
+        }
+
+        // Premiere Pro & Media Encoder
+        let has_pr = self.editor_plugins.premiere_sources.all_available();
+        let pr_installs = self.editor_plugins.premiere_installs.clone();
+        if pr_installs.is_empty() {
+            let caption = if has_pr {
+                "No Premiere Pro folder found automatically. Choose its MediaCore or Plug-ins folder to connect Ars."
+            } else {
+                "Premiere Pro plugins were not found beside Ars. Reinstall Ars to restore them."
+            };
+            if system_row(
+                ui,
+                "Premiere Pro & Media Encoder",
+                Some(caption),
+                "Browse",
+                has_pr,
+                p,
+            ) && let Some(dir) = rfd::FileDialog::new()
+                .set_title(tr(
+                    ui.ctx(),
+                    "Select Premiere Pro MediaCore or Plug-ins folder",
+                ))
+                .pick_folder()
+            {
+                self.editor_plugins.install_premiere_to(&dir);
+            }
+        } else {
+            for inst in pr_installs {
+                let (caption, btn, do_install) = if inst.installed && inst.installed_outdated {
+                    (
+                        format!(
+                            "{} · {}",
+                            tr(ui.ctx(), "Update available"),
+                            inst.plugin_dir.display()
+                        ),
+                        "Update",
+                        true,
+                    )
+                } else if inst.installed {
+                    (
+                        format!(
+                            "{} · {}",
+                            tr(ui.ctx(), "Installed"),
+                            inst.plugin_dir.display()
+                        ),
+                        "Remove",
+                        false,
+                    )
+                } else {
+                    (
+                        format!(
+                            "{} · {}",
+                            tr(ui.ctx(), "Not installed"),
+                            inst.plugin_dir.display()
+                        ),
+                        "Install",
+                        true,
+                    )
+                };
+                if system_row(
+                    ui,
+                    &inst.label,
+                    Some(&caption),
+                    btn,
+                    has_pr || inst.installed,
+                    p,
+                ) {
+                    if do_install {
+                        self.editor_plugins.install_premiere_to(&inst.plugin_dir);
+                    } else {
+                        self.editor_plugins.remove_premiere_from(&inst.plugin_dir);
+                    }
+                }
+            }
+        }
+
+        // EffectCraft
+        let has_ec = self.editor_plugins.effectcraft_source.is_some();
+        let detected_ec: Vec<_> = self
+            .editor_plugins
+            .effectcraft_installs
+            .iter()
+            .filter(|i| i.detected || i.installed)
+            .cloned()
+            .collect();
+        if detected_ec.is_empty() {
+            let caption = if has_ec {
+                "EffectCraft was not detected yet. Choose its helpers folder to connect Ars."
+            } else {
+                "Ars.exe was not found. Reinstall Ars to restore EffectCraft support."
+            };
+            if system_row(ui, "EffectCraft", Some(caption), "Browse", has_ec, p)
+                && let Some(dir) = rfd::FileDialog::new()
+                    .set_title(tr(ui.ctx(), "Select EffectCraft helpers folder"))
+                    .pick_folder()
+            {
+                self.editor_plugins.install_effectcraft_to(&dir);
+            }
+        } else {
+            for inst in detected_ec {
+                let (caption, btn, do_install) = if inst.installed && inst.installed_outdated {
+                    (
+                        format!(
+                            "{} · {}",
+                            tr(ui.ctx(), "Update available"),
+                            inst.helpers_dir.display()
+                        ),
+                        "Update",
+                        true,
+                    )
+                } else if inst.installed {
+                    (
+                        format!(
+                            "{} · {}",
+                            tr(ui.ctx(), "Installed"),
+                            inst.helpers_dir.display()
+                        ),
+                        "Remove",
+                        false,
+                    )
+                } else {
+                    (
+                        format!(
+                            "{} · {}",
+                            tr(ui.ctx(), "Not installed"),
+                            inst.helpers_dir.display()
+                        ),
+                        "Install",
+                        true,
+                    )
+                };
+                if system_row(
+                    ui,
+                    &inst.label,
+                    Some(&caption),
+                    btn,
+                    has_ec || inst.installed,
+                    p,
+                ) {
+                    if do_install {
+                        self.editor_plugins
+                            .install_effectcraft_to(&inst.helpers_dir);
+                    } else {
+                        self.editor_plugins
+                            .remove_effectcraft_from(&inst.helpers_dir);
+                    }
+                }
+            }
+        }
+
+        if has_ae || has_pr || has_ec {
+            let caption = "Connect a portable After Effects, Premiere Pro, or EffectCraft folder.";
+            if system_row(ui, "Custom editor folder", Some(caption), "Browse", true, p)
+                && let Some(dir) = rfd::FileDialog::new()
+                    .set_title(tr(ui.ctx(), "Select editor plugin folder"))
+                    .pick_folder()
+            {
+                self.editor_plugins.install_custom_folder(&dir);
+            }
+        }
+
+        if !self.editor_plugins.status.is_empty() {
+            ui.add_space(8.);
+            let col = if self.editor_plugins.error {
+                p.danger
+            } else {
+                p.muted
+            };
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&self.editor_plugins.status)
+                        .size(12.)
+                        .color(col),
+                )
+                .wrap(),
+            );
+        }
+    }
+
     pub(super) fn configuration_ui(&mut self, ui: &mut Ui) {
         let p = self.palette();
         let compact = is_compact_ui(ui.ctx());
@@ -2853,6 +3166,7 @@ impl App {
         self.frames += 1;
         self.poll(ctx);
         self.poll_media(ctx);
+        self.updates.poll();
         if self.close_requested && !self.busy && !self.media_busy() {
             self.close_requested = false;
             ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -2910,6 +3224,7 @@ impl App {
                 HomeTool::Remux => self.load_files_for_remux(dropped, ctx),
                 HomeTool::Compress => self.load_files_for_compress(dropped, ctx),
                 HomeTool::TrimJoin => self.load_files_for_trim(dropped, ctx),
+                HomeTool::Crop => self.load_files_for_crop(dropped, ctx),
                 HomeTool::Diagnose => self.load_files_for_diagnose(dropped, ctx),
                 HomeTool::Recover => self.load_files_for_recover(dropped, ctx),
                 HomeTool::Tracks => self.load_files_for_tracks(dropped, ctx),
@@ -2965,6 +3280,70 @@ impl App {
             .show(ctx, |ui| self.nav(ui));
     }
 
+    fn update_banner(&mut self, ctx: &Context, info: &crate::updates::ReleaseInfo, p: Palette) {
+        let compact = is_compact_ui(ctx);
+        let h = if compact { 32. } else { 36. };
+        let fill = blend(p.accent_fill, p.surface, 0.35);
+        egui::TopBottomPanel::top("update_banner")
+            .exact_height(h)
+            .show_separator_line(false)
+            .frame(egui::Frame::NONE.fill(fill).inner_margin(egui::Margin {
+                left: if compact { 16 } else { 22 },
+                right: if compact { 12 } else { 18 },
+                top: 0,
+                bottom: 0,
+            }))
+            .show(ctx, |ui| {
+                let rect = ui.max_rect();
+                let line_y = rect.bottom().round() - 0.5;
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(rect.left() - 24., line_y),
+                        Pos2::new(rect.right() + 24., line_y),
+                    ],
+                    Stroke::new(1.0_f32, p.line.gamma_multiply(0.55)),
+                );
+                ui.horizontal_centered(|ui| {
+                    let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(8.), Sense::hover());
+                    ui.painter()
+                        .circle_filled(dot_r.center(), 3.5, p.accent_ink);
+                    ui.add_space(4.);
+                    let msg =
+                        tr(ctx, "Ars {version} is available.").replace("{version}", &info.version);
+                    ui.label(RichText::new(msg).size(12.5).color(p.text));
+                    ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (close_r, _) = ui.allocate_exact_size(Vec2::splat(22.), Sense::hover());
+                        if icon_button(
+                            ui,
+                            close_r,
+                            "update_banner_dismiss",
+                            ActionIcon::Close,
+                            p,
+                            true,
+                            false,
+                        )
+                        .clicked()
+                        {
+                            self.updates.dismiss_banner();
+                        }
+                        ui.add_space(6.);
+                        let lbl = tr(ctx, "Download");
+                        let btn_size = squircle::button_size(
+                            ui.painter(),
+                            lbl,
+                            button_font(),
+                            Vec2::new(76., 24.),
+                        );
+                        if secondary_button(ui, lbl, btn_size, p, true).clicked()
+                            && crate::updates::is_trusted_release_url(&info.url)
+                        {
+                            ctx.open_url(egui::OpenUrl::new_tab(info.url.clone()));
+                        }
+                    });
+                });
+            });
+    }
+
     fn side_panel(&mut self, ctx: &Context, p: Palette) {
         let content_w = ctx.input(|i| i.content_rect().width());
         let sidebar_w = if content_w < 640. || self.settings.sidebar_collapsed {
@@ -2994,6 +3373,11 @@ impl App {
         self.title_bar(ctx, nav_h.max(min_bar_h / ctx.zoom_factor()), p);
         if !self.on_player_page() {
             self.side_panel(ctx, p);
+        }
+        if !self.on_player_page()
+            && let Some(info) = self.updates.banner_update().cloned()
+        {
+            self.update_banner(ctx, &info, p);
         }
         if (self.page == Page::Home && self.home_tool == HomeTool::Rename)
             || self.page == Page::About
@@ -3062,6 +3446,7 @@ impl App {
                         HomeTool::Remux => self.remux_ui(&mut child),
                         HomeTool::Compress => self.compress_ui(&mut child),
                         HomeTool::TrimJoin => self.trim_join_ui(&mut child),
+                        HomeTool::Crop => self.crop_ui(&mut child),
                         HomeTool::Diagnose => self.diagnose_ui(&mut child),
                         HomeTool::Recover => self.recover_ui(&mut child),
                         HomeTool::Tracks => self.tracks_ui(&mut child),

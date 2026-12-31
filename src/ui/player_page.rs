@@ -1170,6 +1170,7 @@ impl App {
             HomeTool::Remux => "--remux",
             HomeTool::Compress => "--compress",
             HomeTool::TrimJoin => "--trim",
+            HomeTool::Crop => "--crop",
             HomeTool::Diagnose => "--diagnose",
             HomeTool::Recover => "--recover",
             HomeTool::Tracks => "--tracks",

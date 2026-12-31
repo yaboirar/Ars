@@ -1,6 +1,9 @@
 //! Installer-only helper. Never scans or deletes user video folders.
 #[path = "../../src/broker_control.rs"]
 mod broker_control;
+#[path = "../../src/editor_plugins.rs"]
+#[allow(dead_code)]
+mod editor_plugins;
 #[path = "../../src/elevation.rs"]
 mod elevation;
 mod leftovers;
@@ -9,6 +12,9 @@ mod menu;
 mod modern;
 #[path = "../../src/media/sha256.rs"]
 mod sha256;
+mod media {
+    pub(crate) use crate::sha256;
+}
 mod shell_locks;
 mod trust;
 use std::{
@@ -207,6 +213,26 @@ fn run() -> Result<i32, String> {
                 .map(PathBuf::from)
                 .ok_or("Windows local app-data directory is unavailable.")?;
             clear_profile(&parent.join("Ars"), &parent)?;
+            Ok(0)
+        }
+        Some("sync-ae-plugins" | "sync-editor-plugins") => {
+            let root = std::env::args_os()
+                .nth(2)
+                .map(PathBuf::from)
+                .ok_or("Missing installation directory.")?;
+            let report = editor_plugins::sync_installed_plugins(Some(&root));
+            let total = report.total_updated();
+            if total > 0 {
+                println!(
+                    "Updated Ars editor plugins in {total} installation(s) (After Effects: {}, Premiere Pro: {}, EffectCraft: {}).",
+                    report.ae_updated, report.premiere_updated, report.effectcraft_updated
+                );
+            } else if report.skipped_locked > 0 {
+                println!(
+                    "Skipped {} locked editor plugin(s); Ars will finish syncing after the editor closes.",
+                    report.skipped_locked
+                );
+            }
             Ok(0)
         }
         Some("clean-leftovers") => {

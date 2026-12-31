@@ -5,7 +5,7 @@ use super::media_views::*;
 use super::*;
 use crate::i18n::tr_message;
 use crate::media::{
-    compress::{self, CompressPreset},
+    compress::{self, CompressPreset, EncodeAccel, VideoCodec},
     format_bytes,
 };
 
@@ -17,6 +17,9 @@ impl App {
         let page = self.media_page(ui, "compress_split", count, p);
         let busy = self.media.is_busy();
         let allow_thumb = self.smoke.is_none();
+        if allow_thumb {
+            self.media.ensure_encoders_probed(&ctx);
+        }
 
         let spec = ListSpec {
             id: "compress",
@@ -104,18 +107,30 @@ impl App {
             .media
             .compress_selected
             .filter(|&i| i < self.media.compress_items.len());
+        if allow_thumb && let Some(idx) = sel {
+            self.media.ensure_compress_sample(idx, &ctx);
+        }
         let mut preset_changed = false;
         let mut target_changed = false;
+        let mut codec_changed = false;
+        let mut accel_changed = false;
         let preset_now = self.media.compress_preset;
+        let codec_now = self.media.compress_codec;
+        let accel_now = self.media.compress_accel;
+        let sampling_sel = sel.is_some_and(|i| self.media.is_compress_sampling(i));
 
         let (bar, divider) = panel(ui, "compress", page.panel, bar_h, p, |ui, area| {
             let Some(idx) = sel else {
                 self.compress_controls(
                     ui,
                     preset_now,
+                    codec_now,
+                    accel_now,
                     !busy,
                     &mut preset_changed,
                     &mut target_changed,
+                    &mut codec_changed,
+                    &mut accel_changed,
                     p,
                 );
                 ui.add_space(12.);
@@ -134,9 +149,13 @@ impl App {
             self.compress_controls(
                 ui,
                 preset_now,
+                codec_now,
+                accel_now,
                 !busy,
                 &mut preset_changed,
                 &mut target_changed,
+                &mut codec_changed,
+                &mut accel_changed,
                 p,
             );
             ui.add_space(10.);
@@ -159,7 +178,14 @@ impl App {
                     );
                 }
                 if let Some(plan) = &item.plan {
-                    if let Some(est) = plan.estimated_bytes {
+                    if sampling_sel && !plan.estimated_from_sample {
+                        detail_row(
+                            ui,
+                            tr(ui.ctx(), "Estimated size"),
+                            tr(ui.ctx(), "Estimating…"),
+                            p,
+                        );
+                    } else if let Some(est) = plan.estimated_bytes {
                         let pct = item.probe.as_ref().and_then(|pr| {
                             (pr.size_bytes > 0 && est < pr.size_bytes).then(|| {
                                 ((1.0 - est as f64 / pr.size_bytes as f64) * 100.0).round() as u32
@@ -216,10 +242,15 @@ impl App {
             false
         });
         let event = self.media_bar(ui, HomeTool::Compress, &page, bar, divider, state, note, p);
+        self.media.compress_replace = replace;
 
-        if preset_changed || target_changed {
+        if preset_changed || target_changed || codec_changed || accel_changed {
+            self.media.cancel_compress_sample();
             self.media.recompute_compress_plans();
             self.media.forget_finished(HomeTool::Compress);
+            if allow_thumb && let Some(idx) = sel {
+                self.media.ensure_compress_sample(idx, &ctx);
+            }
         }
         match event {
             Some(BarEvent::Start) => self.start_compress_jobs(&to_run, &ctx),
@@ -235,22 +266,39 @@ impl App {
                 self.start_compress_jobs(&failed, &ctx);
             }
             Some(BarEvent::ReplaceChanged) => {
-                self.media.compress_replace = !self.media.compress_replace;
                 self.media.recompute_compress_plans();
             }
             _ => {}
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn compress_controls(
         &mut self,
         ui: &mut Ui,
         current: CompressPreset,
+        current_codec: VideoCodec,
+        current_accel: EncodeAccel,
         enabled: bool,
         preset_changed: &mut bool,
         target_changed: &mut bool,
+        codec_changed: &mut bool,
+        accel_changed: &mut bool,
         p: Palette,
     ) {
+        let reset_done = |items: &mut [CompressItem]| {
+            for item in items {
+                if item.done && !item.original_trashed {
+                    item.done = false;
+                    item.output_path = None;
+                    item.output_size_bytes = None;
+                    item.status = "Ready".into();
+                } else if !item.done {
+                    item.output_size_bytes = None;
+                }
+            }
+        };
+
         section_caption(ui, tr(ui.ctx(), "Quality"), p);
         ui.add_space(6.);
         let options = [
@@ -265,13 +313,7 @@ impl App {
         {
             self.media.compress_preset = next;
             *preset_changed = true;
-            for item in &mut self.media.compress_items {
-                if item.done && !item.original_trashed {
-                    item.done = false;
-                    item.output_path = None;
-                    item.status = "Ready".into();
-                }
-            }
+            reset_done(&mut self.media.compress_items);
         }
         if self.media.compress_preset == CompressPreset::TargetSize {
             ui.add_space(10.);
@@ -289,13 +331,7 @@ impl App {
             );
             if resp.changed() || self.media.compress_target_text != before {
                 *target_changed = true;
-                for item in &mut self.media.compress_items {
-                    if item.done && !item.original_trashed {
-                        item.done = false;
-                        item.output_path = None;
-                        item.status = "Ready".into();
-                    }
-                }
+                reset_done(&mut self.media.compress_items);
             }
             if let Some(err) = &self.media.compress_parse_error {
                 ui.add_space(6.);
@@ -313,6 +349,68 @@ impl App {
                 CompressPreset::TargetSize => "",
             };
             small_note(ui, tr(ui.ctx(), hint), p);
+        }
+
+        ui.add_space(12.);
+        let codecs = [
+            (VideoCodec::H264, "H.264"),
+            (VideoCodec::H265, "H.265"),
+            (VideoCodec::Av1, "AV1"),
+        ];
+        if let Some(next) = dropdown_row(
+            ui,
+            "compress_codec",
+            tr(ui.ctx(), "Codec"),
+            &codecs,
+            &current_codec,
+            enabled,
+            p,
+        ) && next != current_codec
+        {
+            self.media.compress_codec = next;
+            *codec_changed = true;
+            reset_done(&mut self.media.compress_items);
+        }
+
+        ui.add_space(6.);
+        let accel_note = match current_accel {
+            EncodeAccel::Cpu => {
+                tr(ui.ctx(), "Software encoding. Smaller files, slower.").to_owned()
+            }
+            EncodeAccel::Gpu => match &self.media.encoder_caps {
+                Some(caps) => {
+                    if let Some(hw) = caps.hw_for(self.media.compress_codec) {
+                        format!("{} ({})", hw.vendor_label(), hw.ffmpeg_name())
+                    } else if self.media.compress_codec == VideoCodec::Av1 && caps.has_any_hw() {
+                        tr(
+                            ui.ctx(),
+                            "Hardware AV1 is unavailable on this GPU. Using CPU.",
+                        )
+                        .to_owned()
+                    } else {
+                        tr(ui.ctx(), "No GPU encoder detected. Using CPU.").to_owned()
+                    }
+                }
+                None => tr(ui.ctx(), "Checking…").to_owned(),
+            },
+        };
+        let mut use_gpu = current_accel == EncodeAccel::Gpu;
+        if switch_row_with_caption(
+            ui,
+            "compress_gpu",
+            tr(ui.ctx(), "Hardware acceleration"),
+            &accel_note,
+            &mut use_gpu,
+            enabled,
+            p,
+        ) {
+            self.media.compress_accel = if use_gpu {
+                EncodeAccel::Gpu
+            } else {
+                EncodeAccel::Cpu
+            };
+            *accel_changed = true;
+            reset_done(&mut self.media.compress_items);
         }
     }
 
@@ -365,6 +463,11 @@ impl App {
                 .map(|e| tr_message(ctx, e))
                 .unwrap_or_default()
         } else if let Some(probe) = &item.probe {
+            let sampling = self.media.is_compress_sampling(i)
+                && item
+                    .plan
+                    .as_ref()
+                    .is_some_and(|pl| !pl.estimated_from_sample);
             match (
                 item.output_size_bytes,
                 item.plan.as_ref().and_then(|pl| pl.estimated_bytes),
@@ -373,6 +476,11 @@ impl App {
                     "{} → {}",
                     format_bytes(probe.size_bytes),
                     format_bytes(actual)
+                ),
+                (None, _) if sampling => format!(
+                    "{} → {}",
+                    format_bytes(probe.size_bytes),
+                    tr(ctx, "Estimating…")
                 ),
                 (None, Some(est)) => format!(
                     "{} → ~{}",

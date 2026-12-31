@@ -748,6 +748,13 @@ pub fn trim_tool(painter: &Painter, c: Pos2, color: Color32) {
     g.open(&[(10.4, 10.2), (4.8, 2.0)]);
 }
 
+pub fn crop_tool(painter: &Painter, c: Pos2, color: Color32) {
+    // Classic intersecting crop corners.
+    let g = Glyph::tool(painter, c, color);
+    g.open(&[(4.5, 2.0), (4.5, 11.5), (14.0, 11.5)]);
+    g.open(&[(2.0, 4.5), (11.5, 4.5), (11.5, 14.0)]);
+}
+
 pub fn tracks_tool(painter: &Painter, c: Pos2, color: Color32) {
     // Speaker with two sound waves.
     let g = Glyph::tool(painter, c, color);

@@ -1,0 +1,35 @@
+[package]
+name = "ars-ae"
+version = "0.0.3"
+edition = "2024"
+description = "Native pure-Rust Adobe After Effects AEGP panel plugin for Ars"
+license = "MIT"
+publish = false
+
+[lib]
+name = "ars_ae"
+crate-type = ["cdylib"]
+
+[dependencies]
+ars = { path = ".." }
+after-effects-sys = "0.4.0"
+ab_glyph = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
