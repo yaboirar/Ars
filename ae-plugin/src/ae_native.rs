@@ -57,6 +57,10 @@ pub struct AeSubLayer {
     pub text: String,
     pub in_point: f64,
     pub out_point: f64,
+    /// Native AE `TextDocument.fontSize` for this cue (`0.0` when unavailable).
+    pub font_size: f32,
+    /// Native AE `TextDocument.font` PostScript name (empty when unavailable).
+    pub font: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -176,21 +180,40 @@ pub enum AeAction {
     },
     AddSubtitles {
         cues: Vec<SubCue>,
+        font: String,
         font_size: f32,
         y_percent: f32,
         outline: f32,
+        wrap_chars: u32,
         offset_secs: f64,
         clip_in_point: f64,
     },
+    UpdateSubtitleFont {
+        font: String,
+    },
+    SyncSubtitleFontFromPlayhead,
     UpdateSubtitleStyle {
         font_size: f32,
         y_percent: f32,
         outline: f32,
+        wrap_chars: u32,
+        update_size: bool,
+        update_y: bool,
+        update_outline: bool,
+        update_wrap: bool,
     },
     UpdateSubtitleText {
         layer_index: i32,
         key_index: i32,
         new_text: String,
+    },
+    UpdateSubtitleTexts {
+        edits: Vec<(i32, i32, String)>,
+    },
+    UpdateSubtitleCueSize {
+        layer_index: i32,
+        key_index: i32,
+        font_size: f32,
     },
     JumpToTime {
         secs: f64,
@@ -292,9 +315,65 @@ impl AeNativeBridge {
 
     pub fn submit(&self, action: AeAction) {
         let mut q = self.actions.lock().unwrap_or_else(|e| e.into_inner());
-        if matches!(action, AeAction::UpdateSubtitleStyle { .. }) {
-            q.retain(|a| !matches!(a, AeAction::UpdateSubtitleStyle { .. }));
-        }
+        let action = if let AeAction::UpdateSubtitleStyle {
+            font_size,
+            y_percent,
+            outline,
+            wrap_chars,
+            mut update_size,
+            mut update_y,
+            mut update_outline,
+            mut update_wrap,
+        } = action
+        {
+            q.retain(|a| {
+                if let AeAction::UpdateSubtitleStyle {
+                    update_size: prev_s,
+                    update_y: prev_y,
+                    update_outline: prev_o,
+                    update_wrap: prev_w,
+                    ..
+                } = a
+                {
+                    update_size |= *prev_s;
+                    update_y |= *prev_y;
+                    update_outline |= *prev_o;
+                    update_wrap |= *prev_w;
+                    false
+                } else {
+                    true
+                }
+            });
+            AeAction::UpdateSubtitleStyle {
+                font_size,
+                y_percent,
+                outline,
+                wrap_chars,
+                update_size,
+                update_y,
+                update_outline,
+                update_wrap,
+            }
+        } else if let AeAction::UpdateSubtitleCueSize {
+            layer_index,
+            key_index,
+            ..
+        } = action
+        {
+            q.retain(|a| {
+                !matches!(
+                    a,
+                    AeAction::UpdateSubtitleCueSize {
+                        layer_index: li,
+                        key_index: ki,
+                        ..
+                    } if *li == layer_index && *ki == key_index
+                )
+            });
+            action
+        } else {
+            action
+        };
         q.push_back(action);
     }
 
@@ -448,7 +527,7 @@ unsafe fn take_cstr_mem(suites: &AeSuites, mem: AEGP_MemHandle) -> Option<String
 /// subtitle signature in one ultra-fast (< 1.5 ms) read-only ES3 call — never reads `Source Text`.
 pub unsafe fn poll_snapshot(suites: &AeSuites) -> AeSnapshot {
     const JS_FAST: &str = r#"(function(){
-function esc(s){return String(s||"").replace(/\\/g,"\\\\").replace(/\|/g,"\\|").replace(/\r/g,"").replace(/\n/g,"\\n").replace(/\t/g,"\\t");}
+function esc(s){return String(s||"").replace(/\\/g,"\\\\").replace(/\|/g,"\\|").replace(/\r\n/g,"\n").replace(/\r/g,"\n").replace(/\n/g,"\\n").replace(/\t/g,"\\t");}
 function findFile(src,d){
   if(!src||d>3)return "";
   try{
@@ -536,7 +615,35 @@ if(c && (c instanceof CompItem)){
           if(act.length>0){out.push("M|"+fiid+"|"+act.join(","));}
         }
         var sfx=fxP?fxP.property("ARS Subtitles"):null;
-        if(sfx){out.push("E|"+fiid);}
+        if(sfx){
+          out.push("E|"+fiid);
+          if(ffp!==""){
+            try{
+              var localM=function(l){
+                var tr=l.property("ADBE Transform Group");
+                var a=tr.property("ADBE Anchor Point").value;
+                var p=tr.property("ADBE Position");
+                var pv=(p.dimensionsSeparated)?[tr.property("ADBE Position_0").value,tr.property("ADBE Position_1").value]:p.value;
+                var sc=tr.property("ADBE Scale").value;
+                var r=0;try{var rp=tr.property("ADBE Rotate Z")||tr.property("ADBE Rotation");if(rp)r=rp.value*Math.PI/180;}catch(e){}
+                var sx=(sc[0]||100)/100,sy=(sc[1]||100)/100;
+                var cs=Math.cos(r),sn=Math.sin(r);
+                var m00=cs*sx,m01=-sn*sy,m10=sn*sx,m11=cs*sy;
+                return [m00,m01,pv[0]-(m00*a[0]+m01*a[1]),m10,m11,pv[1]-(m10*a[0]+m11*a[1])];
+              };
+              var mulM=function(B,A){return [B[0]*A[0]+B[1]*A[3],B[0]*A[1]+B[1]*A[4],B[0]*A[2]+B[1]*A[5]+B[2],B[3]*A[0]+B[4]*A[3],B[3]*A[1]+B[4]*A[4],B[3]*A[2]+B[4]*A[5]+B[5]];};
+              var M=localM(ly),par=ly.parent,g0=0;
+              while(par&&g0++<16){M=mulM(localM(par),M);par=par.parent;}
+              var det=M[0]*M[4]-M[1]*M[3];
+              if(Math.abs(det)>1e-6){
+                var i00=M[4]/det,i01=-M[1]/det,i10=-M[3]/det,i11=M[0]/det;
+                var itx=-(i00*M[2]+i01*M[5]),ity=-(i10*M[2]+i11*M[5]);
+                var msx=Math.sqrt(M[0]*M[0]+M[3]*M[3]),msy=Math.sqrt(M[1]*M[1]+M[4]*M[4]);
+                out.push("X|"+esc(ffp)+"|"+c.width+"|"+c.height+"|"+i00+"|"+i01+"|"+itx+"|"+i10+"|"+i11+"|"+ity+"|"+msx+"|"+msy);
+              }
+            }catch(e){}
+          }
+        }
       }catch(e){}
     }
     if(!foundFallback && cm.indexOf("ARS_AUD")!==0){
@@ -576,7 +683,7 @@ return out.join("\n");
 /// legacy per-cue `ARS_SUB` layers.
 pub unsafe fn poll_subtitle_cues(suites: &AeSuites) -> Vec<AeSubLayer> {
     const JS_SUBS: &str = r#"(function(){
-function esc(s){return String(s||"").replace(/\\/g,"\\\\").replace(/\|/g,"\\|").replace(/\r/g,"").replace(/\n/g,"\\n").replace(/\t/g,"\\t");}
+function esc(s){return String(s||"").replace(/\\/g,"\\\\").replace(/\|/g,"\\|").replace(/\r\n/g,"\n").replace(/\r/g,"\n").replace(/\n/g,"\\n").replace(/\t/g,"\\t");}
 var p=app.project;if(!p)return "";
 var c=p.activeItem;if(!c||!(c instanceof CompItem))return "";
 var out=[];
@@ -587,6 +694,8 @@ for(var k=1;k<=maxL;k++){
   if(cm==="ARS_SUB_MARKED"){
     try{
       var mk=ly.property("ADBE Marker");
+      var tpM=(ly.property("ADBE Text Properties")&&ly.property("ADBE Text Properties").property("ADBE Text Document"))||ly.property("Source Text");
+      var fsM=0;var fnM="";try{var dvM=tpM.value;fsM=dvM.fontSize||0;fnM=String(dvM.font||"");}catch(e){}
       var nk=mk.numKeys||0;
       for(var i=1;i<=nk;i++){
         var mv=mk.keyValue(i);
@@ -594,7 +703,8 @@ for(var k=1;k<=maxL;k++){
         if(txt==="")continue;
         var t0=mk.keyTime(i);
         var t1=t0+Math.max(0.04,mv.duration||0);
-        out.push("S|"+ly.index+"|"+i+"|"+esc(ly.name)+"|"+esc(txt)+"|"+t0+"|"+t1);
+        var fsCue=parseFloat(mv.chapter)||fsM;
+        out.push("S|"+ly.index+"|"+i+"|"+esc(ly.name)+"|"+esc(txt)+"|"+t0+"|"+t1+"|"+fsCue+"|"+esc(fnM));
       }
     }catch(e){}
     return out.join("\n");
@@ -604,11 +714,13 @@ for(var k=1;k<=maxL;k++){
       var tp=(ly.property("ADBE Text Properties")&&ly.property("ADBE Text Properties").property("ADBE Text Document"))||ly.property("Source Text");
       var nk2=tp.numKeys||0;
       for(var j2=1;j2<=nk2;j2++){
-        var txt2=String(tp.keyValue(j2).text||"");
+        var kv2=tp.keyValue(j2);
+        var txt2=String(kv2.text||"");
         if(txt2==="")continue;
+        var fs2=0;var fn2="";try{fs2=kv2.fontSize||0;fn2=String(kv2.font||"");}catch(e){}
         var s0=tp.keyTime(j2);
         var s1=(j2<nk2)?tp.keyTime(j2+1):ly.outPoint;
-        out.push("S|"+ly.index+"|"+j2+"|"+esc(ly.name)+"|"+esc(txt2)+"|"+s0+"|"+s1);
+        out.push("S|"+ly.index+"|"+j2+"|"+esc(ly.name)+"|"+esc(txt2)+"|"+s0+"|"+s1+"|"+fs2+"|"+esc(fn2));
       }
     }catch(e){}
     return out.join("\n");
@@ -619,8 +731,9 @@ for(var j=1;j<=maxLegacy;j++){
   var l2=c.layer(j);
   if((l2.comment||"")==="ARS_SUB"){
     var t2="";
-    try{var tpL=(l2.property("ADBE Text Properties")&&l2.property("ADBE Text Properties").property("ADBE Text Document"))||l2.property("Source Text");t2=tpL.value.text;}catch(e){}
-    out.push("S|"+l2.index+"|0|"+esc(l2.name)+"|"+esc(t2)+"|"+l2.inPoint+"|"+l2.outPoint);
+    var fsL=0;var fnL="";
+    try{var tpL=(l2.property("ADBE Text Properties")&&l2.property("ADBE Text Properties").property("ADBE Text Document"))||l2.property("Source Text");var dvL=tpL.value;t2=dvL.text;fsL=dvL.fontSize||0;fnL=String(dvL.font||"");}catch(e){}
+    out.push("S|"+l2.index+"|0|"+esc(l2.name)+"|"+esc(t2)+"|"+l2.inPoint+"|"+l2.outPoint+"|"+fsL+"|"+esc(fnL));
   }
 }
 return out.join("\n");
@@ -640,10 +753,34 @@ return out.join("\n");
                 text: unescape_field(parts[4]),
                 in_point: parts[5].parse().unwrap_or(0.0),
                 out_point: parts[6].parse().unwrap_or(0.0),
+                font_size: parts
+                    .get(7)
+                    .and_then(|v| v.parse::<f32>().ok())
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(0.0),
+                font: parts.get(8).map(|s| unescape_field(s)).unwrap_or_default(),
             });
         }
     }
     subs
+}
+
+fn parse_layer_xform(p: &[&str]) -> Option<crate::sub_fx::LayerCompXform> {
+    if p.len() < 10 {
+        return None;
+    }
+    Some(crate::sub_fx::LayerCompXform {
+        comp_w: p[0].parse().ok()?,
+        comp_h: p[1].parse().ok()?,
+        i00: p[2].parse().ok()?,
+        i01: p[3].parse().ok()?,
+        itx: p[4].parse().ok()?,
+        i10: p[5].parse().ok()?,
+        i11: p[6].parse().ok()?,
+        ity: p[7].parse().ok()?,
+        sx: p[8].parse().ok()?,
+        sy: p[9].parse().ok()?,
+    })
 }
 
 fn parse_snapshot_lines(raw: &str) -> AeSnapshot {
@@ -707,6 +844,14 @@ fn parse_snapshot_lines(raw: &str) -> AeSnapshot {
             Some("E") if parts.len() >= 2 => {
                 if let Ok(iid) = parts[1].parse::<u64>() {
                     snap.embedded_sub_items.push(iid);
+                }
+            }
+            Some("X") if parts.len() >= 12 => {
+                let fp = unescape_field(parts[1]);
+                if !fp.is_empty()
+                    && let Some(xf) = parse_layer_xform(&parts[2..])
+                {
+                    crate::sub_fx::set_layer_comp_xform(Path::new(&fp), xf);
                 }
             }
             Some("K") if parts.len() >= 3 => {
@@ -861,28 +1006,56 @@ pub unsafe fn execute_action(suites: &AeSuites, action: AeAction) -> Option<AeFe
         } => Some(unsafe { remove_embedded_subtitles(suites, &source_path, item_id, layer_index) }),
         AeAction::AddSubtitles {
             cues,
+            font,
             font_size,
             y_percent,
             outline,
+            wrap_chars,
             offset_secs,
             clip_in_point,
         } => Some(unsafe {
             add_subtitles(
                 suites,
                 &cues,
-                font_size,
-                y_percent,
-                outline,
+                &font,
+                SubtitleStyle {
+                    font_size,
+                    y_percent,
+                    outline,
+                    wrap_chars,
+                },
                 offset_secs,
                 clip_in_point,
             )
         }),
+        AeAction::UpdateSubtitleFont { font } => {
+            Some(unsafe { update_subtitle_font(suites, &font) })
+        }
+        AeAction::SyncSubtitleFontFromPlayhead => {
+            Some(unsafe { sync_subtitle_font_from_playhead(suites) })
+        }
         AeAction::UpdateSubtitleStyle {
             font_size,
             y_percent,
             outline,
+            wrap_chars,
+            update_size,
+            update_y,
+            update_outline,
+            update_wrap,
         } => {
-            unsafe { update_subtitle_style(suites, font_size, y_percent, outline) };
+            unsafe {
+                update_subtitle_style(
+                    suites,
+                    SubtitleStyle {
+                        font_size,
+                        y_percent,
+                        outline,
+                        wrap_chars,
+                    },
+                    (update_size, update_y, update_outline, update_wrap),
+                )
+            };
             None
         }
         AeAction::UpdateSubtitleText {
@@ -890,6 +1063,14 @@ pub unsafe fn execute_action(suites: &AeSuites, action: AeAction) -> Option<AeFe
             key_index,
             new_text,
         } => Some(unsafe { update_subtitle_text(suites, layer_index, key_index, &new_text) }),
+        AeAction::UpdateSubtitleTexts { edits } => {
+            Some(unsafe { update_subtitle_texts(suites, &edits) })
+        }
+        AeAction::UpdateSubtitleCueSize {
+            layer_index,
+            key_index,
+            font_size,
+        } => Some(unsafe { update_subtitle_cue_size(suites, layer_index, key_index, font_size) }),
         AeAction::JumpToTime { secs } => {
             let js = format!(
                 "(function(){{var c=app.project&&app.project.activeItem;if(c&&(c instanceof CompItem)){{c.time={secs:.4};}}}})();"
@@ -1160,6 +1341,32 @@ try{{
   fx.property(3).setValue({fs:.1});
   fx.property(4).setValue({yp:.1});
   fx.property(5).setValue({ol:.1});
+  try{{
+    var localM=function(l){{
+      var tr=l.property("ADBE Transform Group");
+      var a=tr.property("ADBE Anchor Point").value;
+      var p=tr.property("ADBE Position");
+      var pv=(p.dimensionsSeparated)?[tr.property("ADBE Position_0").value,tr.property("ADBE Position_1").value]:p.value;
+      var sc=tr.property("ADBE Scale").value;
+      var r=0;try{{var rp=tr.property("ADBE Rotate Z")||tr.property("ADBE Rotation");if(rp)r=rp.value*Math.PI/180;}}catch(e){{}}
+      var sx=(sc[0]||100)/100,sy=(sc[1]||100)/100;
+      var cs=Math.cos(r),sn=Math.sin(r);
+      var m00=cs*sx,m01=-sn*sy,m10=sn*sx,m11=cs*sy;
+      return [m00,m01,pv[0]-(m00*a[0]+m01*a[1]),m10,m11,pv[1]-(m10*a[0]+m11*a[1])];
+    }};
+    var mulM=function(B,A){{return [B[0]*A[0]+B[1]*A[3],B[0]*A[1]+B[1]*A[4],B[0]*A[2]+B[1]*A[5]+B[2],B[3]*A[0]+B[4]*A[3],B[3]*A[1]+B[4]*A[4],B[3]*A[2]+B[4]*A[5]+B[5]];}};
+    var M=localM(orig),par=orig.parent,g0=0;
+    while(par&&g0++<16){{M=mulM(localM(par),M);par=par.parent;}}
+    var det=M[0]*M[4]-M[1]*M[3];
+    if(Math.abs(det)>1e-6){{
+      var i00=M[4]/det,i01=-M[1]/det,i10=-M[3]/det,i11=M[0]/det;
+      var itx=-(i00*M[2]+i01*M[5]),ity=-(i10*M[2]+i11*M[5]);
+      var msx=Math.sqrt(M[0]*M[0]+M[3]*M[3]),msy=Math.sqrt(M[1]*M[1]+M[4]*M[4]);
+      fx.enabled=false;
+      fx.enabled=true;
+      return "OK|"+c.width+"|"+c.height+"|"+i00+"|"+i01+"|"+itx+"|"+i10+"|"+i11+"|"+ity+"|"+msx+"|"+msy;
+    }}
+  }}catch(e){{}}
   fx.enabled=false;
   fx.enabled=true;
 }}catch(e){{return e.toString();}}finally{{app.endUndoGroup();}}
@@ -1168,7 +1375,15 @@ return "OK";
     );
 
     match unsafe { exec_script(suites, &js) } {
-        Ok(r) if r == "OK" => AeFeedback::ok("Subtitles active in Effect Controls (no layers)."),
+        Ok(r) if r == "OK" || r.starts_with("OK|") => {
+            if let Some(rest) = r.strip_prefix("OK|") {
+                let p: Vec<&str> = rest.split('|').collect();
+                if let Some(xf) = parse_layer_xform(&p) {
+                    crate::sub_fx::set_layer_comp_xform(source_path, xf);
+                }
+            }
+            AeFeedback::ok("Subtitles active in Effect Controls (no layers).")
+        }
         Ok(msg) | Err(msg) => {
             log_line(&format!("apply_embedded_subtitles failed: {msg}"));
             AeFeedback::err(msg)
@@ -1226,7 +1441,8 @@ return "OK";
 /// Using Layer Markers + a `Source Text` expression instead of `Source Text` keyframes guarantees:
 /// 1. Changing font, color, weight, tracking, or size in AE's Character panel updates ALL cues at once.
 /// 2. Silence gaps before the first cue, between cues, and after the last cue automatically render `""`.
-/// 3. Dynamic `sourceRectAtTime` Anchor Point keeps every cue centered horizontally & vertically.
+/// 3. Pure-math `style.fontSize` Anchor Point (no `sourceRectAtTime` cache races) plus matching
+///    static fallback keeps every cue centered horizontally & vertically without mid-cue jumps.
 fn build_marker_sub_timeline(
     cues: &[SubCue],
     offset_secs: f64,
@@ -1289,47 +1505,258 @@ fn build_marker_sub_timeline(
     (out, layer_in, last_end)
 }
 
-unsafe fn add_subtitles(
-    suites: &AeSuites,
+/// Sets a live, ES3-safe `sourceRectAtTime(time, false)` Anchor Point expression on subtitle
+/// Text layers (`ARS_SUB_KEYED` / `ARS_SUB_MARKED`) with a centered static fallback value.
+///
+/// Keeps every 1-line, 2-line, and 3-line cue dead-centered horizontally and vertically —
+/// automatically adapting whenever the user changes Font, Size, Leading (vertical spacing),
+/// or edits text in AE's Character panel, with zero frame-rounding misses.
+const JS_BAKE_ANCHOR_KEYS: &str = r#"function bakeAnchorKeys(ly,fallbackFs){
+  var tr=ly.property("ADBE Transform Group");
+  var ap=tr?tr.property("ADBE Anchor Point"):ly.property("Anchor Point");
+  if(!ap||ly.locked)return;
+  while(ap.numKeys>0){try{ap.removeKey(1);}catch(e){break;}}
+  var is3d=!!ly.threeDLayer;
+  var fbY=-(fallbackFs||48)*0.36;
+  try{ap.setValue(is3d?[0,fbY,0]:[0,fbY]);}catch(e){}
+  try{
+    ap.expression='try{var r=sourceRectAtTime(time,false);if(r.width>0&&r.height>0){var ax=r.left+r.width*0.5;var ay=r.top+r.height*0.5;(value.length>2)?[ax,ay,value[2]]:[ax,ay];}else{value;}}catch(e){value;}';
+    ap.expressionEnabled=true;
+  }catch(e){}
+}"#;
+
+/// Approximate display column width (`2` for wide CJK/Hangul/fullwidth glyphs, `1` otherwise).
+fn char_display_cols(c: char) -> usize {
+    match c {
+        '\u{1100}'..='\u{115F}'
+        | '\u{2E80}'..='\u{A4CF}'
+        | '\u{AC00}'..='\u{D7A3}'
+        | '\u{F900}'..='\u{FAFF}'
+        | '\u{FF00}'..='\u{FF60}'
+        | '\u{FFE0}'..='\u{FFE6}' => 2,
+        _ => 1,
+    }
+}
+
+pub(crate) fn display_cols(s: &str) -> usize {
+    s.chars().map(char_display_cols).sum()
+}
+
+fn ends_clause_punct(s: &str) -> bool {
+    matches!(
+        s.chars().last(),
+        Some(
+            ',' | ';' | ':' | '—' | '-' | '.' | '?' | '!' | '…' | '、' | '。' | '，' | '！' | '？'
+        )
+    )
+}
+
+fn wrap_single_line(line: &str, max_cols: usize) -> Vec<String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let total = display_cols(trimmed);
+    if max_cols == 0 || total <= max_cols {
+        return vec![trimmed.to_owned()];
+    }
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    if words.len() <= 1 {
+        // Spaceless CJK / single very long token: split near balanced column widths.
+        let n_lines = total.div_ceil(max_cols).max(2);
+        let target = total.div_ceil(n_lines);
+        let mut out = Vec::with_capacity(n_lines);
+        let mut cur = String::new();
+        let mut cur_cols = 0usize;
+        for ch in trimmed.chars() {
+            let w = char_display_cols(ch);
+            if !cur.is_empty()
+                && (cur_cols + w > max_cols
+                    || (out.len() + 1 < n_lines && cur_cols >= target && ends_clause_punct(&cur)))
+            {
+                out.push(cur);
+                cur = String::new();
+                cur_cols = 0;
+            }
+            cur.push(ch);
+            cur_cols += w;
+        }
+        if !cur.is_empty() {
+            out.push(cur);
+        }
+        return out;
+    }
+
+    let word_cols: Vec<usize> = words.iter().map(|w| display_cols(w)).collect();
+    let n_lines = total.div_ceil(max_cols).max(2);
+    if n_lines == 2 {
+        // Netflix/BBC balanced 2-line split, preferring natural punctuation pauses near center.
+        let mut best_idx = 1usize;
+        let mut best_score = i64::MAX;
+        let mut left_cols = 0usize;
+        for i in 1..words.len() {
+            left_cols += word_cols[i - 1] + usize::from(i > 1);
+            let right_cols = total.saturating_sub(left_cols + 1);
+            let overflow = left_cols.saturating_sub(max_cols) + right_cols.saturating_sub(max_cols);
+            let mut score = (left_cols as i64 - right_cols as i64).abs() + overflow as i64 * 100;
+            if ends_clause_punct(words[i - 1]) {
+                score -= 6;
+            }
+            if score < best_score {
+                best_score = score;
+                best_idx = i;
+            }
+        }
+        return vec![words[..best_idx].join(" "), words[best_idx..].join(" ")];
+    }
+
+    // 3+ lines: balanced greedy fill toward `total / n_lines` while never exceeding `max_cols`.
+    let mut out = Vec::with_capacity(n_lines);
+    let mut start = 0usize;
+    let mut rem_cols = total;
+    while start < words.len() {
+        let rem_lines = n_lines.saturating_sub(out.len()).max(1);
+        let target = rem_cols.div_ceil(rem_lines).min(max_cols);
+        let mut end = start + 1;
+        let mut cur_cols = word_cols[start];
+        let mut punct_end: Option<(usize, usize)> = None;
+        while end < words.len() {
+            let next_cols = cur_cols + 1 + word_cols[end];
+            if next_cols > max_cols {
+                break;
+            }
+            if cur_cols >= target && rem_lines > 1 {
+                let over = next_cols.saturating_sub(target);
+                let under = target.saturating_sub(cur_cols);
+                if under <= over {
+                    break;
+                }
+            }
+            if ends_clause_punct(words[end - 1]) && cur_cols + 4 >= target {
+                punct_end = Some((end, cur_cols));
+            }
+            cur_cols = next_cols;
+            end += 1;
+        }
+        if rem_lines > 1
+            && let Some((pi, pcols)) = punct_end
+            && pi > start
+        {
+            end = pi;
+            cur_cols = pcols;
+        }
+        out.push(words[start..end].join(" "));
+        rem_cols = rem_cols.saturating_sub(cur_cols + 1);
+        start = end;
+    }
+    out
+}
+
+/// Wraps subtitle text into balanced lines of at most `max_chars` visual columns (`0` = no wrap).
+pub(crate) fn wrap_subtitle_text(text: &str, max_chars: u32) -> String {
+    let max_cols = max_chars as usize;
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    if max_cols == 0 {
+        return normalized
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
+    let mut out = Vec::new();
+    for para in normalized.lines() {
+        out.extend(wrap_single_line(para, max_cols));
+    }
+    out.join("\n")
+}
+
+/// Converts merged subtitle cues into `(time, text)` Hold Keyframes for a single native
+/// `ARS_SUB_KEYED` AE Text Layer (zero `Source Text` expression).
+///
+/// Explicit empty `""` keyframes close every gap and follow the final cue so silence never shows
+/// stale text, while keeping every cue directly double-clickable and customizable per word
+/// (per-word colors, bold/italic, wording) with AE's Type Tool.
+fn build_keyed_sub_timeline(
     cues: &[SubCue],
+    offset_secs: f64,
+    clip_in_point: f64,
+) -> (Vec<(f64, String)>, usize, f64, f64) {
+    let (markers, _clip_in, last_end) = build_marker_sub_timeline(cues, offset_secs, clip_in_point);
+    if markers.is_empty() {
+        return (Vec::new(), 0, 0.0, 0.0);
+    }
+    let layer_in = markers[0].0.max(clip_in_point.max(0.0));
+    let cue_count = markers.len();
+    let mut keys = Vec::with_capacity(cue_count * 2);
+    for (i, (start, dur, text)) in markers.iter().enumerate() {
+        keys.push((*start, text.clone()));
+        let end = *start + *dur;
+        let next_start = markers.get(i + 1).map(|m| m.0);
+        if next_start.is_none_or(|ns| ns > end + 0.001) {
+            keys.push((end, String::new()));
+        }
+    }
+    (keys, cue_count, layer_in, last_end)
+}
+
+#[derive(Clone, Copy)]
+struct SubtitleStyle {
     font_size: f32,
     y_percent: f32,
     outline: f32,
+    wrap_chars: u32,
+}
+
+unsafe fn add_subtitles(
+    suites: &AeSuites,
+    cues: &[SubCue],
+    font_ps: &str,
+    style: SubtitleStyle,
     offset_secs: f64,
     clip_in_point: f64,
 ) -> AeFeedback {
-    let (markers, layer_in, last_end) = build_marker_sub_timeline(cues, offset_secs, clip_in_point);
-    if markers.is_empty() {
+    let SubtitleStyle {
+        font_size,
+        y_percent,
+        outline,
+        wrap_chars,
+    } = style;
+    let (keys, cue_count, layer_in, last_end) =
+        build_keyed_sub_timeline(cues, offset_secs, clip_in_point);
+    if keys.is_empty() {
         return AeFeedback::err("No subtitle cues to add.");
     }
-    let cue_count = markers.len();
 
-    let mut markers_js = String::with_capacity(markers.len() * 48 + 2);
-    markers_js.push('[');
-    for (i, (start, dur, txt)) in markers.iter().enumerate() {
+    let mut keys_js = String::with_capacity(keys.len() * 48 + 2);
+    keys_js.push('[');
+    for (i, (t, txt)) in keys.iter().enumerate() {
         if i > 0 {
-            markers_js.push(',');
+            keys_js.push(',');
         }
-        markers_js.push_str(&format!("[{start:.4},{dur:.4},{}]", js_str(txt)));
+        let wrapped = if txt.is_empty() || wrap_chars == 0 {
+            txt.clone()
+        } else {
+            wrap_subtitle_text(txt, wrap_chars)
+        };
+        keys_js.push_str(&format!("[{t:.4},{}]", js_str(&wrapped)));
     }
-    markers_js.push(']');
+    keys_js.push(']');
 
     let fs = font_size.clamp(12.0, 200.0);
     let yp = (y_percent / 100.0).clamp(0.1, 0.98);
     let ol = outline.clamp(0.0, 12.0);
-    let src_expr = js_str(
-        "var m=marker;var o=\"\";if(m.numKeys>0){var n=m.nearestKey(time).index;if(m.key(n).time>time)n--;if(n>=1){var k=m.key(n);var d=(k.duration&&k.duration>0)?k.duration:0.04;if(time>=k.time&&time<k.time+d){o=k.comment;}}}o;",
-    );
-    let anchor_expr = js_str(
-        "try{var r=sourceRectAtTime(time,false);[r.left+r.width/2,r.top+r.height/2];}catch(e){value;}",
-    );
+    let req_font_js = js_str(font_ps.trim());
+    let bake_js = JS_BAKE_ANCHOR_KEYS;
 
     let js = format!(
         r#"(function(){{
 var p=app.project;if(!p)return "No project";
 var c=p.activeItem;if(!c||!(c instanceof CompItem))return "Open a composition first";
-var list={markers_js};
+var list={keys_js};
+var reqFont={req_font_js};
 function getTP(ly){{var g=ly.property("ADBE Text Properties");return (g&&g.property("ADBE Text Document"))||ly.property("Source Text");}}
+{bake_js}
 function setPos(ly,x,y){{
   var tr=ly.property("ADBE Transform Group");
   var pos=tr?tr.property("ADBE Position"):ly.property("Position");
@@ -1348,42 +1775,104 @@ try{{
     var sc0=sl0.comment||"";
     if(sc0!=="ARS_SUB_MARKED"&&sc0!=="ARS_SUB_KEYED"&&sc0!=="ARS_SUB"){{prevSel.push(sl0);}}
   }}
+  var prevStyle=null;
   for(var r=c.numLayers;r>=1;r--){{
-    var cm=c.layer(r).comment||"";
-    if(cm==="ARS_SUB_MARKED"||cm==="ARS_SUB_KEYED"||cm==="ARS_SUB"){{c.layer(r).remove();}}
+    var rl=c.layer(r);
+    var cm=rl.comment||"";
+    if(cm==="ARS_SUB_MARKED"||cm==="ARS_SUB_KEYED"||cm==="ARS_SUB"){{
+      if(!prevStyle){{
+        try{{
+          var ptp=getTP(rl);
+          if(ptp){{
+            var pd=null;
+            if(cm==="ARS_SUB_KEYED"&&ptp.numKeys>0){{
+              for(var pk=1;pk<=ptp.numKeys;pk++){{
+                var candD=ptp.keyValue(pk);
+                if(String(candD.text||"").length){{pd=candD;break;}}
+              }}
+            }}
+            if(!pd)pd=ptp.value;
+            if(pd){{
+              var ps={{font:"",fb:false,fi:false,ac:false,sc:false,tr:0,af:true,fc:[1,1,1],as0:false,stc:[0,0,0],sof:false,jObj:null,vs:null,hs:null,bs:null,al:true,ld:null}};
+              try{{ps.font=String(pd.font||"");}}catch(e){{}}
+              try{{ps.fb=!!pd.fauxBold;}}catch(e){{}}
+              try{{ps.fi=!!pd.fauxItalic;}}catch(e){{}}
+              try{{ps.ac=!!pd.allCaps;}}catch(e){{}}
+              try{{ps.sc=!!pd.smallCaps;}}catch(e){{}}
+              try{{ps.tr=pd.tracking||0;}}catch(e){{}}
+              try{{ps.af=!!pd.applyFill;}}catch(e){{}}
+              if(ps.af){{try{{ps.fc=pd.fillColor;}}catch(e){{}}}}
+              try{{ps.as0=!!pd.applyStroke;}}catch(e){{}}
+              if(ps.as0){{
+                try{{ps.stc=pd.strokeColor;}}catch(e){{}}
+                try{{ps.sof=!!pd.strokeOverFill;}}catch(e){{}}
+              }}
+              try{{ps.jObj=pd.justification;}}catch(e){{}}
+              try{{if(typeof pd.verticalScale==="number")ps.vs=pd.verticalScale;}}catch(e){{}}
+              try{{if(typeof pd.horizontalScale==="number")ps.hs=pd.horizontalScale;}}catch(e){{}}
+              try{{if(typeof pd.baselineShift==="number")ps.bs=pd.baselineShift;}}catch(e){{}}
+              try{{ps.al=!!pd.autoLeading;if(!ps.al&&typeof pd.leading==="number"&&pd.leading>0)ps.ld=pd.leading;}}catch(e){{}}
+              prevStyle=ps;
+            }}
+          }}
+        }}catch(e){{}}
+      }}
+      rl.remove();
+    }}
   }}
-  var ly=c.layers.addText("");
+  var ly=c.layers.addText(list[0][1].replace(/\n/g,"\r"));
   ly.name="Ars Subtitles";
-  ly.comment="ARS_SUB_MARKED";
+  ly.comment="ARS_SUB_KEYED";
   var tp=getTP(ly);
-  var td=tp.value;
-  try{{td.fontSize={fs:.1};}}catch(e){{}}
-  try{{td.fillColor=[1,1,1];}}catch(e){{}}
-  try{{td.applyFill=true;}}catch(e){{}}
-  if({ol:.2}>0.05){{
-    try{{td.applyStroke=true;}}catch(e){{}}
-    try{{td.strokeColor=[0,0,0];}}catch(e){{}}
-    try{{td.strokeWidth={ol:.1};}}catch(e){{}}
-    try{{td.strokeOverFill=false;}}catch(e){{}}
-  }}else{{
-    try{{td.applyStroke=false;}}catch(e){{}}
+  function styleTD(d,txt){{
+    d.text=txt.replace(/\n/g,"\r");
+    if(prevStyle){{
+      if(prevStyle.font){{try{{d.font=prevStyle.font;}}catch(e){{}}}}
+      try{{d.fauxBold=prevStyle.fb;}}catch(e){{}}
+      try{{d.fauxItalic=prevStyle.fi;}}catch(e){{}}
+      try{{d.allCaps=prevStyle.ac;}}catch(e){{}}
+      try{{d.smallCaps=prevStyle.sc;}}catch(e){{}}
+      try{{d.tracking=prevStyle.tr;}}catch(e){{}}
+      if(prevStyle.vs!==null){{try{{d.verticalScale=prevStyle.vs;}}catch(e){{}}}}
+      if(prevStyle.hs!==null){{try{{d.horizontalScale=prevStyle.hs;}}catch(e){{}}}}
+      if(prevStyle.bs!==null){{try{{d.baselineShift=prevStyle.bs;}}catch(e){{}}}}
+      try{{
+        if(prevStyle.al){{d.autoLeading=true;}}
+        else if(prevStyle.ld!==null){{d.leading=prevStyle.ld;}}
+      }}catch(e){{}}
+    }}
+    if(reqFont){{try{{d.font=reqFont;}}catch(e){{}}}}
+    try{{d.fontSize={fs:.1};}}catch(e){{}}
+    try{{d.applyFill=prevStyle?prevStyle.af:true;}}catch(e){{}}
+    if(!prevStyle||prevStyle.af){{try{{d.fillColor=prevStyle?prevStyle.fc:[1,1,1];}}catch(e){{}}}}
+    if({ol:.2}>0.05){{
+      try{{d.applyStroke=true;d.strokeColor=(prevStyle&&prevStyle.as0)?prevStyle.stc:[0,0,0];d.strokeWidth={ol:.1};d.strokeOverFill=(prevStyle&&prevStyle.as0)?prevStyle.sof:false;}}catch(e){{}}
+    }}else{{
+      try{{d.applyStroke=false;}}catch(e){{}}
+    }}
+    try{{d.justification=(prevStyle&&prevStyle.jObj!==null)?prevStyle.jObj:ParagraphJustification.CENTER_JUSTIFY;}}catch(e){{}}
+    return d;
   }}
-  try{{td.justification=ParagraphJustification.CENTER_JUSTIFY;}}catch(e){{}}
-  td.text="";
-  tp.setValue(td);
-  tp.expression={src_expr};
-  var mk=ly.property("ADBE Marker");
+  // Initialize the base document with non-empty text and apply fontSize AFTER setting d.text
+  // so AE's Character panel default size cannot leak onto keyframe 1.
+  tp.setValue(styleTD(tp.value,list[0][1]));
   for(var i=0;i<list.length;i++){{
-    var mv=new MarkerValue(list[i][2]);
-    try{{mv.duration=list[i][1];}}catch(e){{}}
-    mk.setValueAtTime(list[i][0],mv);
+    tp.setValueAtTime(list[i][0],styleTD(tp.value,list[i][1]));
   }}
-  var tr=ly.property("ADBE Transform Group");
-  var ap=tr?tr.property("ADBE Anchor Point"):ly.property("Anchor Point");
-  if(ap){{try{{ap.expression={anchor_expr};}}catch(e){{}}}}
-  setPos(ly,c.width*0.5,c.height*{yp:.4});
+  for(var h=1;h<=tp.numKeys;h++){{
+    try{{tp.setInterpolationTypeAtKey(h,KeyframeInterpolationType.HOLD,KeyframeInterpolationType.HOLD);}}catch(e){{}}
+    try{{
+      var chk=tp.keyValue(h);
+      if(String(chk.text||"").length && Math.abs((chk.fontSize||0)-{fs:.1})>0.25){{
+        chk.fontSize={fs:.1};
+        tp.setValueAtKey(h,chk);
+      }}
+    }}catch(e){{}}
+  }}
   ly.inPoint={layer_in:.4};
   ly.outPoint=Math.max({layer_in:.4}+0.04,{last_end:.4});
+  bakeAnchorKeys(ly,{fs:.1});
+  setPos(ly,c.width*0.5,c.height*{yp:.4});
   if(prevSel.length>0){{
     ly.selected=false;
     for(var s1=0;s1<prevSel.length;s1++){{try{{prevSel[s1].selected=true;}}catch(e){{}}}}
@@ -1396,7 +1885,7 @@ return "OK";
 
     match unsafe { exec_script(suites, &js) } {
         Ok(r) if r == "OK" => AeFeedback::ok(format!(
-            "Applied Text layer ({cue_count} cues · styleable globally)."
+            "Applied Text layer ({cue_count} cues · editable per word)."
         )),
         Ok(msg) | Err(msg) => {
             log_line(&format!("AddSubtitles error: {msg}"));
@@ -1405,74 +1894,432 @@ return "OK";
     }
 }
 
-unsafe fn update_subtitle_style(suites: &AeSuites, font_size: f32, y_percent: f32, outline: f32) {
+unsafe fn update_subtitle_font(suites: &AeSuites, font_ps: &str) -> AeFeedback {
+    let font_ps = font_ps.trim();
+    if font_ps.is_empty() {
+        return AeFeedback::err("No font selected.");
+    }
+    let font_js = js_str(font_ps);
+    let bake_js = JS_BAKE_ANCHOR_KEYS;
+    let js = format!(
+        r#"(function(){{
+var c=app.project&&app.project.activeItem;
+if(!c||!(c instanceof CompItem))return "No active comp";
+function getTP(ly){{var g=ly.property("ADBE Text Properties");return (g&&g.property("ADBE Text Document"))||ly.property("Source Text");}}
+{bake_js}
+var targetFont={font_js};
+var updated=0;
+app.beginUndoGroup("Ars: Subtitle Font");
+try{{
+  var maxL=Math.min(c.numLayers,64);
+  for(var k=1;k<=maxL;k++){{
+    var ly=c.layer(k);
+    var cm=ly.comment||"";
+    if(cm==="ARS_SUB_KEYED"){{
+      var tp=getTP(ly);
+      if(!tp)continue;
+      var nk=tp.numKeys||0;
+      for(var i=1;i<=nk;i++){{
+        var td=tp.keyValue(i);
+        var curF="";try{{curF=String(td.font||"");}}catch(e){{}}
+        if(curF!==targetFont){{
+          try{{
+            td.font=targetFont;
+            tp.setValueAtKey(i,td);
+          }}catch(e){{}}
+        }}
+        try{{tp.setInterpolationTypeAtKey(i,KeyframeInterpolationType.HOLD,KeyframeInterpolationType.HOLD);}}catch(e){{}}
+      }}
+      for(var ci=tp.numKeys;ci>=2;ci--){{
+        try{{
+          var dCur=tp.keyValue(ci);
+          var dPrev=tp.keyValue(ci-1);
+          var tCur=String(dCur.text||"");
+          var tPrev=String(dPrev.text||"");
+          var fsSame=(Math.abs((dCur.fontSize||0)-(dPrev.fontSize||0))<0.25);
+          if(tCur===tPrev && (tCur==="" || fsSame)){{tp.removeKey(ci);}}
+        }}catch(e){{}}
+      }}
+      var fbFs=48;
+      for(var f0=1;f0<=tp.numKeys;f0++){{
+        var d0=tp.keyValue(f0);
+        if(String(d0.text||"").length){{try{{fbFs=d0.fontSize||48;}}catch(e){{}}break;}}
+      }}
+      bakeAnchorKeys(ly,fbFs);
+      updated++;
+      break;
+    }}
+    if(cm==="ARS_SUB_MARKED"){{
+      var tpM=getTP(ly);
+      if(tpM){{
+        var tdM=tpM.value;
+        try{{tdM.font=targetFont;tpM.setValue(tdM);}}catch(e){{}}
+        bakeAnchorKeys(ly,tdM.fontSize||48);
+        updated++;
+      }}
+      break;
+    }}
+    if(cm==="ARS_SUB"){{
+      var tpL=getTP(ly);
+      if(tpL){{
+        var tdL=tpL.value;
+        try{{tdL.font=targetFont;tpL.setValue(tdL);}}catch(e){{}}
+        updated++;
+      }}
+    }}
+  }}
+  if(updated>0){{try{{c.time=c.time;}}catch(e){{}}}}
+}}catch(e){{return e.toString();}}finally{{app.endUndoGroup();}}
+return updated>0?"OK":"No subtitle layer found";
+}})();"#
+    );
+    match unsafe { exec_script(suites, &js) } {
+        Ok(r) if r == "OK" => AeFeedback::ok(format!(
+            "Font set to {} across all cues.",
+            crate::sys_fonts::display_name_for_ps(font_ps)
+        )),
+        Ok(msg) | Err(msg) => {
+            log_line(&format!("update_subtitle_font failed: {msg}"));
+            AeFeedback::err(msg)
+        }
+    }
+}
+
+unsafe fn sync_subtitle_font_from_playhead(suites: &AeSuites) -> AeFeedback {
+    let bake_js = JS_BAKE_ANCHOR_KEYS;
+    let js = format!(
+        r#"(function(){{
+var c=app.project&&app.project.activeItem;
+if(!c||!(c instanceof CompItem))return "ERR|No active comp";
+function getTP(ly){{var g=ly.property("ADBE Text Properties");return (g&&g.property("ADBE Text Document"))||ly.property("Source Text");}}
+function readFont(td){{try{{return String(td.font||"");}}catch(e){{return "";}}}}
+function rgbKey(a){{if(!a||a.length<3)return "";return Math.round(a[0]*1000)+","+Math.round(a[1]*1000)+","+Math.round(a[2]*1000);}}
+{bake_js}
+var ly=null;
+var sl=c.selectedLayers;
+if(sl){{for(var s=0;s<sl.length;s++){{if((sl[s].comment||"")==="ARS_SUB_KEYED"){{ly=sl[s];break;}}}}}}
+if(!ly){{
+  var maxL=Math.min(c.numLayers,64);
+  for(var k=1;k<=maxL;k++){{if((c.layer(k).comment||"")==="ARS_SUB_KEYED"){{ly=c.layer(k);break;}}}}
+}}
+if(!ly)return "ERR|No subtitle Text layer found";
+var tp=getTP(ly);
+if(!tp||tp.numKeys<1)return "ERR|No subtitle cues found";
+var src=tp.value;
+if(!readFont(src)){{
+  for(var f1=1;f1<=tp.numKeys;f1++){{
+    var d1=tp.keyValue(f1);
+    if(String(d1.text||"").length){{src=d1;break;}}
+  }}
+}}
+var st={{
+  font:readFont(src),
+  fb:false,fi:false,ac:false,sc:false,tr:0,
+  vs:null,hs:null,bs:null,
+  al:true,ld:null,
+  as0:false,stc:[0,0,0],stw:0,sof:false,
+  af:true,fc:[1,1,1],fcKey:"",
+  jObj:null
+}};
+try{{st.fb=!!src.fauxBold;}}catch(e){{}}
+try{{st.fi=!!src.fauxItalic;}}catch(e){{}}
+try{{st.ac=!!src.allCaps;}}catch(e){{}}
+try{{st.sc=!!src.smallCaps;}}catch(e){{}}
+try{{if(typeof src.tracking==="number")st.tr=src.tracking;}}catch(e){{}}
+try{{if(typeof src.verticalScale==="number")st.vs=src.verticalScale;}}catch(e){{}}
+try{{if(typeof src.horizontalScale==="number")st.hs=src.horizontalScale;}}catch(e){{}}
+try{{if(typeof src.baselineShift==="number")st.bs=src.baselineShift;}}catch(e){{}}
+try{{st.al=!!src.autoLeading;if(!st.al&&typeof src.leading==="number"&&src.leading>0)st.ld=src.leading;}}catch(e){{}}
+try{{st.as0=!!src.applyStroke;if(st.as0){{st.stc=src.strokeColor;st.stw=src.strokeWidth||0;st.sof=!!src.strokeOverFill;}}}}catch(e){{}}
+try{{st.af=!!src.applyFill;if(st.af){{st.fc=src.fillColor;st.fcKey=rgbKey(st.fc);}}}}catch(e){{}}
+try{{st.jObj=src.justification;}}catch(e){{}}
+app.beginUndoGroup("Ars: Sync Subtitle Style");
+try{{
+  if(tp.numKeys>=2 && String(tp.keyValue(1).text||"")===""){{
+    try{{tp.removeKey(1);}}catch(e){{}}
+  }}
+  var nk=tp.numKeys;
+  for(var i=1;i<=nk;i++){{
+    var td=tp.keyValue(i);
+    var changed=false;
+    if(st.font){{
+      var curF="";try{{curF=String(td.font||"");}}catch(e){{}}
+      if(curF!==st.font){{try{{td.font=st.font;changed=true;}}catch(e){{}}}}
+    }}
+    try{{if(!!td.fauxBold!==st.fb){{td.fauxBold=st.fb;changed=true;}}}}catch(e){{}}
+    try{{if(!!td.fauxItalic!==st.fi){{td.fauxItalic=st.fi;changed=true;}}}}catch(e){{}}
+    try{{if(!!td.allCaps!==st.ac){{td.allCaps=st.ac;changed=true;}}}}catch(e){{}}
+    try{{if(!!td.smallCaps!==st.sc){{td.smallCaps=st.sc;changed=true;}}}}catch(e){{}}
+    try{{if(typeof td.tracking==="number"&&Math.abs(td.tracking-st.tr)>0.01){{td.tracking=st.tr;changed=true;}}}}catch(e){{}}
+    if(st.vs!==null){{try{{if(typeof td.verticalScale==="number"&&Math.abs(td.verticalScale-st.vs)>0.01){{td.verticalScale=st.vs;changed=true;}}}}catch(e){{}}}}
+    if(st.hs!==null){{try{{if(typeof td.horizontalScale==="number"&&Math.abs(td.horizontalScale-st.hs)>0.01){{td.horizontalScale=st.hs;changed=true;}}}}catch(e){{}}}}
+    if(st.bs!==null){{try{{if(typeof td.baselineShift==="number"&&Math.abs(td.baselineShift-st.bs)>0.01){{td.baselineShift=st.bs;changed=true;}}}}catch(e){{}}}}
+    try{{
+      if(st.al){{
+        if(!td.autoLeading){{td.autoLeading=true;changed=true;}}
+      }}else if(st.ld!==null){{
+        if(!!td.autoLeading||(typeof td.leading==="number"&&Math.abs(td.leading-st.ld)>0.05)){{
+          td.leading=st.ld;changed=true;
+        }}
+      }}
+    }}catch(e){{}}
+    try{{
+      var curAs=!!td.applyStroke;
+      if(curAs!==st.as0){{
+        td.applyStroke=st.as0;
+        if(st.as0){{td.strokeColor=st.stc;td.strokeWidth=st.stw;td.strokeOverFill=st.sof;}}
+        changed=true;
+      }}else if(st.as0){{
+        if(rgbKey(td.strokeColor)!==rgbKey(st.stc)||Math.abs((td.strokeWidth||0)-st.stw)>0.05||(!!td.strokeOverFill)!==st.sof){{
+          td.strokeColor=st.stc;td.strokeWidth=st.stw;td.strokeOverFill=st.sof;changed=true;
+        }}
+      }}
+    }}catch(e){{}}
+    if(st.jObj!==null){{try{{if(td.justification!==st.jObj){{td.justification=st.jObj;changed=true;}}}}catch(e){{}}}}
+    if(changed){{
+      tp.setValueAtKey(i,td);
+    }}
+    try{{tp.setInterpolationTypeAtKey(i,KeyframeInterpolationType.HOLD,KeyframeInterpolationType.HOLD);}}catch(e){{}}
+  }}
+  for(var ci=tp.numKeys;ci>=2;ci--){{
+    try{{
+      var dCur=tp.keyValue(ci);
+      var dPrev=tp.keyValue(ci-1);
+      var tCur=String(dCur.text||"");
+      var tPrev=String(dPrev.text||"");
+      var fsSame=(Math.abs((dCur.fontSize||0)-(dPrev.fontSize||0))<0.25);
+      if(tCur===tPrev && (tCur==="" || fsSame)){{tp.removeKey(ci);}}
+    }}catch(e){{}}
+  }}
+  var fbFs=48;
+  for(var f0=1;f0<=tp.numKeys;f0++){{
+    var d0=tp.keyValue(f0);
+    if(String(d0.text||"").length){{try{{fbFs=d0.fontSize||48;}}catch(e){{}}break;}}
+  }}
+  bakeAnchorKeys(ly,fbFs);
+  try{{c.time=c.time;}}catch(e){{}}
+}}catch(e){{return "ERR|"+e.toString();}}finally{{app.endUndoGroup();}}
+return "OK|"+st.font;
+}})();"#
+    );
+    match unsafe { exec_script(suites, &js) } {
+        Ok(ref r) if let Some(ps) = r.strip_prefix("OK|") => AeFeedback::ok(format!(
+            "Synced {} + Character style to all cues.",
+            crate::sys_fonts::display_name_for_ps(ps.trim())
+        )),
+        Ok(ref r) if let Some(err) = r.strip_prefix("ERR|") => AeFeedback::err(err.to_owned()),
+        Ok(msg) | Err(msg) => {
+            log_line(&format!("sync_subtitle_font_from_playhead failed: {msg}"));
+            AeFeedback::err(msg)
+        }
+    }
+}
+
+unsafe fn update_subtitle_style(
+    suites: &AeSuites,
+    style: SubtitleStyle,
+    flags: (bool, bool, bool, bool),
+) {
+    let SubtitleStyle {
+        font_size,
+        y_percent,
+        outline,
+        wrap_chars,
+    } = style;
+    let (update_size, update_y, update_outline, update_wrap) = flags;
+    if !update_size && !update_y && !update_outline && !update_wrap {
+        return;
+    }
     let fs = font_size.clamp(12.0, 200.0);
     let yp = (y_percent / 100.0).clamp(0.1, 0.98);
     let ol = outline.clamp(0.0, 12.0);
     let fx_match = js_str(crate::sub_fx::SUB_FX_MATCH_NAME);
+    let bake_js = JS_BAKE_ANCHOR_KEYS;
+    let u_size = if update_size { "true" } else { "false" };
+    let u_y = if update_y { "true" } else { "false" };
+    let u_ol = if update_outline { "true" } else { "false" };
+    let u_wrap = if update_wrap { "true" } else { "false" };
     let js = format!(
         r#"(function(){{
 var c=app.project&&app.project.activeItem;
 if(!c||!(c instanceof CompItem))return;
 function getTP(ly){{var g=ly.property("ADBE Text Properties");return (g&&g.property("ADBE Text Document"))||ly.property("Source Text");}}
-function setPos(ly,x,y){{
+function charCols(ch){{var k=ch.charCodeAt(0);if((k>=0x1100&&k<=0x115F)||(k>=0x2E80&&k<=0xA4CF)||(k>=0xAC00&&k<=0xD7A3)||(k>=0xF900&&k<=0xFAFF)||(k>=0xFF00&&k<=0xFF60)||(k>=0xFFE0&&k<=0xFFE6))return 2;return 1;}}
+function strCols(s){{var n=0;for(var i=0;i<s.length;i++)n+=charCols(s.charAt(i));return n;}}
+function isPunct(s){{if(!s.length)return false;return ",;:—-.?!…、。，！？".indexOf(s.charAt(s.length-1))>=0;}}
+function wrapSub(txt,maxC){{
+  var flat=String(txt||"").replace(/\r\n|\r|\n/g," ").replace(/[ \t]+/g," ").replace(/^ | $/g,"");
+  if(!flat.length||maxC<=0)return flat;
+  var total=strCols(flat);
+  if(total<=maxC)return flat;
+  var words=flat.split(" ");
+  if(words.length<=1){{
+    var nl=Math.max(2,Math.ceil(total/maxC)),tgt=Math.ceil(total/nl),res=[],cur="",cc=0;
+    for(var i=0;i<flat.length;i++){{
+      var ch=flat.charAt(i),w=charCols(ch);
+      if(cur.length&&(cc+w>maxC||(res.length+1<nl&&cc>=tgt&&isPunct(cur)))){{res.push(cur);cur="";cc=0;}}
+      cur+=ch;cc+=w;
+    }}
+    if(cur.length)res.push(cur);
+    return res.join("\r");
+  }}
+  var wc=[],j;for(j=0;j<words.length;j++)wc.push(strCols(words[j]));
+  var nLines=Math.max(2,Math.ceil(total/maxC));
+  if(nLines===2){{
+    var best=1,bestS=1e9,lc=0;
+    for(j=1;j<words.length;j++){{
+      lc+=wc[j-1]+(j>1?1:0);
+      var rc=Math.max(0,total-lc-1);
+      var ov=Math.max(0,lc-maxC)+Math.max(0,rc-maxC);
+      var sc=Math.abs(lc-rc)+ov*100-(isPunct(words[j-1])?6:0);
+      if(sc<bestS){{bestS=sc;best=j;}}
+    }}
+    return words.slice(0,best).join(" ")+"\r"+words.slice(best).join(" ");
+  }}
+  var out=[],st=0,rem=total;
+  while(st<words.length){{
+    var rl=Math.max(1,nLines-out.length),t2=Math.min(maxC,Math.ceil(rem/rl));
+    var en=st+1,c2=wc[st],pe=-1,pc=0;
+    while(en<words.length){{
+      var nx=c2+1+wc[en];if(nx>maxC)break;
+      if(c2>=t2&&rl>1&&(t2-c2)<=(nx-t2))break;
+      if(isPunct(words[en-1])&&c2+4>=t2){{pe=en;pc=c2;}}
+      c2=nx;en++;
+    }}
+    if(rl>1&&pe>st){{en=pe;c2=pc;}}
+    out.push(words.slice(st,en).join(" "));
+    rem=Math.max(0,rem-c2-1);st=en;
+  }}
+  return out.join("\r");
+}}
+function setPosY(ly,y){{
+  if(ly.locked)return;
   var tr=ly.property("ADBE Transform Group");
   var pos=tr?tr.property("ADBE Position"):ly.property("Position");
-  if(!pos)return;
+  if(!pos||pos.expressionEnabled)return;
   if(pos.dimensionsSeparated && tr){{
-    tr.property("ADBE Position_0").setValue(x);
-    tr.property("ADBE Position_1").setValue(y);
-  }}else if(ly.threeDLayer){{pos.setValue([x,y,0]);}}
-  else{{pos.setValue([x,y]);}}
+    var py=tr.property("ADBE Position_1");
+    if(!py||py.numKeys>0||py.expressionEnabled)return;
+    if(ly.parent){{
+      var oldP=ly.parent;
+      try{{ly.parent=null;py.setValue(y);}}catch(e){{}}finally{{try{{ly.parent=oldP;}}catch(e){{}}}}
+    }}else{{py.setValue(y);}}
+    return;
+  }}
+  if(pos.numKeys>0)return;
+  if(ly.parent){{
+    var oldP2=ly.parent;
+    try{{
+      ly.parent=null;
+      var wp=pos.value;
+      if(ly.threeDLayer){{pos.setValue([wp[0],y,wp.length>2?wp[2]:0]);}}
+      else{{pos.setValue([wp[0],y]);}}
+    }}catch(e){{}}finally{{try{{ly.parent=oldP2;}}catch(e){{}}}}
+  }}else{{
+    var cur=pos.value;
+    if(ly.threeDLayer){{pos.setValue([cur[0],y,cur.length>2?cur[2]:0]);}}
+    else{{pos.setValue([cur[0],y]);}}
+  }}
 }}
 function applyTD(td){{
-  try{{td.fontSize={fs:.1};}}catch(e){{}}
-  if({ol:.2}>0.05){{
-    try{{td.applyStroke=true;td.strokeColor=[0,0,0];td.strokeWidth={ol:.1};td.strokeOverFill=false;}}catch(e){{}}
-  }}else{{
-    try{{td.applyStroke=false;}}catch(e){{}}
-  }}
-}}
-var maxL=Math.min(c.numLayers,64);
-for(var k=1;k<=maxL;k++){{
-  var ly=c.layer(k);
-  var cm=ly.comment||"";
-  if(cm==="ARS_SUB_MARKED"){{
-    try{{
-      setPos(ly,c.width*0.5,c.height*{yp:.4});
-      var tp=getTP(ly);
-      var td=tp.value;
-      applyTD(td);
-      tp.setValue(td);
-      try{{c.time=c.time;}}catch(e){{}}
-    }}catch(e){{}}
-    return;
-  }}
-  if(cm==="ARS_SUB_KEYED"){{
-    try{{
-      setPos(ly,c.width*0.5,c.height*{yp:.4});
-      var tp2=getTP(ly);
-      var nk=tp2.numKeys||0;
-      for(var i=1;i<=nk;i++){{
-        var td2=tp2.keyValue(i);
-        applyTD(td2);
-        tp2.setValueAtKey(i,td2);
-      }}
-      try{{c.time=c.time;}}catch(e){{}}
-    }}catch(e){{}}
-    return;
-  }}
-  try{{
-    var fxP=ly.property("ADBE Effect Parade");
-    var fx=fxP?fxP.property({fx_match}):null;
-    if(fx){{
-      fx.property(3).setValue({fs:.1});
-      fx.property(4).setValue({y_percent:.1});
-      fx.property(5).setValue({ol:.1});
-      try{{c.time=c.time;}}catch(e){{}}
+  if({u_size}){{try{{td.fontSize={fs:.1};}}catch(e){{}}}}
+  if({u_ol}){{
+    if({ol:.2}>0.05){{
+      try{{
+        var hadSt=!!td.applyStroke;
+        td.applyStroke=true;
+        if(!hadSt){{td.strokeColor=[0,0,0];td.strokeOverFill=false;}}
+        td.strokeWidth={ol:.1};
+      }}catch(e){{}}
+    }}else{{
+      try{{td.applyStroke=false;}}catch(e){{}}
     }}
-  }}catch(e){{}}
+  }}
+  if({u_wrap}){{try{{td.text=wrapSub(td.text,{wrap_chars});}}catch(e){{}}}}
 }}
+{bake_js}
+function applyAnchor(ly){{
+  bakeAnchorKeys(ly,{fs:.1});
+}}
+app.beginUndoGroup("Ars: Subtitle Style");
+try{{
+  var maxL=Math.min(c.numLayers,64);
+  for(var k=1;k<=maxL;k++){{
+    var ly=c.layer(k);
+    var cm=ly.comment||"";
+    if(cm==="ARS_SUB_MARKED"){{
+      try{{
+        if({u_y}){{setPosY(ly,c.height*{yp:.4});}}
+        if({u_size}||{u_ol}){{
+          var tp=getTP(ly);
+          var td=tp.value;
+          if({u_size}){{try{{td.fontSize={fs:.1};}}catch(e){{}}}}
+          if({u_ol}){{
+            if({ol:.2}>0.05){{
+              try{{
+                var hadStM=!!td.applyStroke;
+                td.applyStroke=true;
+                if(!hadStM){{td.strokeColor=[0,0,0];td.strokeOverFill=false;}}
+                td.strokeWidth={ol:.1};
+              }}catch(e){{}}
+            }}else{{
+              try{{td.applyStroke=false;}}catch(e){{}}
+            }}
+          }}
+          tp.setValue(td);
+        }}
+        if({u_wrap}||{u_size}){{
+          var mk=ly.property("ADBE Marker");
+          var mnk=mk?mk.numKeys:0;
+          for(var m=1;m<=mnk;m++){{
+            var mv=mk.keyValue(m);
+            var changedM=false;
+            if({u_wrap}&&String(mv.comment||"").length){{
+              mv.comment=wrapSub(mv.comment,{wrap_chars}).replace(/\r/g,"\n");
+              changedM=true;
+            }}
+            if({u_size}&&String(mv.chapter||"").length){{
+              mv.chapter="";
+              changedM=true;
+            }}
+            if(changedM){{mk.setValueAtKey(m,mv);}}
+          }}
+        }}
+        if({u_size}||{u_wrap}){{applyAnchor(ly);}}
+        try{{c.time=c.time;}}catch(e){{}}
+      }}catch(e){{}}
+      return;
+    }}
+    if(cm==="ARS_SUB_KEYED"){{
+      try{{
+        if({u_y}){{setPosY(ly,c.height*{yp:.4});}}
+        if({u_size}||{u_ol}||{u_wrap}){{
+          var tp2=getTP(ly);
+          var nk=tp2.numKeys||0;
+          for(var i=1;i<=nk;i++){{
+            var td2=tp2.keyValue(i);
+            if(!String(td2.text||"").length)continue;
+            applyTD(td2);
+            tp2.setValueAtKey(i,td2);
+          }}
+        }}
+        if({u_size}||{u_wrap}){{applyAnchor(ly);}}
+        try{{c.time=c.time;}}catch(e){{}}
+      }}catch(e){{}}
+      return;
+    }}
+    try{{
+      var fxP=ly.property("ADBE Effect Parade");
+      var fx=fxP?fxP.property({fx_match}):null;
+      if(fx){{
+        if({u_size}){{fx.property(3).setValue({fs:.1});}}
+        if({u_y}){{fx.property(4).setValue({y_percent:.1});}}
+        if({u_ol}){{fx.property(5).setValue({ol:.1});}}
+        try{{c.time=c.time;}}catch(e){{}}
+      }}
+    }}catch(e){{}}
+  }}
+}}finally{{app.endUndoGroup();}}
 }})();"#
     );
     let _ = unsafe { exec_script(suites, &js) };
@@ -1485,11 +2332,13 @@ unsafe fn update_subtitle_text(
     new_text: &str,
 ) -> AeFeedback {
     let txt_js = js_str(new_text);
+    let bake_js = JS_BAKE_ANCHOR_KEYS;
     let js = format!(
         r#"(function(){{
 var c=app.project&&app.project.activeItem;
 if(!c||!(c instanceof CompItem))return "No active comp";
 if({layer_index}<1||{layer_index}>c.numLayers)return "Layer missing";
+{bake_js}
 app.beginUndoGroup("Ars: Edit Subtitle");
 try{{
   var ly=c.layer({layer_index});
@@ -1504,14 +2353,15 @@ try{{
     var tp=(ly.property("ADBE Text Properties")&&ly.property("ADBE Text Properties").property("ADBE Text Document"))||ly.property("Source Text");
     if({key_index}>0 && {key_index}<=tp.numKeys){{
       var td=tp.keyValue({key_index});
-      td.text={txt_js};
+      td.text=String({txt_js}).replace(/\n/g,"\r");
       tp.setValueAtKey({key_index},td);
     }}else{{
       var td2=tp.value;
-      td2.text={txt_js};
+      td2.text=String({txt_js}).replace(/\n/g,"\r");
       tp.setValue(td2);
     }}
   }}
+  bakeAnchorKeys(ly,48);
   c.time=c.time;
 }}catch(e){{return e.toString();}}finally{{app.endUndoGroup();}}
 return "OK";
@@ -1521,6 +2371,128 @@ return "OK";
         Ok(r) if r == "OK" => AeFeedback::ok("Subtitle updated."),
         Ok(msg) | Err(msg) => {
             log_line(&format!("update_subtitle_text failed: {msg}"));
+            AeFeedback::err(msg)
+        }
+    }
+}
+
+unsafe fn update_subtitle_texts(suites: &AeSuites, edits: &[(i32, i32, String)]) -> AeFeedback {
+    if edits.is_empty() {
+        return AeFeedback::ok("Subtitle updated.");
+    }
+    let mut items_js = String::with_capacity(edits.len() * 32 + 2);
+    items_js.push('[');
+    for (i, (li, ki, txt)) in edits.iter().enumerate() {
+        if i > 0 {
+            items_js.push(',');
+        }
+        items_js.push_str(&format!("[{li},{ki},{}]", js_str(txt)));
+    }
+    items_js.push(']');
+    let bake_js = JS_BAKE_ANCHOR_KEYS;
+    let js = format!(
+        r#"(function(){{
+var c=app.project&&app.project.activeItem;
+if(!c||!(c instanceof CompItem))return "No active comp";
+var edits={items_js};
+{bake_js}
+app.beginUndoGroup("Ars: Edit Subtitle");
+try{{
+  var touched=[];
+  for(var e=0;e<edits.length;e++){{
+    var li=edits[e][0],ki=edits[e][1],txt=String(edits[e][2]);
+    if(li<1||li>c.numLayers)continue;
+    var ly=c.layer(li);
+    if((ly.comment||"")==="ARS_SUB_MARKED" && ki>0){{
+      var mk=ly.property("ADBE Marker");
+      if(ki<=mk.numKeys){{
+        var mv=mk.keyValue(ki);
+        mv.comment=txt;
+        mk.setValueAtKey(ki,mv);
+      }}
+    }}else{{
+      var tp=(ly.property("ADBE Text Properties")&&ly.property("ADBE Text Properties").property("ADBE Text Document"))||ly.property("Source Text");
+      if(ki>0 && ki<=tp.numKeys){{
+        var td=tp.keyValue(ki);
+        td.text=txt.replace(/\n/g,"\r");
+        tp.setValueAtKey(ki,td);
+      }}else{{
+        var td2=tp.value;
+        td2.text=txt.replace(/\n/g,"\r");
+        tp.setValue(td2);
+      }}
+    }}
+    var seen=false;
+    for(var t0=0;t0<touched.length;t0++){{if(touched[t0]===li){{seen=true;break;}}}}
+    if(!seen)touched.push(li);
+  }}
+  for(var t1=0;t1<touched.length;t1++){{bakeAnchorKeys(c.layer(touched[t1]),48);}}
+  c.time=c.time;
+}}catch(err){{return err.toString();}}finally{{app.endUndoGroup();}}
+return "OK";
+}})();"#
+    );
+    match unsafe { exec_script(suites, &js) } {
+        Ok(r) if r == "OK" => {
+            if edits.len() == 1 {
+                AeFeedback::ok("Subtitle updated.")
+            } else {
+                AeFeedback::ok(format!("Updated {} cues.", edits.len()))
+            }
+        }
+        Ok(msg) | Err(msg) => {
+            log_line(&format!("update_subtitle_texts failed: {msg}"));
+            AeFeedback::err(msg)
+        }
+    }
+}
+
+unsafe fn update_subtitle_cue_size(
+    suites: &AeSuites,
+    layer_index: i32,
+    key_index: i32,
+    font_size: f32,
+) -> AeFeedback {
+    let fs = font_size.clamp(12.0, 200.0);
+    let bake_js = JS_BAKE_ANCHOR_KEYS;
+    let js = format!(
+        r#"(function(){{
+var c=app.project&&app.project.activeItem;
+if(!c||!(c instanceof CompItem))return "No active comp";
+if({layer_index}<1||{layer_index}>c.numLayers)return "Layer missing";
+{bake_js}
+app.beginUndoGroup("Ars: Cue Size");
+try{{
+  var ly=c.layer({layer_index});
+  var tp=(ly.property("ADBE Text Properties")&&ly.property("ADBE Text Properties").property("ADBE Text Document"))||ly.property("Source Text");
+  if(!tp)return "Text property missing";
+  if((ly.comment||"")==="ARS_SUB_MARKED" && {key_index}>0){{
+    var mk=ly.property("ADBE Marker");
+    if(mk && {key_index}<=mk.numKeys){{
+      var mv=mk.keyValue({key_index});
+      var baseFs=0;try{{baseFs=tp.value.fontSize||0;}}catch(e){{}}
+      mv.chapter=(Math.abs(baseFs-{fs:.1})<0.25)?"":String({fs:.1});
+      mk.setValueAtKey({key_index},mv);
+    }}
+  }}else if((ly.comment||"")==="ARS_SUB_KEYED" && {key_index}>0 && {key_index}<=tp.numKeys){{
+    var td=tp.keyValue({key_index});
+    td.fontSize={fs:.1};
+    tp.setValueAtKey({key_index},td);
+  }}else{{
+    var td2=tp.value;
+    td2.fontSize={fs:.1};
+    tp.setValue(td2);
+  }}
+  bakeAnchorKeys(ly,{fs:.1});
+  c.time=c.time;
+}}catch(e){{return e.toString();}}finally{{app.endUndoGroup();}}
+return "OK";
+}})();"#
+    );
+    match unsafe { exec_script(suites, &js) } {
+        Ok(r) if r == "OK" => AeFeedback::ok(format!("Cue size set to {:.0}px.", fs)),
+        Ok(msg) | Err(msg) => {
+            log_line(&format!("update_subtitle_cue_size failed: {msg}"));
             AeFeedback::err(msg)
         }
     }
@@ -2016,5 +2988,70 @@ mod tests {
     fn js_str_escapes_unicode_and_quotes_safely() {
         let s = js_str("Hello \"Ars\"\n日本語");
         assert_eq!(s, "\"Hello \\\"Ars\\\"\\n\\u65e5\\u672c\\u8a9e\"");
+    }
+
+    #[test]
+    fn keyed_sub_timeline_inserts_blank_keys_for_gaps_and_end() {
+        let cues = vec![
+            SubCue {
+                start_secs: 1.0,
+                end_secs: 2.0,
+                text: "First".into(),
+            },
+            SubCue {
+                start_secs: 3.5,
+                end_secs: 4.5,
+                text: "Second".into(),
+            },
+            SubCue {
+                start_secs: 4.5,
+                end_secs: 5.5,
+                text: "Third".into(),
+            },
+        ];
+        let (keys, count, layer_in, last_end) = build_keyed_sub_timeline(&cues, 0.0, 0.0);
+        assert_eq!(count, 3);
+        assert!((layer_in - 1.0).abs() < 1e-4);
+        assert!((last_end - 5.5).abs() < 1e-4);
+        assert_eq!(keys.len(), 5);
+        assert_eq!(keys[0], (1.0, "First".into()));
+        assert_eq!(keys[1], (2.0, String::new()));
+        assert_eq!(keys[2], (3.5, "Second".into()));
+        assert_eq!(keys[3], (4.5, "Third".into()));
+        assert_eq!(keys[4], (5.5, String::new()));
+    }
+
+    #[test]
+    fn wrap_subtitle_text_balances_long_lines_and_keeps_short_lines() {
+        assert_eq!(wrap_subtitle_text("Why...", 42), "Why...");
+        assert_eq!(
+            wrap_subtitle_text(
+                "Out of a love forced upon me, I now make the ultimate sacrifice",
+                42,
+            ),
+            "Out of a love forced upon me,\nI now make the ultimate sacrifice"
+        );
+        assert_eq!(
+            wrap_subtitle_text(
+                "Out of a love forced upon me, I now make the ultimate sacrifice",
+                0,
+            ),
+            "Out of a love forced upon me, I now make the ultimate sacrifice"
+        );
+        let three = wrap_subtitle_text(
+            "Out of a love forced upon me, I now make the ultimate sacrifice",
+            28,
+        );
+        let lines: Vec<&str> = three.lines().collect();
+        assert_eq!(lines.len(), 3, "got {three:?}");
+        assert!(lines.iter().all(|l| display_cols(l) <= 28), "got {three:?}");
+    }
+
+    #[test]
+    fn bake_anchor_keys_centers_live_with_source_rect_expression() {
+        assert!(JS_BAKE_ANCHOR_KEYS.contains("sourceRectAtTime(time,false)"));
+        assert!(JS_BAKE_ANCHOR_KEYS.contains("ap.expressionEnabled=true"));
+        assert!(JS_BAKE_ANCHOR_KEYS.contains("is3d?[0,fbY,0]:[0,fbY]"));
+        assert!(!JS_BAKE_ANCHOR_KEYS.contains("text.sourceText.style"));
     }
 }

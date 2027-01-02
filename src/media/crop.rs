@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 #[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const CREATE_NO_WINDOW: u32 = super::vram_cache::BACKGROUND_PROCESS_FLAGS;
 
 /// Detected or user-adjusted active content rectangle inside a video frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -462,6 +462,8 @@ pub fn detect_black_bars_at(
                         "-nostdin",
                         "-v",
                         "error",
+                        "-threads",
+                        "1",
                         "-protocol_whitelist",
                         "file,pipe",
                     ]);
@@ -620,6 +622,8 @@ pub fn detect_black_bars_from_image(
         "-nostdin",
         "-v",
         "error",
+        "-threads",
+        "1",
         "-protocol_whitelist",
         "file,pipe",
         "-i",
@@ -821,6 +825,15 @@ pub fn run_crop_file(
         }
         if !audio_streams.is_empty() {
             push(&mut args, &["-map", "0:a?"]);
+        }
+        if enc.is_hardware() {
+            push(&mut args, &["-filter_threads", "2", "-threads", "2"]);
+        } else {
+            let enc_threads = super::vram_cache::recommended_encode_threads().to_string();
+            push(
+                &mut args,
+                &["-filter_threads", "2", "-threads", &enc_threads],
+            );
         }
         push(&mut args, &["-c:v", enc.ffmpeg_name()]);
         match enc {

@@ -10,30 +10,34 @@ use crate::ae_native::{
 use crate::aeio_in::{self, AudioTrackSelection, cached_ffmpeg_pair};
 use ars::egui::{
     self, Align, Align2, Color32, Context, CornerRadius, CursorIcon, FontData, FontDefinitions,
-    FontFamily, FontId, Id, Layout, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind,
-    Ui, Vec2,
+    FontFamily, FontId, FontTweak, Id, Layout, Pos2, Rect, RichText, ScrollArea, Sense, Stroke,
+    StrokeKind, Ui, Vec2,
 };
 use ars::media::crop::{self, CropBox, CropMode};
 use ars::media::sub_cues::{self, SubCue};
 use ars::media::{MediaProbe, StreamKind};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
-// Authentic After Effects CC / 2020–2026 Dark Palette
+// Authentic After Effects CC / 2020–2026 Dark + Figma Tonal Palette
 const BG: Color32 = Color32::from_rgb(0x23, 0x23, 0x23);
-const BG_TOP: Color32 = Color32::from_rgb(0x1D, 0x1D, 0x1D);
+const BG_TOP: Color32 = Color32::from_rgb(0x1C, 0x1C, 0x1C);
+const CARD: Color32 = Color32::from_rgb(0x2B, 0x2B, 0x2B);
+const CARD_HOV: Color32 = Color32::from_rgb(0x32, 0x32, 0x32);
+const CHIP: Color32 = Color32::from_rgb(0x1E, 0x1E, 0x1E);
+const TRACK_WELL: Color32 = Color32::from_rgb(0x1B, 0x1B, 0x1B);
 const HOVER: Color32 = Color32::from_rgb(0x2D, 0x2D, 0x2D);
 const FIELD: Color32 = Color32::from_rgb(0x1A, 0x1A, 0x1A);
-const HAIRLINE: Color32 = Color32::from_rgb(0x30, 0x30, 0x30);
-const BORDER: Color32 = Color32::from_rgb(0x3C, 0x3C, 0x3C);
-const TEXT: Color32 = Color32::from_rgb(0xD8, 0xD8, 0xD8);
-const MUTED: Color32 = Color32::from_rgb(0x84, 0x84, 0x84);
-const DIM: Color32 = Color32::from_rgb(0x5E, 0x5E, 0x5E);
+const HAIRLINE: Color32 = Color32::from_rgb(0x2E, 0x2E, 0x2E);
+const BORDER: Color32 = Color32::from_rgb(0x3A, 0x3A, 0x3A);
+const TEXT: Color32 = Color32::from_rgb(0xEC, 0xEC, 0xEC);
+const MUTED: Color32 = Color32::from_rgb(0x86, 0x86, 0x86);
+const DIM: Color32 = Color32::from_rgb(0x60, 0x60, 0x60);
 const AE_BLUE: Color32 = Color32::from_rgb(0x2D, 0x8C, 0xEB);
 const AE_BLUE_HOV: Color32 = Color32::from_rgb(0x46, 0x9E, 0xF5);
-const DANGER: Color32 = Color32::from_rgb(0xD9, 0x5C, 0x5C);
+const DANGER: Color32 = Color32::from_rgb(0xE0, 0x5C, 0x5C);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AeTab {
@@ -98,10 +102,22 @@ pub struct AePanelApp {
     /// `true` = Embedded (native `Ars Subtitles` Effect on layer, zero timeline layers);
     /// `false` = Single keyframed editable AE Text Layer.
     sub_embedded_mode: bool,
+    sub_mode_chosen: bool,
     sub_word_mode: bool,
+    /// Chosen PostScript font name (`""` = keep current layer / AE Character default).
+    sub_font_ps: String,
+    sub_font_query: String,
+    sub_font_open: bool,
+    sub_font_focus_search: bool,
     sub_font_size: f32,
     sub_y_percent: f32,
     sub_outline: f32,
+    /// Max visual columns per subtitle line in `Text layer -> Lines` mode (`0` = Off).
+    sub_wrap_chars: u32,
+    sub_wrap_customized: bool,
+    /// Bitmask of pending style fields edited during an active drag/text-entry
+    /// (`1=size, 2=y, 4=outline, 8=wrap`). Committed to AE once on release so scrubbing is 1 undo.
+    sub_style_dirty: u8,
     /// Cached extracted subtitle cues per `(path, stream_idx)`: `(covered_range_or_None_for_full, result)`.
     sub_cache: HashMap<(PathBuf, usize), SubCacheEntry>,
     extracting_sub_key: Option<(PathBuf, usize)>,
@@ -114,7 +130,13 @@ pub struct AePanelApp {
     scoped_word_count: usize,
     /// Inline editable text buffers keyed by `(layer_index, key_index)`.
     sub_drafts: HashMap<(i32, i32), String>,
-    focused_sub_cue: Option<(i32, i32)>,
+    /// Per-cue font size buffers (`px`) keyed by `(layer_index, key_index)`.
+    sub_cue_sizes: HashMap<(i32, i32), f32>,
+    sub_cue_size_dirty: HashMap<(i32, i32), f32>,
+    /// Cue explicitly unlocked for inline editing via the pencil button (`None` = safe read-only).
+    editing_sub_cue: Option<(i32, i32)>,
+    focus_edit_once: bool,
+    last_edit_commit_at: Option<Instant>,
 
     // Crop
     crop_box: Option<CropBox>,
@@ -147,11 +169,19 @@ impl AePanelApp {
             audio_checked: HashMap::new(),
             busy_since: None,
             selected_sub_stream: 0,
-            sub_embedded_mode: true,
+            sub_embedded_mode: false,
+            sub_mode_chosen: false,
             sub_word_mode: false,
+            sub_font_ps: String::new(),
+            sub_font_query: String::new(),
+            sub_font_open: false,
+            sub_font_focus_search: false,
             sub_font_size: 48.0,
             sub_y_percent: 86.0,
             sub_outline: 3.0,
+            sub_wrap_chars: 42,
+            sub_wrap_customized: false,
+            sub_style_dirty: 0,
             sub_cache: HashMap::new(),
             extracting_sub_key: None,
             loaded_cues: Vec::new(),
@@ -161,7 +191,11 @@ impl AePanelApp {
             scoped_cues: Vec::new(),
             scoped_word_count: 0,
             sub_drafts: HashMap::new(),
-            focused_sub_cue: None,
+            sub_cue_sizes: HashMap::new(),
+            sub_cue_size_dirty: HashMap::new(),
+            editing_sub_cue: None,
+            focus_edit_once: false,
+            last_edit_commit_at: None,
             crop_box: None,
             crop_target_key: None,
             crop_mode: CropMode::Fill,
@@ -273,12 +307,21 @@ impl AePanelApp {
                 .map(|s| (s.layer_index, s.key_index))
                 .collect();
             self.sub_drafts.retain(|k, _| valid.contains(k));
+            self.sub_cue_sizes.retain(|k, _| valid.contains(k));
+            self.sub_cue_size_dirty.retain(|k, _| valid.contains(k));
+            if self.editing_sub_cue.is_some_and(|k| !valid.contains(&k)) {
+                self.editing_sub_cue = None;
+                self.focus_edit_once = false;
+            }
             for s in &self.snap.sub_layers {
                 let k = (s.layer_index, s.key_index);
-                if self.focused_sub_cue != Some(k) {
+                if self.editing_sub_cue != Some(k) {
                     self.sub_drafts.insert(k, s.text.clone());
                 } else {
                     self.sub_drafts.entry(k).or_insert_with(|| s.text.clone());
+                }
+                if !self.sub_cue_size_dirty.contains_key(&k) && s.font_size > 0.0 {
+                    self.sub_cue_sizes.insert(k, s.font_size);
                 }
             }
 
@@ -547,6 +590,7 @@ impl AePanelApp {
             self.bridge.submit(AeAction::Refresh);
         }
         self.poll_all();
+        self.ensure_visible_fonts(ctx);
 
         let busy = self.busy_label();
         if busy.is_some() {
@@ -558,9 +602,9 @@ impl AePanelApp {
             self.busy_since = None;
         }
 
-        // Single 26px AE-native tab strip
+        // Single 28px AE-native tab strip
         egui::TopBottomPanel::top("ae_tabs")
-            .exact_height(26.0)
+            .exact_height(28.0)
             .show_separator_line(false)
             .frame(egui::Frame::NONE.fill(BG_TOP))
             .show(ctx, |ui| {
@@ -591,25 +635,20 @@ impl AePanelApp {
                         Pos2::new(r.left() + 10.0, r.top() + 11.0),
                         r.width() - 20.0,
                         label,
-                        FontId::proportional(11.0),
+                        FontId::proportional(10.5),
                         TEXT,
                     );
                     let bar_r = Rect::from_min_max(
                         Pos2::new(r.left() + 10.0, r.top() + 22.0),
                         Pos2::new(r.right() - 10.0, r.top() + 27.0),
                     );
-                    ui.painter().rect(
-                        bar_r,
-                        CornerRadius::same(2),
-                        FIELD,
-                        Stroke::new(1.0_f32, BORDER),
-                        StrokeKind::Inside,
-                    );
+                    ui.painter()
+                        .rect_filled(bar_r, CornerRadius::same(3), TRACK_WELL);
                     // Smooth oscillating AE-blue indeterminate pill
                     let cycle = (phase * 1.15) % 2.0;
                     let u = if cycle <= 1.0 { cycle } else { 2.0 - cycle };
                     let eased = u * u * (3.0 - 2.0 * u);
-                    let inner = bar_r.shrink(1.0);
+                    let inner = bar_r.shrink(0.5);
                     let pill_w = (inner.width() * 0.34).max(24.0);
                     let x0 = inner.left() + (inner.width() - pill_w) * eased;
                     let pill = Rect::from_min_size(
@@ -617,7 +656,7 @@ impl AePanelApp {
                         Vec2::new(pill_w, inner.height()),
                     );
                     ui.painter()
-                        .rect_filled(pill, CornerRadius::same(1), AE_BLUE);
+                        .rect_filled(pill, CornerRadius::same(3), AE_BLUE);
                 });
         } else if let Some((msg, err)) = self.active_toast().map(|(s, e)| (s.to_owned(), e)) {
             egui::TopBottomPanel::bottom("ae_toast")
@@ -660,6 +699,52 @@ impl AePanelApp {
                     AeTab::Crop => self.crop_tab(ui),
                 }
             });
+    }
+
+    fn ensure_visible_fonts(&self, ctx: &Context) {
+        let mut keys = Vec::new();
+        let mut scan = |s: &str| {
+            if s.is_empty() || s.chars().all(|c| c < '\u{0530}') {
+                return;
+            }
+            for k in scripts_in(s) {
+                if !keys.contains(&k) {
+                    keys.push(k);
+                }
+            }
+        };
+        if let Some(cn) = &self.snap.comp_name {
+            scan(cn);
+        }
+        if let Some(af) = &self.snap.active_footage {
+            scan(&af.label);
+            if let Some(Some(probe)) = self.probes.get(&af.path) {
+                for st in &probe.streams {
+                    if let Some(t) = &st.title {
+                        scan(t);
+                    }
+                    if let Some(l) = &st.language {
+                        scan(l);
+                    }
+                }
+            }
+        }
+        for l in &self.snap.selected_layers {
+            scan(&l.name);
+        }
+        for s in &self.snap.sub_layers {
+            scan(&s.name);
+            scan(&s.text);
+        }
+        scan(&self.loaded_cues_label);
+        for c in &self.loaded_cues {
+            scan(&c.text);
+        }
+        for d in self.sub_drafts.values() {
+            scan(d);
+        }
+        scan(&self.toast_msg);
+        ensure_script_fonts_for_keys(ctx, &keys);
     }
 
     fn paint_tabs(&mut self, ui: &mut Ui) {
@@ -757,7 +842,7 @@ impl AePanelApp {
         } else {
             let g = ui
                 .painter()
-                .layout_no_wrap(meta, FontId::proportional(10.5), DIM);
+                .layout_no_wrap(meta, FontId::proportional(10.0), DIM);
             let mw = g.size().x;
             ui.painter().galley(
                 Pos2::new(r.right() - mw, r.center().y - g.size().y * 0.5),
@@ -772,7 +857,11 @@ impl AePanelApp {
             (r.width() - meta_w).max(40.0),
             &title,
             FontId::proportional(11.0),
-            if active { MUTED } else { DIM },
+            if active {
+                Color32::from_rgb(0xBC, 0xBC, 0xBC)
+            } else {
+                DIM
+            },
         );
         hairline(ui);
     }
@@ -841,7 +930,7 @@ impl AePanelApp {
                         } else {
                             "Select all"
                         },
-                        AE_BLUE,
+                        AE_BLUE_HOV,
                     ) {
                         if all_checked {
                             next_checked = vec![0];
@@ -853,12 +942,11 @@ impl AePanelApp {
             });
         });
 
-        let avail_h = (ui.available_height() - 34.0).max(56.0);
-        ScrollArea::vertical()
-            .id_salt("ae_audio_rows")
-            .max_height(avail_h)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
+        // Exact vertical budget: avail_h + 6px + 1px hairline + 6px + 24px footer = available_height()
+        let avail_h = (ui.available_height() - 37.0).max(56.0);
+        ui.allocate_ui(Vec2::new(ui.available_width(), avail_h), |ui| {
+            ui.set_min_height(avail_h);
+            dark_scroll_area(ui, "ae_audio_rows", avail_h, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 for (i, s) in audio_streams.iter().enumerate() {
                     let is_checked = next_checked.contains(&i);
@@ -893,8 +981,9 @@ impl AePanelApp {
                         .join(" · ");
 
                     let w = ui.available_width();
-                    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 38.0), Sense::click());
-                    if resp.hovered() {
+                    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 40.0), Sense::click());
+                    let hovered = resp.hovered();
+                    if hovered {
                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                         ui.painter().rect_filled(r, 2.0, HOVER);
                     }
@@ -908,9 +997,9 @@ impl AePanelApp {
                         }
                     }
 
-                    // AE-style crisp 13x13 checkbox
+                    // Crisp 13x13 AE checkbox
                     let cb = Rect::from_center_size(
-                        Pos2::new(r.left() + 9.0, r.center().y),
+                        Pos2::new(r.left() + 8.5, r.center().y),
                         Vec2::new(13.0, 13.0),
                     );
                     if is_checked {
@@ -926,7 +1015,14 @@ impl AePanelApp {
                             cb,
                             CornerRadius::same(2),
                             FIELD,
-                            Stroke::new(1.0_f32, BORDER),
+                            Stroke::new(
+                                1.0_f32,
+                                if hovered {
+                                    Color32::from_rgb(0x52, 0x52, 0x52)
+                                } else {
+                                    BORDER
+                                },
+                            ),
                             StrokeKind::Inside,
                         );
                     }
@@ -935,7 +1031,7 @@ impl AePanelApp {
                     let text_w = (r.width() - 26.0 - badge_w).max(40.0);
                     paint_clipped(
                         ui,
-                        Pos2::new(r.left() + 23.0, r.top() + 12.0),
+                        Pos2::new(r.left() + 23.0, r.top() + 13.0),
                         text_w,
                         &label,
                         FontId::proportional(11.5),
@@ -947,7 +1043,7 @@ impl AePanelApp {
                     );
                     paint_clipped(
                         ui,
-                        Pos2::new(r.left() + 23.0, r.top() + 26.0),
+                        Pos2::new(r.left() + 23.0, r.top() + 27.0),
                         text_w,
                         &meta,
                         FontId::proportional(10.0),
@@ -956,15 +1052,14 @@ impl AePanelApp {
 
                     if is_active {
                         ui.painter().text(
-                            Pos2::new(r.right() - 4.0, r.center().y),
+                            Pos2::new(r.right() - 2.0, r.center().y),
                             Align2::RIGHT_CENTER,
                             "Active",
                             FontId::proportional(10.0),
-                            AE_BLUE,
+                            AE_BLUE_HOV,
                         );
                     }
 
-                    // Subtle bottom hairline
                     ui.painter().line_segment(
                         [
                             Pos2::new(r.left(), r.bottom() - 0.5),
@@ -974,6 +1069,7 @@ impl AePanelApp {
                     );
                 }
             });
+        });
 
         if self.audio_checked.len() >= 64 && !self.audio_checked.contains_key(&af.path) {
             self.audio_checked.retain(|k, _| *k == af.path);
@@ -983,7 +1079,7 @@ impl AePanelApp {
 
         hairline(ui);
 
-        // Explicit bottom action bar: zero accidental triggers, clear Mix / Apply / + Layers
+        // Explicit bottom action bar
         let n_sel = next_checked.len();
         let can_apply = n_sel > 0;
         let can_layers = n_sel > 0 && self.snap.comp_name.is_some();
@@ -1000,37 +1096,42 @@ impl AePanelApp {
             "+ Layer".to_owned()
         };
 
-        ui.horizontal(|ui| {
-            ui.add_enabled_ui(can_layers, |ui| {
-                if quiet_btn(ui, &layer_lbl, false) {
-                    self.bridge.submit(AeAction::AddAudioLayers {
-                        source_path: af.path.clone(),
-                        item_id: af.item_id,
-                        tracks: next_checked.clone(),
-                        duration_secs,
-                        layer_index: af.layer_index,
-                    });
-                }
-            });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if accent_btn(ui, &primary_lbl, can_apply) {
-                    let selection = AudioTrackSelection::from_indices(next_checked.clone());
-                    let scale = if af.layer_stretch.abs() > 0.01 {
-                        100.0 / af.layer_stretch
-                    } else {
-                        1.0
-                    };
-                    let prewarm_secs = ((af.layer_in_point - af.layer_start_time) * scale).max(0.0);
-                    self.bridge.submit(AeAction::ApplyAudioSelection {
-                        source_path: af.path.clone(),
-                        item_id: af.item_id,
-                        selection,
-                        duration_secs,
-                        layer_index: af.layer_index,
-                        prewarm_secs,
-                    });
-                }
-            });
+        let (foot_r, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
+        let mut foot_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(foot_r)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        foot_ui.add_enabled_ui(can_layers, |ui| {
+            if quiet_btn(ui, &layer_lbl, false) {
+                self.bridge.submit(AeAction::AddAudioLayers {
+                    source_path: af.path.clone(),
+                    item_id: af.item_id,
+                    tracks: next_checked.clone(),
+                    duration_secs,
+                    layer_index: af.layer_index,
+                });
+            }
+        });
+        foot_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if accent_btn(ui, &primary_lbl, can_apply) {
+                let selection = AudioTrackSelection::from_indices(next_checked.clone());
+                let scale = if af.layer_stretch.abs() > 0.01 {
+                    100.0 / af.layer_stretch
+                } else {
+                    1.0
+                };
+                let prewarm_secs = ((af.layer_in_point - af.layer_start_time) * scale).max(0.0);
+                self.bridge.submit(AeAction::ApplyAudioSelection {
+                    source_path: af.path.clone(),
+                    item_id: af.item_id,
+                    selection,
+                    duration_secs,
+                    layer_index: af.layer_index,
+                    prewarm_secs,
+                });
+            }
         });
     }
 
@@ -1078,8 +1179,6 @@ impl AePanelApp {
             self.selected_sub_stream = 0;
         }
 
-        // Compute the active clip's source time window so extraction only seeks & reads
-        // that cut (e.g. ~3 MB / ~60 ms instead of scanning a whole 1 GB MKV episode!).
         let total_dur = self
             .active_probe()
             .and_then(|p| p.duration_secs)
@@ -1113,7 +1212,6 @@ impl AePanelApp {
             }
         };
 
-        // Auto-sync / auto-extract the selected embedded track in both Embedded and Text layer modes.
         let mut sub_extract_err: Option<String> = None;
         if !self.loaded_cues_from_file
             && !embedded_subs.is_empty()
@@ -1145,44 +1243,197 @@ impl AePanelApp {
             }
         }
 
-        // ── Aligned AE Effect-Controls Property Block (shared 68px label axis) ──
+        // Memoize clip-trimmed cues + word count.
+        let has_live_layer = !self.snap.sub_layers.is_empty();
+        let next_sig: ScopedSubSig = (
+            active_footage.as_ref().map(|af| af.path.clone()),
+            self.loaded_cues.len(),
+            self.loaded_cues_label.clone(),
+            self.loaded_cues_from_file,
+            active_footage.as_ref().and_then(|af| af.layer_index),
+            active_footage
+                .as_ref()
+                .map_or(0, |af| (af.layer_start_time * 1000.0).round() as i64),
+            active_footage
+                .as_ref()
+                .map_or(0, |af| (af.layer_in_point * 1000.0).round() as i64),
+            active_footage
+                .as_ref()
+                .map_or(0, |af| (af.layer_out_point * 1000.0).round() as i64),
+            active_footage
+                .as_ref()
+                .map_or(10000, |af| (af.layer_stretch * 100.0).round() as i64),
+        );
+        if self.scoped_sub_sig.as_ref() != Some(&next_sig) {
+            self.scoped_cues = if self.loaded_cues.is_empty() {
+                Vec::new()
+            } else if let Some(af) = &active_footage
+                && af.layer_index.is_some()
+                && af.layer_out_point > af.layer_in_point + 0.01
+            {
+                clip_cues_to_layer(
+                    &self.loaded_cues,
+                    af.layer_start_time,
+                    af.layer_in_point,
+                    af.layer_out_point,
+                    af.layer_stretch,
+                )
+            } else {
+                self.loaded_cues.clone()
+            };
+            self.scoped_word_count = if self.scoped_cues.is_empty() {
+                0
+            } else {
+                sub_cues::split_cues_into_words(&self.scoped_cues).len()
+            };
+            self.scoped_sub_sig = Some(next_sig);
+        }
+        let ready_count = if self.scoped_cues.is_empty() {
+            0
+        } else if self.sub_word_mode {
+            self.scoped_word_count
+        } else {
+            self.scoped_cues.len()
+        };
+        let is_embedded_active = active_footage
+            .as_ref()
+            .is_some_and(|af| self.snap.embedded_sub_items.contains(&af.item_id));
+        let has_any_content = has_live_layer
+            || is_embedded_active
+            || !self.scoped_cues.is_empty()
+            || !embedded_subs.is_empty();
+
+        let card_bg = Color32::from_rgb(0x2B, 0x2B, 0x2B);
+        let card_hov = Color32::from_rgb(0x32, 0x32, 0x32);
+        let chip_bg = Color32::from_rgb(0x1E, 0x1E, 0x1E);
+        let track_bg = Color32::from_rgb(0x1B, 0x1B, 0x1B);
+
         let mut pick_file_clicked = false;
         let mut track_changed_to: Option<usize> = None;
-        let selected_label = if self.loaded_cues_from_file && !self.loaded_cues_label.is_empty() {
-            self.loaded_cues_label.clone()
-        } else if let Some((_, lbl)) = embedded_subs.get(self.selected_sub_stream) {
-            lbl.clone()
-        } else {
-            "No embedded track".to_owned()
-        };
 
-        prop_row(ui, "Source", |ui| {
-            let file_btn_w = 48.0;
-            let combo_w = (ui.available_width() - file_btn_w - 6.0).max(76.0);
-            ui.scope(|ui| {
-                ui.spacing_mut().button_padding = Vec2::new(6.0, 2.0);
-                ui.visuals_mut().widgets.inactive.bg_fill = FIELD;
-                ui.visuals_mut().widgets.inactive.weak_bg_fill = FIELD;
-                ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER);
-                egui::ComboBox::from_id_salt("ae_sub_src_combo")
-                    .width(combo_w)
-                    .truncate()
-                    .selected_text(RichText::new(&selected_label).size(11.0).color(
-                        if !embedded_subs.is_empty() || self.loaded_cues_from_file {
-                            TEXT
-                        } else {
-                            DIM
-                        },
-                    ))
-                    .show_ui(ui, |ui| {
-                        ui.set_min_width(combo_w.max(150.0));
-                        if embedded_subs.is_empty() {
-                            ui.label(
-                                RichText::new("No embedded subtitle tracks")
-                                    .size(11.0)
-                                    .color(MUTED),
-                            );
-                        } else {
+        // ── Calm Centered Empty State ──
+        if !has_any_content && self.extracting_sub_key.is_none() {
+            if active_footage.is_none() && self.snap.comp_name.is_none() {
+                quiet_empty(ui, "Select a video layer or footage item in After Effects.");
+                return;
+            }
+            let h = ui.available_height();
+            let w = ui.available_width();
+            ui.allocate_ui_with_layout(Vec2::new(w, h), Layout::top_down(Align::Center), |ui| {
+                ui.add_space((h * 0.32).max(36.0));
+                ui.label(
+                    RichText::new("No subtitles on this clip")
+                        .size(12.0)
+                        .color(TEXT),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Import an .SRT or .ASS file to add captions.")
+                        .size(10.5)
+                        .color(MUTED),
+                );
+                ui.add_space(14.0);
+                if accent_btn(ui, "+ Import .SRT / .ASS", true) {
+                    pick_file_clicked = true;
+                }
+            });
+            if pick_file_clicked && let Some(file) = ars::pick_subtitle_file() {
+                match sub_cues::parse_subtitle_file(&file) {
+                    Ok(cues) => {
+                        let n = cues.len();
+                        self.loaded_cues = cues;
+                        self.loaded_cues_label = file
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        self.loaded_cues_from_file = true;
+                        self.toast(format!("Loaded {n} cues"), false);
+                    }
+                    Err(e) => self.toast(e, true),
+                }
+            }
+            return;
+        }
+
+        // ── Top Source Row (soft tonal chips, zero harsh border clutter) ──
+        ui.spacing_mut().item_spacing.y = 6.0;
+        {
+            let w = ui.available_width();
+            let (bar_r, _) = ui.allocate_exact_size(Vec2::new(w, 24.0), Sense::hover());
+            let import_w = 60.0;
+            let imp_r =
+                Rect::from_min_max(Pos2::new(bar_r.right() - import_w, bar_r.top()), bar_r.max);
+            let imp_resp = ui.interact(imp_r, Id::new("ae_sub_imp_btn"), Sense::click());
+            if imp_resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            ui.painter().rect_filled(
+                imp_r,
+                3.0,
+                if imp_resp.hovered() {
+                    card_hov
+                } else {
+                    card_bg
+                },
+            );
+            ui.painter().text(
+                imp_r.center(),
+                Align2::CENTER_CENTER,
+                "+ Import",
+                FontId::proportional(10.5),
+                if self.loaded_cues_from_file {
+                    AE_BLUE_HOV
+                } else {
+                    TEXT
+                },
+            );
+            if imp_resp.clicked() {
+                pick_file_clicked = true;
+            }
+
+            let left_r = Rect::from_min_max(
+                bar_r.min,
+                Pos2::new(
+                    (imp_r.left() - 6.0).max(bar_r.left() + 40.0),
+                    bar_r.bottom(),
+                ),
+            );
+            let mut lui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(left_r)
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            if !embedded_subs.is_empty() {
+                let cur_lbl = if self.loaded_cues_from_file && !self.loaded_cues_label.is_empty() {
+                    self.loaded_cues_label.as_str()
+                } else {
+                    embedded_subs
+                        .get(self.selected_sub_stream)
+                        .map(|(_, l)| l.as_str())
+                        .unwrap_or("Track")
+                };
+                lui.scope(|ui| {
+                    ui.spacing_mut().interact_size.y = 24.0;
+                    ui.spacing_mut().button_padding = Vec2::new(8.0, 4.0);
+                    ui.visuals_mut().widgets.inactive.bg_fill = card_bg;
+                    ui.visuals_mut().widgets.inactive.weak_bg_fill = card_bg;
+                    ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::NONE;
+                    ui.visuals_mut().widgets.hovered.bg_fill = card_hov;
+                    ui.visuals_mut().widgets.hovered.weak_bg_fill = card_hov;
+                    ui.visuals_mut().widgets.hovered.bg_stroke =
+                        Stroke::new(1.0_f32, Color32::from_rgb(0x42, 0x42, 0x42));
+                    ui.visuals_mut().widgets.open.bg_fill = card_hov;
+                    ui.visuals_mut().widgets.open.weak_bg_fill = card_hov;
+                    ui.visuals_mut().widgets.open.bg_stroke = Stroke::new(1.0_f32, AE_BLUE);
+                    ui.visuals_mut().widgets.inactive.corner_radius = CornerRadius::same(3);
+                    ui.visuals_mut().widgets.hovered.corner_radius = CornerRadius::same(3);
+                    ui.visuals_mut().widgets.open.corner_radius = CornerRadius::same(3);
+                    egui::ComboBox::from_id_salt("ae_sub_src_combo")
+                        .width(left_r.width())
+                        .truncate()
+                        .selected_text(RichText::new(cur_lbl).size(10.5).color(TEXT))
+                        .show_ui(ui, |ui| {
+                            ui.set_min_width(176.0);
                             for (idx, lbl) in &embedded_subs {
                                 let sel =
                                     !self.loaded_cues_from_file && self.selected_sub_stream == *idx;
@@ -1193,22 +1444,29 @@ impl AePanelApp {
                                     track_changed_to = Some(*idx);
                                 }
                             }
-                        }
-                        if self.loaded_cues_from_file && !self.loaded_cues_label.is_empty() {
-                            ui.separator();
-                            let _ = ui.selectable_label(
-                                true,
-                                RichText::new(&self.loaded_cues_label)
-                                    .size(11.0)
-                                    .color(AE_BLUE),
-                            );
-                        }
-                    });
-            });
-            if quiet_btn(ui, "File…", self.loaded_cues_from_file) {
-                pick_file_clicked = true;
+                        });
+                });
+            } else if self.loaded_cues_from_file && !self.loaded_cues_label.is_empty() {
+                ui.painter().rect_filled(left_r, 5.0, card_bg);
+                paint_clipped(
+                    &lui,
+                    Pos2::new(left_r.left() + 8.0, left_r.center().y),
+                    (left_r.width() - 14.0).max(20.0),
+                    &self.loaded_cues_label,
+                    FontId::proportional(10.5),
+                    TEXT,
+                );
+            } else {
+                let heading = if has_live_layer {
+                    format!("{} cues", self.snap.sub_layers.len())
+                } else if is_embedded_active {
+                    "Embedded active".to_owned()
+                } else {
+                    "Subtitles".to_owned()
+                };
+                lui.label(RichText::new(heading).size(11.0).color(MUTED));
             }
-        });
+        }
 
         if let Some(new_idx) = track_changed_to {
             self.selected_sub_stream = new_idx;
@@ -1254,208 +1512,927 @@ impl AePanelApp {
             }
         }
 
-        prop_row(ui, "Output", |ui| {
-            if let Some(emb) = inline_toggle(
-                ui,
-                "ae_sub_mode",
-                &[(true, "Embedded"), (false, "Text layer")],
-                self.sub_embedded_mode,
-            ) {
-                self.sub_embedded_mode = emb;
-            }
-        });
+        const STYLE_DIRTY_SIZE: u8 = 1 << 0;
+        const STYLE_DIRTY_Y: u8 = 1 << 1;
+        const STYLE_DIRTY_OUTLINE: u8 = 1 << 2;
+        const STYLE_DIRTY_WRAP: u8 = 1 << 3;
 
-        if !self.sub_embedded_mode {
-            prop_row(ui, "Split", |ui| {
-                if let Some(w) = inline_toggle(
-                    ui,
-                    "ae_sub_split",
-                    &[(false, "Lines"), (true, "Words")],
-                    self.sub_word_mode,
-                ) {
-                    self.sub_word_mode = w;
-                }
-            });
-        }
-
-        let mut style_changed = false;
-        prop_row(ui, "Size / Y", |ui| {
-            style_changed |= ae_scrub(ui, &mut self.sub_font_size, 14.0..=160.0, "px");
-            ui.label(RichText::new("/").size(10.5).color(DIM));
-            style_changed |= ae_scrub(ui, &mut self.sub_y_percent, 10.0..=98.0, "%");
-            ui.add_space(10.0);
-            ui.label(RichText::new("Outline").size(11.0).color(MUTED));
-            style_changed |= ae_scrub(ui, &mut self.sub_outline, 0.0..=12.0, "px");
-        });
-        if style_changed
-            && (!self.snap.sub_layers.is_empty() || !self.snap.embedded_sub_items.is_empty())
-        {
-            self.bridge.submit(AeAction::UpdateSubtitleStyle {
-                font_size: self.sub_font_size,
-                y_percent: self.sub_y_percent,
-                outline: self.sub_outline,
-            });
-        }
-
-        // Anchored full-width proportional preview stage
-        {
-            let comp_w = active_footage
-                .as_ref()
-                .map(|af| af.width)
-                .filter(|&v| v > 16)
-                .unwrap_or(self.snap.comp_width.max(1920)) as f32;
-            let comp_h = active_footage
-                .as_ref()
-                .map(|af| af.height)
-                .filter(|&v| v > 16)
-                .unwrap_or(self.snap.comp_height.max(1080)) as f32;
-            let sample_line = self
+        let show_wrap = !self.sub_embedded_mode && !self.sub_word_mode;
+        let show_split = !self.sub_embedded_mode && !self.loaded_cues.is_empty();
+        let show_font = !self.sub_embedded_mode;
+        // Reflect active live layer font automatically unless user explicitly picked one.
+        if has_live_layer
+            && let Some(live_font) = self
                 .snap
                 .sub_layers
-                .first()
-                .map(|s| s.text.as_str())
-                .or_else(|| self.loaded_cues.first().map(|c| c.text.as_str()))
-                .unwrap_or("Sample subtitle preview")
-                .lines()
-                .next()
-                .unwrap_or("Sample subtitle preview");
-
-            let avail_w = ui.available_width();
-            let stage_h = (avail_w * (comp_h / comp_w.max(1.0))).clamp(64.0, 96.0);
-            let (slot, _) = ui.allocate_exact_size(Vec2::new(avail_w, stage_h), Sense::hover());
-            ui.painter().rect(
-                slot,
-                2.0,
-                BG_TOP,
-                Stroke::new(1.0_f32, HAIRLINE),
-                StrokeKind::Inside,
-            );
-            let inner = slot.shrink(4.0);
-            let ar = (comp_w / comp_h.max(1.0)).clamp(0.45, 2.8);
-            let (fw, fh) = if inner.width() / inner.height().max(1.0) > ar {
-                (inner.height() * ar, inner.height())
-            } else {
-                (inner.width(), inner.width() / ar)
-            };
-            let frame_r = Rect::from_center_size(inner.center(), Vec2::new(fw, fh));
-            ui.painter().rect(
-                frame_r,
-                1.0,
-                Color32::from_rgb(0x11, 0x11, 0x11),
-                Stroke::new(1.0_f32, BORDER),
-                StrokeKind::Inside,
-            );
-            let y_line = frame_r.top() + fh * (self.sub_y_percent / 100.0).clamp(0.1, 0.98);
-            ui.painter().line_segment(
-                [
-                    Pos2::new(frame_r.left() + 1.0, y_line),
-                    Pos2::new(frame_r.left() + 6.0, y_line),
-                ],
-                Stroke::new(1.0_f32, AE_BLUE),
-            );
-            ui.painter().line_segment(
-                [
-                    Pos2::new(frame_r.right() - 6.0, y_line),
-                    Pos2::new(frame_r.right() - 1.0, y_line),
-                ],
-                Stroke::new(1.0_f32, AE_BLUE),
-            );
-            let scale_y = fh / comp_h.max(1.0);
-            let preview_px = (self.sub_font_size * scale_y).clamp(6.5, fh * 0.48);
-            let font = FontId::proportional(preview_px);
-            let clipped_painter = ui.painter().with_clip_rect(frame_r.shrink(2.0));
-            let pos = Pos2::new(frame_r.center().x, y_line);
-            if self.sub_outline > 0.05 {
-                let off = (self.sub_outline * scale_y).clamp(0.6, 2.2);
-                for (dx, dy) in [(-off, 0.0), (off, 0.0), (0.0, -off), (0.0, off)] {
-                    clipped_painter.text(
-                        Pos2::new(pos.x + dx, pos.y + dy),
-                        Align2::CENTER_BOTTOM,
-                        sample_line,
-                        font.clone(),
-                        Color32::BLACK,
-                    );
-                }
-            }
-            clipped_painter.text(
-                pos,
-                Align2::CENTER_BOTTOM,
-                sample_line,
-                font,
-                Color32::WHITE,
-            );
+                .iter()
+                .find(|s| !s.font.is_empty())
+                .map(|s| s.font.as_str())
+            && self.sub_font_ps.is_empty()
+        {
+            self.sub_font_ps = live_font.to_owned();
         }
+        // Flat Figma inspector section: Mode (+ Split) (+ Font) + 2x2 scrubs
+        let insp_h =
+            78.0 + if show_split { 26.0 } else { 0.0 } + if show_font { 26.0 } else { 0.0 };
+        let footer_h = 24.0;
+        // Exact vertical budget: list_h + 6px + 1px hairline + 6px + insp_h + 6px + 1px hairline + 6px + 24px footer
+        let list_h = (ui.available_height() - insp_h - footer_h - 26.0).max(60.0);
+
+        let mut dirty_text_edits: Vec<(i32, i32, String)> = Vec::new();
+        let mut dirty_size_edits: Vec<(i32, i32, f32)> = Vec::new();
+        let mut pending_commit_text: Option<(i32, i32, String)> = None;
+        let mut pending_commit_size: Option<(i32, i32, f32)> = None;
+        let mut cancel_edit = false;
+        let mut toggle_edit_cue: Option<(i32, i32, String)> = None;
+
+        // ── Elevated Cue Cards (crisp 3px tonal surfaces, zero nested pills) ──
+        ui.spacing_mut().item_spacing.y = 6.0;
+        ui.allocate_ui(Vec2::new(ui.available_width(), list_h), |ui| {
+            ui.set_min_height(list_h);
+            if has_live_layer && !self.sub_embedded_mode {
+                let layers = self.snap.sub_layers.clone();
+                dark_scroll_area(ui, "ae_sub_live_cards", list_h, |ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    for sub in &layers {
+                        let cue_key = (sub.layer_index, sub.key_index);
+                        let is_editing = self.editing_sub_cue == Some(cue_key);
+                        let draft = self
+                            .sub_drafts
+                            .entry(cue_key)
+                            .or_insert_with(|| sub.text.clone());
+                        let base_fs = if sub.font_size > 0.0 {
+                            sub.font_size
+                        } else {
+                            self.sub_font_size
+                        };
+                        let cue_fs = self.sub_cue_sizes.entry(cue_key).or_insert(base_fs);
+                        let has_custom_fs = (base_fs - self.sub_font_size).abs() >= 0.5;
+                        let w = ui.available_width();
+
+                        if is_editing {
+                            let edit_id = Id::new(("sub_edit", cue_key));
+                            let esc_pressed = ui.input_mut(|i| {
+                                i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+                            });
+                            let enter_pressed =
+                                ui.memory(|m| m.has_focus(edit_id)) && consume_plain_enter(ui);
+                            let inner_w = (w - 20.0).max(60.0);
+                            let wrap_job = egui::text::LayoutJob::simple(
+                                draft.clone(),
+                                FontId::proportional(11.5),
+                                TEXT,
+                                inner_w - 16.0,
+                            );
+                            let wrapped_galley = ui.fonts_mut(|f| f.layout_job(wrap_job));
+                            let edit_box_h = (wrapped_galley.size().y + 11.0).max(26.0);
+                            let row_h = 8.0 + 22.0 + 6.0 + edit_box_h + 6.0 + 22.0 + 8.0;
+                            let (cr, _) =
+                                ui.allocate_exact_size(Vec2::new(w, row_h), Sense::hover());
+                            ui.painter().rect(
+                                cr,
+                                3.0,
+                                card_hov,
+                                Stroke::new(1.0_f32, Color32::from_rgb(0x44, 0x44, 0x44)),
+                                StrokeKind::Inside,
+                            );
+
+                            let top_r = Rect::from_min_size(
+                                Pos2::new(cr.left() + 10.0, cr.top() + 8.0),
+                                Vec2::new(inner_w, 22.0),
+                            );
+                            ui.painter().text(
+                                Pos2::new(top_r.left(), top_r.center().y),
+                                Align2::LEFT_CENTER,
+                                sub_cues::format_cue_time(sub.in_point),
+                                FontId::proportional(9.5),
+                                Color32::from_rgb(0x70, 0xB2, 0xF5),
+                            );
+                            let sz_chip = Rect::from_min_size(
+                                Pos2::new(top_r.right() - 80.0, top_r.top()),
+                                Vec2::new(80.0, 22.0),
+                            );
+                            let sr_sz = figma_scrub_cell(
+                                ui,
+                                sz_chip,
+                                ("sub_sz", cue_key),
+                                "Size",
+                                cue_fs,
+                                14.0..=160.0,
+                                "px",
+                                TRACK_WELL,
+                            );
+                            if sr_sz.changed {
+                                self.sub_cue_size_dirty.insert(cue_key, *cue_fs);
+                            }
+                            if sr_sz.commit
+                                && let Some(new_fs) = self.sub_cue_size_dirty.remove(&cue_key)
+                                && (new_fs - base_fs).abs() >= 0.25
+                            {
+                                pending_commit_size =
+                                    Some((sub.layer_index, sub.key_index, new_fs));
+                            }
+
+                            let box_r = Rect::from_min_size(
+                                Pos2::new(cr.left() + 10.0, top_r.bottom() + 6.0),
+                                Vec2::new(inner_w, edit_box_h),
+                            );
+                            ui.painter().rect(
+                                box_r,
+                                2.0,
+                                FIELD,
+                                Stroke::new(1.0_f32, AE_BLUE),
+                                StrokeKind::Inside,
+                            );
+                            let text_r = box_r.shrink2(Vec2::new(8.0, 5.5));
+                            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(text_r));
+                            let te = child
+                                .add(
+                                    egui::TextEdit::multiline(draft)
+                                        .id(edit_id)
+                                        .frame(false)
+                                        .margin(egui::Margin::ZERO)
+                                        .return_key(Some(egui::KeyboardShortcut::new(
+                                            egui::Modifiers::SHIFT,
+                                            egui::Key::Enter,
+                                        )))
+                                        .desired_rows(1)
+                                        .desired_width(text_r.width())
+                                        .font(FontId::proportional(11.5))
+                                        .text_color(TEXT),
+                                )
+                                .on_hover_text(
+                                    "Enter: Save · Shift+Enter: New line · Esc: Cancel",
+                                );
+                            if self.focus_edit_once {
+                                te.request_focus();
+                                self.focus_edit_once = false;
+                            }
+
+                            let bot_r = Rect::from_min_size(
+                                Pos2::new(cr.left() + 10.0, box_r.bottom() + 6.0),
+                                Vec2::new(inner_w, 22.0),
+                            );
+                            let mut bot_ui = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(bot_r)
+                                    .layout(Layout::right_to_left(Align::Center)),
+                            );
+                            bot_ui.spacing_mut().item_spacing.x = 10.0;
+                            let save_clicked = {
+                                let (br, resp) = bot_ui
+                                    .allocate_exact_size(Vec2::new(48.0, 22.0), Sense::click());
+                                let resp = resp.on_hover_text("Save (Enter)");
+                                if resp.hovered() {
+                                    bot_ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                }
+                                bot_ui.painter().rect_filled(
+                                    br,
+                                    3.0,
+                                    if resp.hovered() { AE_BLUE_HOV } else { AE_BLUE },
+                                );
+                                bot_ui.painter().text(
+                                    br.center(),
+                                    Align2::CENTER_CENTER,
+                                    "Save",
+                                    FontId::proportional(10.5),
+                                    Color32::WHITE,
+                                );
+                                resp.clicked()
+                            };
+                            let cancel_clicked = ghost_link(&mut bot_ui, "Cancel", MUTED);
+
+                            if esc_pressed || cancel_clicked {
+                                te.surrender_focus();
+                                cancel_edit = true;
+                            } else if enter_pressed || save_clicked {
+                                te.surrender_focus();
+                                pending_commit_text =
+                                    Some((sub.layer_index, sub.key_index, draft.clone()));
+                                self.editing_sub_cue = None;
+                            }
+                            if *draft != sub.text && !esc_pressed && !cancel_clicked {
+                                dirty_text_edits.push((
+                                    sub.layer_index,
+                                    sub.key_index,
+                                    draft.clone(),
+                                ));
+                            }
+                            if let Some(&dirty_fs) = self.sub_cue_size_dirty.get(&cue_key)
+                                && (dirty_fs - base_fs).abs() >= 0.25
+                            {
+                                dirty_size_edits.push((sub.layer_index, sub.key_index, dirty_fs));
+                            }
+                        } else {
+                            let inner_w = (w - 18.0).max(60.0);
+                            let wrap_job = egui::text::LayoutJob::simple(
+                                sub.text.clone(),
+                                FontId::proportional(11.5),
+                                Color32::from_rgb(0xEC, 0xEC, 0xEC),
+                                inner_w,
+                            );
+                            let wrapped_galley = ui.fonts_mut(|f| f.layout_job(wrap_job));
+                            let card_row_h = 7.0 + 14.0 + 2.5 + wrapped_galley.size().y + 7.5;
+                            let (rr, rresp) =
+                                ui.allocate_exact_size(Vec2::new(w, card_row_h), Sense::click());
+                            let hovered = rresp.hovered();
+                            ui.painter().rect_filled(
+                                rr,
+                                3.0,
+                                if hovered { card_hov } else { card_bg },
+                            );
+
+                            // Card meta row: clickable timecode + plain custom size readout + quiet actions
+                            let ts_str = sub_cues::format_cue_time(sub.in_point);
+                            let ts_g = ui.painter().layout_no_wrap(
+                                ts_str,
+                                FontId::proportional(9.5),
+                                Color32::from_rgb(0x70, 0xB2, 0xF5),
+                            );
+                            let ts_r = Rect::from_min_size(
+                                Pos2::new(rr.left() + 10.0, rr.top() + 5.5),
+                                Vec2::new(ts_g.size().x + 2.0, 14.0),
+                            );
+                            let ts_resp = ui
+                                .interact(ts_r, Id::new(("sub_ts", cue_key)), Sense::click())
+                                .on_hover_text("Jump playhead");
+                            if ts_resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            ui.painter().galley(
+                                Pos2::new(ts_r.left(), ts_r.center().y - ts_g.size().y * 0.5),
+                                ts_g,
+                                if ts_resp.hovered() {
+                                    Color32::from_rgb(0x98, 0xCD, 0xFF)
+                                } else {
+                                    Color32::from_rgb(0x6E, 0xAE, 0xF0)
+                                },
+                            );
+                            if has_custom_fs {
+                                ui.painter().text(
+                                    Pos2::new(ts_r.right() + 5.0, ts_r.center().y),
+                                    Align2::LEFT_CENTER,
+                                    format!("· {:.0}px", base_fs),
+                                    FontId::proportional(9.5),
+                                    MUTED,
+                                );
+                            }
+
+                            let del_r = Rect::from_center_size(
+                                Pos2::new(rr.right() - 16.0, ts_r.center().y),
+                                Vec2::new(17.0, 17.0),
+                            );
+                            let ed_r = Rect::from_center_size(
+                                Pos2::new(del_r.left() - 11.5, ts_r.center().y),
+                                Vec2::new(17.0, 17.0),
+                            );
+                            let ed_resp = ui
+                                .interact(ed_r, Id::new(("sub_ed_btn", cue_key)), Sense::click())
+                                .on_hover_text("Edit cue");
+                            if ed_resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                ui.painter().rect_filled(
+                                    ed_r,
+                                    2.0,
+                                    Color32::from_rgb(0x3E, 0x3E, 0x3E),
+                                );
+                            }
+                            let del_resp = ui
+                                .interact(del_r, Id::new(("sub_del", cue_key)), Sense::click())
+                                .on_hover_text("Delete cue");
+                            if del_resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                ui.painter().rect_filled(
+                                    del_r,
+                                    2.0,
+                                    Color32::from_rgb(0x3D, 0x26, 0x26),
+                                );
+                            }
+                            let row_hot = hovered || ed_resp.hovered() || del_resp.hovered();
+                            paint_pencil_icon(
+                                ui.painter(),
+                                ed_r.center(),
+                                if ed_resp.hovered() {
+                                    Color32::WHITE
+                                } else if row_hot {
+                                    Color32::from_rgb(0xC2, 0xC2, 0xC2)
+                                } else {
+                                    Color32::from_rgb(0x78, 0x78, 0x78)
+                                },
+                            );
+                            paint_close_icon(
+                                ui.painter(),
+                                del_r.center(),
+                                if del_resp.hovered() {
+                                    DANGER
+                                } else if row_hot {
+                                    Color32::from_rgb(0xB2, 0xB2, 0xB2)
+                                } else {
+                                    Color32::from_rgb(0x6E, 0x6E, 0x6E)
+                                },
+                            );
+
+                            if del_resp.clicked() {
+                                self.bridge.submit(AeAction::DeleteSubtitle {
+                                    layer_index: sub.layer_index,
+                                    key_index: sub.key_index,
+                                });
+                            }
+                            if ed_resp.clicked()
+                                || (rresp.clicked() && !ts_resp.hovered() && !del_resp.hovered())
+                            {
+                                toggle_edit_cue =
+                                    Some((sub.layer_index, sub.key_index, sub.text.clone()));
+                            }
+                            if ts_resp.clicked() {
+                                self.bridge
+                                    .submit(AeAction::JumpToTime { secs: sub.in_point });
+                            }
+
+                            let body_r = Rect::from_min_max(
+                                Pos2::new(rr.left() + 10.0, rr.top() + 22.0),
+                                Pos2::new(rr.right() - 10.0, rr.bottom() - 6.5),
+                            );
+                            ui.painter().with_clip_rect(body_r).galley(
+                                body_r.min,
+                                wrapped_galley,
+                                TEXT,
+                            );
+                        }
+                    }
+                });
+            } else if !self.scoped_cues.is_empty() {
+                let emb_live = self.sub_embedded_mode && is_embedded_active;
+                dark_scroll_area(ui, "ae_sub_preview_cards", list_h, |ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    for (ci_idx, c) in self.scoped_cues.iter().enumerate() {
+                        let w = ui.available_width();
+                        let inner_w = (w - 20.0).max(60.0);
+                        let txt_col = if emb_live {
+                            Color32::from_rgb(0xDE, 0xDE, 0xDE)
+                        } else {
+                            Color32::from_rgb(0xBA, 0xBA, 0xBA)
+                        };
+                        let job = egui::text::LayoutJob::simple(
+                            c.text.replace('\n', " "),
+                            FontId::proportional(11.0),
+                            txt_col,
+                            inner_w,
+                        );
+                        let g = ui.fonts_mut(|f| f.layout_job(job));
+                        let row_h = 7.0 + 13.0 + 2.5 + g.size().y + 6.5;
+                        let (rr, rresp) =
+                            ui.allocate_exact_size(Vec2::new(w, row_h), Sense::hover());
+                        ui.painter().rect_filled(
+                            rr,
+                            3.0,
+                            if rresp.hovered() { card_hov } else { card_bg },
+                        );
+                        let ts_str = sub_cues::format_cue_time(c.start_secs);
+                        let ts_col = if emb_live {
+                            Color32::from_rgb(0x6E, 0xAE, 0xF0)
+                        } else {
+                            MUTED
+                        };
+                        let ts_g =
+                            ui.painter()
+                                .layout_no_wrap(ts_str, FontId::proportional(9.5), ts_col);
+                        let ts_r = Rect::from_min_size(
+                            Pos2::new(rr.left() + 10.0, rr.top() + 5.5),
+                            Vec2::new(ts_g.size().x + 2.0, 14.0),
+                        );
+                        let ts_resp = ui
+                            .interact(ts_r, Id::new(("sub_pts", ci_idx)), Sense::click())
+                            .on_hover_text("Jump playhead");
+                        if ts_resp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        ui.painter().galley(
+                            Pos2::new(ts_r.left(), ts_r.center().y - ts_g.size().y * 0.5),
+                            ts_g,
+                            if ts_resp.hovered() {
+                                Color32::from_rgb(0x98, 0xCD, 0xFF)
+                            } else {
+                                ts_col
+                            },
+                        );
+                        if ts_resp.clicked() {
+                            self.bridge.submit(AeAction::JumpToTime {
+                                secs: c.start_secs,
+                            });
+                        }
+                        let body_r = Rect::from_min_max(
+                            Pos2::new(rr.left() + 10.0, rr.top() + 21.5),
+                            Pos2::new(rr.right() - 10.0, rr.bottom() - 5.5),
+                        );
+                        ui.painter()
+                            .with_clip_rect(body_r)
+                            .galley(body_r.min, g, txt_col);
+                    }
+                });
+            } else if self.extracting_sub_key.is_some() {
+                quiet_empty(ui, "Reading subtitle track…");
+            } else if sub_extract_err.is_some() {
+                quiet_empty(
+                    ui,
+                    "This track is image-based (PGS). Pick another track or import .SRT / .ASS.",
+                );
+            } else if self.sub_embedded_mode && is_embedded_active {
+                quiet_empty(
+                    ui,
+                    "Embedded subtitles are active on this video layer (no extra timeline layers).",
+                );
+            } else if self.sub_embedded_mode {
+                quiet_empty(
+                    ui,
+                    "Embedded mode renders directly on the video layer. Pick a track or import .SRT / .ASS.",
+                );
+            } else {
+                quiet_empty(ui, "No dialogue inside this trimmed clip range.");
+            }
+        });
 
         hairline(ui);
 
-        // ── Middle Body (fills remaining space above anchored footer) ──
-        let footer_h = 32.0;
-        let body_h = (ui.available_height() - footer_h).max(48.0);
+        // ── Flat Figma Inspector Section (no card-inside-card wrapper, crisp 2px recessed cells) ──
+        let mut style_commit = false;
+        let sec_w = ui.available_width();
+        let (ci, _) = ui.allocate_exact_size(Vec2::new(sec_w, insp_h), Sense::hover());
+        let gap = 6.0;
+        let tile_w = ((ci.width() - gap) * 0.5).max(80.0);
+        let sw_w = (ci.width() - 58.0).clamp(136.0, 180.0);
 
-        if self.sub_embedded_mode {
-            let is_active = active_footage
-                .as_ref()
-                .is_some_and(|af| self.snap.embedded_sub_items.contains(&af.item_id));
-            let has_source = !embedded_subs.is_empty() || !self.loaded_cues.is_empty();
+        // Row 1: Output Mode
+        let mode_y = ci.top();
+        ui.painter().text(
+            Pos2::new(ci.left(), mode_y + 11.0),
+            Align2::LEFT_CENTER,
+            "Mode",
+            FontId::proportional(10.5),
+            MUTED,
+        );
+        let mode_r =
+            Rect::from_min_size(Pos2::new(ci.right() - sw_w, mode_y), Vec2::new(sw_w, 22.0));
+        let mut mui = ui.new_child(egui::UiBuilder::new().max_rect(mode_r));
+        if let Some(emb) = pill_switch(
+            &mut mui,
+            "ae_sub_mode",
+            &[(false, "Text layer"), (true, "Embedded")],
+            self.sub_embedded_mode,
+            sw_w,
+            track_bg,
+        ) {
+            self.sub_embedded_mode = emb;
+            self.sub_mode_chosen = true;
+        }
 
-            ui.allocate_ui(Vec2::new(ui.available_width(), body_h), |ui| {
-                ui.set_min_height(body_h);
-                ui.add_space(6.0);
-                if active_footage.is_none() {
-                    ui.label(
-                        RichText::new(
-                            "Select a video layer in your Comp to render subtitles directly on the footage.",
-                        )
-                        .size(11.0)
-                        .color(MUTED),
-                    );
-                } else if !has_source {
-                    ui.label(
-                        RichText::new(
-                            "No embedded subtitle track in this clip. Click File… to load .SRT or .ASS.",
-                        )
-                        .size(11.0)
-                        .color(MUTED),
-                    );
-                } else {
-                    if is_active {
-                        ui.horizontal(|ui| {
-                            let (dr, _) = ui.allocate_exact_size(Vec2::new(8.0, 12.0), Sense::hover());
-                            ui.painter().circle_filled(dr.center(), 3.0, AE_BLUE);
-                            ui.label(
-                                RichText::new("Active in Effect Controls")
-                                    .size(11.0)
-                                    .color(TEXT),
+        // Row 2 (Text layer mode only): Cue Split
+        let mut cursor_y = mode_y + 22.0;
+        if show_split {
+            let split_y = cursor_y + 4.0;
+            ui.painter().text(
+                Pos2::new(ci.left(), split_y + 11.0),
+                Align2::LEFT_CENTER,
+                "Split",
+                FontId::proportional(10.5),
+                MUTED,
+            );
+            let split_r =
+                Rect::from_min_size(Pos2::new(ci.right() - sw_w, split_y), Vec2::new(sw_w, 22.0));
+            let mut sui = ui.new_child(egui::UiBuilder::new().max_rect(split_r));
+            if let Some(w) = pill_switch(
+                &mut sui,
+                "ae_sub_split",
+                &[(false, "Lines"), (true, "Words")],
+                self.sub_word_mode,
+                sw_w,
+                track_bg,
+            ) {
+                self.sub_word_mode = w;
+            }
+            cursor_y = split_y + 22.0;
+        }
+
+        // Row 3 (Text layer mode only): Full-width Font dropdown aligned flush with Mode/Split
+        let mut font_anchor_rect: Option<Rect> = None;
+        if show_font {
+            let font_y = cursor_y + 4.0;
+            ui.painter().text(
+                Pos2::new(ci.left(), font_y + 11.0),
+                Align2::LEFT_CENTER,
+                "Font",
+                FontId::proportional(10.5),
+                MUTED,
+            );
+            let dd_r =
+                Rect::from_min_size(Pos2::new(ci.right() - sw_w, font_y), Vec2::new(sw_w, 22.0));
+            font_anchor_rect = Some(dd_r);
+            let dd_resp = ui
+                .interact(dd_r, Id::new("ae_sub_font_btn"), Sense::click())
+                .on_hover_text("Apply font to all subtitle cues");
+            if dd_resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            let dd_fill = if dd_resp.hovered() || self.sub_font_open {
+                card_hov
+            } else {
+                chip_bg
+            };
+            let dd_stroke = if self.sub_font_open {
+                Stroke::new(1.0_f32, AE_BLUE)
+            } else if dd_resp.hovered() {
+                Stroke::new(1.0_f32, Color32::from_rgb(0x4C, 0x4C, 0x4C))
+            } else {
+                Stroke::new(1.0_f32, Color32::from_rgb(0x34, 0x34, 0x34))
+            };
+            ui.painter()
+                .rect(dd_r, 3.0, dd_fill, dd_stroke, StrokeKind::Inside);
+            let font_label = crate::sys_fonts::display_name_for_ps(&self.sub_font_ps);
+            let font_col = if self.sub_font_ps.is_empty() {
+                MUTED
+            } else {
+                TEXT
+            };
+            let max_lbl_w = (dd_r.width() - 24.0).max(32.0);
+            let mut job = egui::text::LayoutJob::simple_singleline(
+                font_label,
+                FontId::proportional(10.5),
+                font_col,
+            );
+            job.wrap = egui::text::TextWrapping {
+                max_width: max_lbl_w,
+                max_rows: 1,
+                break_anywhere: true,
+                overflow_character: Some('…'),
+            };
+            let g = ui.fonts_mut(|f| f.layout_job(job));
+            ui.painter().galley(
+                Pos2::new(dd_r.left() + 8.0, dd_r.center().y - g.size().y * 0.5),
+                g,
+                font_col,
+            );
+            let cx = dd_r.right() - 10.0;
+            let cy = dd_r.center().y;
+            ui.painter().add(egui::Shape::convex_polygon(
+                vec![
+                    Pos2::new(cx - 3.0, cy - 1.5),
+                    Pos2::new(cx + 3.0, cy - 1.5),
+                    Pos2::new(cx, cy + 2.0),
+                ],
+                MUTED,
+                Stroke::NONE,
+            ));
+            if dd_resp.clicked() {
+                self.sub_font_open = !self.sub_font_open;
+                if self.sub_font_open {
+                    self.sub_font_query.clear();
+                    self.sub_font_focus_search = true;
+                }
+            }
+            cursor_y = font_y + 22.0;
+        }
+
+        if self.sub_font_open
+            && let Some(anchor) = font_anchor_rect
+        {
+            let pop_w = anchor.width().max(180.0);
+            let pop_h = 216.0;
+            let pop_pos = Pos2::new(
+                (anchor.right() - pop_w).max(6.0),
+                (anchor.top() - pop_h - 4.0).max(8.0),
+            );
+            let mut close_pop = ui.input(|i| i.key_pressed(egui::Key::Escape));
+            let area_resp = egui::Area::new(Id::new("ae_sub_font_popup"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(pop_pos)
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::new()
+                        .fill(Color32::from_rgb(0x26, 0x26, 0x26))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x46, 0x46, 0x46)))
+                        .corner_radius(3.0)
+                        .inner_margin(egui::Margin::same(6))
+                        .show(ui, |ui| {
+                            ui.set_width(pop_w - 12.0);
+                            ui.set_height(pop_h - 12.0);
+                            let te = ui.add(
+                                egui::TextEdit::singleline(&mut self.sub_font_query)
+                                    .id(Id::new("ae_sub_font_search"))
+                                    .hint_text("Search fonts...")
+                                    .desired_width(f32::INFINITY)
+                                    .font(FontId::proportional(10.5)),
                             );
+                            if self.sub_font_focus_search {
+                                te.request_focus();
+                                self.sub_font_focus_search = false;
+                            }
+                            ui.add_space(4.0);
+                            let q = self.sub_font_query.trim().to_ascii_lowercase();
+                            let fonts = crate::sys_fonts::installed_fonts();
+                            let filtered: Vec<&crate::sys_fonts::SysFontEntry> = if q.is_empty() {
+                                fonts.iter().collect()
+                            } else {
+                                fonts
+                                    .iter()
+                                    .filter(|f| {
+                                        f.display.to_ascii_lowercase().contains(&q)
+                                            || f.postscript.to_ascii_lowercase().contains(&q)
+                                    })
+                                    .collect()
+                            };
+                            let scroll_h = ui.available_height().max(80.0);
+                            ui.scope(|ui| {
+                                let sv = &mut ui.style_mut().spacing.scroll;
+                                sv.floating = true;
+                                sv.bar_width = 3.5;
+                                sv.handle_min_length = 22.0;
+                                sv.bar_inner_margin = 2.0;
+                                sv.bar_outer_margin = 1.0;
+                                let v = ui.visuals_mut();
+                                v.widgets.inactive.bg_fill = Color32::from_rgb(0x46, 0x46, 0x46);
+                                v.widgets.hovered.bg_fill = Color32::from_rgb(0x5E, 0x5E, 0x5E);
+                                v.widgets.active.bg_fill = Color32::from_rgb(0x74, 0x74, 0x74);
+                                v.extreme_bg_color = Color32::TRANSPARENT;
+                                if filtered.is_empty() {
+                                    ui.label(
+                                        RichText::new("No matching fonts").size(10.0).color(MUTED),
+                                    );
+                                } else {
+                                    ScrollArea::vertical()
+                                        .id_salt("ae_sub_font_list")
+                                        .max_height(scroll_h)
+                                        .auto_shrink([false, false])
+                                        .show_rows(ui, 20.0, filtered.len(), |ui, row_range| {
+                                            ui.spacing_mut().item_spacing.y = 0.0;
+                                            for f in &filtered[row_range] {
+                                                let sel = self
+                                                    .sub_font_ps
+                                                    .eq_ignore_ascii_case(&f.postscript);
+                                                let (rr, resp) = ui.allocate_exact_size(
+                                                    Vec2::new(ui.available_width(), 20.0),
+                                                    Sense::click(),
+                                                );
+                                                if resp.hovered() {
+                                                    ui.ctx()
+                                                        .set_cursor_icon(CursorIcon::PointingHand);
+                                                }
+                                                if sel || resp.hovered() {
+                                                    ui.painter().rect_filled(
+                                                        rr,
+                                                        2.0,
+                                                        if sel {
+                                                            Color32::from_rgb(0x1E, 0x3A, 0x56)
+                                                        } else {
+                                                            card_hov
+                                                        },
+                                                    );
+                                                }
+                                                let max_w = (rr.width() - 12.0).max(40.0);
+                                                let col = if sel { Color32::WHITE } else { TEXT };
+                                                let mut job =
+                                                    egui::text::LayoutJob::simple_singleline(
+                                                        f.display.clone(),
+                                                        FontId::proportional(10.5),
+                                                        col,
+                                                    );
+                                                job.wrap = egui::text::TextWrapping {
+                                                    max_width: max_w,
+                                                    max_rows: 1,
+                                                    break_anywhere: true,
+                                                    overflow_character: Some('…'),
+                                                };
+                                                let g = ui.fonts_mut(|fm| fm.layout_job(job));
+                                                ui.painter().galley(
+                                                    Pos2::new(
+                                                        rr.left() + 6.0,
+                                                        rr.center().y - g.size().y * 0.5,
+                                                    ),
+                                                    g,
+                                                    col,
+                                                );
+                                                if resp.clicked() {
+                                                    self.sub_font_ps = f.postscript.clone();
+                                                    close_pop = true;
+                                                    if has_live_layer {
+                                                        self.bridge.submit(
+                                                            AeAction::UpdateSubtitleFont {
+                                                                font: f.postscript.clone(),
+                                                            },
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        });
+                                }
+                            });
+                        });
+                });
+            if ui.input(|i| i.pointer.any_click())
+                && let Some(pos) = ui.input(|i| i.pointer.interact_pos())
+                && !area_resp.response.rect.contains(pos)
+                && !anchor.contains(pos)
+            {
+                close_pop = true;
+            }
+            if close_pop {
+                self.sub_font_open = false;
+            }
+        }
+
+        // Rows 4 & 5: 2x2 borderless Figma scrub grid
+        let r1_y = cursor_y + 7.0;
+        let r2_y = r1_y + 27.0;
+
+        let s1 = figma_scrub_cell(
+            ui,
+            Rect::from_min_size(Pos2::new(ci.left(), r1_y), Vec2::new(tile_w, 22.0)),
+            "ae_fg_sz",
+            "Size",
+            &mut self.sub_font_size,
+            14.0..=160.0,
+            "px",
+            chip_bg,
+        );
+        if s1.changed {
+            self.sub_style_dirty |= STYLE_DIRTY_SIZE;
+        }
+        style_commit |= s1.commit;
+
+        let s2 = figma_scrub_cell(
+            ui,
+            Rect::from_min_size(
+                Pos2::new(ci.left() + tile_w + gap, r1_y),
+                Vec2::new(tile_w, 22.0),
+            ),
+            "ae_fg_y",
+            "Pos Y",
+            &mut self.sub_y_percent,
+            10.0..=98.0,
+            "%",
+            chip_bg,
+        );
+        if s2.changed {
+            self.sub_style_dirty |= STYLE_DIRTY_Y;
+        }
+        style_commit |= s2.commit;
+
+        let s3 = figma_scrub_cell(
+            ui,
+            Rect::from_min_size(Pos2::new(ci.left(), r2_y), Vec2::new(tile_w, 22.0)),
+            "ae_fg_st",
+            "Stroke",
+            &mut self.sub_outline,
+            0.0..=12.0,
+            "px",
+            chip_bg,
+        );
+        if s3.changed {
+            self.sub_style_dirty |= STYLE_DIRTY_OUTLINE;
+        }
+        style_commit |= s3.commit;
+
+        let wrap_r = Rect::from_min_size(
+            Pos2::new(ci.left() + tile_w + gap, r2_y),
+            Vec2::new(tile_w, 22.0),
+        );
+        if show_wrap {
+            let s4 = figma_scrub_wrap_cell(ui, wrap_r, &mut self.sub_wrap_chars, chip_bg);
+            if s4.changed {
+                self.sub_wrap_customized = true;
+                self.sub_style_dirty |= STYLE_DIRTY_WRAP;
+            }
+            style_commit |= s4.commit;
+        } else {
+            let hint_val = if self.sub_embedded_mode {
+                "Auto"
+            } else {
+                "Off"
+            };
+            figma_scrub_readonly_cell(ui, wrap_r, "Wrap", hint_val);
+        }
+
+        if style_commit && self.sub_style_dirty != 0 {
+            let dirty = self.sub_style_dirty;
+            self.sub_style_dirty = 0;
+            if has_live_layer || is_embedded_active {
+                self.bridge.submit(AeAction::UpdateSubtitleStyle {
+                    font_size: self.sub_font_size,
+                    y_percent: self.sub_y_percent,
+                    outline: self.sub_outline,
+                    wrap_chars: if self.sub_word_mode {
+                        0
+                    } else {
+                        self.sub_wrap_chars
+                    },
+                    update_size: (dirty & STYLE_DIRTY_SIZE) != 0,
+                    update_y: (dirty & STYLE_DIRTY_Y) != 0,
+                    update_outline: (dirty & STYLE_DIRTY_OUTLINE) != 0,
+                    update_wrap: (dirty & STYLE_DIRTY_WRAP) != 0 && !self.sub_word_mode,
+                });
+            }
+        }
+
+        if cancel_edit && let Some(k) = self.editing_sub_cue.take() {
+            self.focus_edit_once = false;
+            if let Some(orig) = self
+                .snap
+                .sub_layers
+                .iter()
+                .find(|s| (s.layer_index, s.key_index) == k)
+            {
+                self.sub_drafts.insert(k, orig.text.clone());
+            }
+            dirty_text_edits.retain(|(l, ki, _)| (*l, *ki) != k);
+        }
+        if let Some((li, ki, orig_txt)) = toggle_edit_cue {
+            let k = (li, ki);
+            if self.editing_sub_cue == Some(k) {
+                self.editing_sub_cue = None;
+                self.focus_edit_once = false;
+                self.sub_drafts.insert(k, orig_txt);
+                dirty_text_edits.retain(|(l, cki, _)| (*l, *cki) != k);
+            } else {
+                self.editing_sub_cue = Some(k);
+                self.focus_edit_once = true;
+                self.sub_drafts.insert(k, orig_txt);
+            }
+        }
+        if let Some((li, ki, txt)) = pending_commit_text {
+            self.last_edit_commit_at = Some(Instant::now());
+            self.bridge.submit(AeAction::UpdateSubtitleText {
+                layer_index: li,
+                key_index: ki,
+                new_text: txt,
+            });
+            dirty_text_edits.retain(|(l, k, _)| !(*l == li && *k == ki));
+        }
+        if let Some((li, ki, fs)) = pending_commit_size {
+            self.last_edit_commit_at = Some(Instant::now());
+            self.bridge.submit(AeAction::UpdateSubtitleCueSize {
+                layer_index: li,
+                key_index: ki,
+                font_size: fs,
+            });
+            dirty_size_edits.retain(|(l, k, _)| !(*l == li && *k == ki));
+        }
+        let has_dirty_edits = !dirty_text_edits.is_empty() || !dirty_size_edits.is_empty();
+        let edit_just_committed = self
+            .last_edit_commit_at
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(350));
+
+        hairline(ui);
+
+        // ── Clean Bottom Action Bar (exact 24px row, flush-left plain link, flush-right primary) ──
+        let (foot_r, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), footer_h), Sense::hover());
+        let mut foot_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(foot_r)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        if self.sub_embedded_mode {
+            if let Some(af) = &active_footage
+                && is_embedded_active
+                && ghost_link(&mut foot_ui, "Remove", DANGER)
+            {
+                self.bridge.submit(AeAction::RemoveEmbeddedSubtitles {
+                    source_path: af.path.clone(),
+                    item_id: af.item_id,
+                    layer_index: af.layer_index,
+                });
+            }
+        } else if has_live_layer && ghost_link(&mut foot_ui, "Clear", DANGER) {
+            self.bridge.submit(AeAction::DeleteAllSubtitles);
+        }
+        foot_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if has_dirty_edits && self.editing_sub_cue.is_none() {
+                if accent_btn(ui, "Save", true) {
+                    self.last_edit_commit_at = Some(Instant::now());
+                    if !dirty_text_edits.is_empty() {
+                        self.bridge.submit(AeAction::UpdateSubtitleTexts {
+                            edits: dirty_text_edits,
                         });
                     }
-                    ui.label(
-                        RichText::new(
-                            "Renders directly onto the video layer with zero extra timeline layers.",
-                        )
-                        .size(10.5)
-                        .color(MUTED),
-                    );
+                    for (li, ki, fs) in dirty_size_edits {
+                        self.sub_cue_size_dirty.remove(&(li, ki));
+                        self.bridge.submit(AeAction::UpdateSubtitleCueSize {
+                            layer_index: li,
+                            key_index: ki,
+                            font_size: fs,
+                        });
+                    }
+                    self.editing_sub_cue = None;
+                    self.focus_edit_once = false;
                 }
-            });
-
-            hairline(ui);
-            ui.horizontal(|ui| {
-                if let Some(af) = &active_footage
-                    && is_active
-                    && ghost_link(ui, "Remove", DANGER)
-                {
-                    self.bridge.submit(AeAction::RemoveEmbeddedSubtitles {
-                        source_path: af.path.clone(),
-                        item_id: af.item_id,
-                        layer_index: af.layer_index,
-                    });
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let can =
-                        active_footage.is_some() && has_source && self.snap.comp_name.is_some();
-                    let btn_lbl = if is_active { "Update" } else { "Apply" };
-                    if accent_btn(ui, btn_lbl, can)
+            } else if self.sub_embedded_mode {
+                let has_src = !embedded_subs.is_empty() || !self.loaded_cues.is_empty();
+                let can = active_footage.is_some() && has_src && self.snap.comp_name.is_some();
+                if can {
+                    let lbl = if is_embedded_active {
+                        "Update"
+                    } else {
+                        "Apply"
+                    };
+                    if accent_btn(ui, lbl, true)
                         && let Some(af) = &active_footage
                     {
                         let (track_1based, external_cues, primed_embedded_cues) = if self
@@ -1508,272 +2485,15 @@ impl AePanelApp {
                             outline: self.sub_outline,
                         });
                     }
-                });
-            });
-            return;
-        }
-
-        // Mode 2: Single Marker-driven Editable AE Text Layer + Virtualized Cue List / Preview
-        // Memoize clip-cut trimming & word splitting so idle/hover/scrub frames allocate nothing.
-        let has_live_layer = !self.snap.sub_layers.is_empty();
-        let next_sig: ScopedSubSig = (
-            active_footage.as_ref().map(|af| af.path.clone()),
-            self.loaded_cues.len(),
-            self.loaded_cues_label.clone(),
-            self.loaded_cues_from_file,
-            active_footage.as_ref().and_then(|af| af.layer_index),
-            active_footage
-                .as_ref()
-                .map_or(0, |af| (af.layer_start_time * 1000.0).round() as i64),
-            active_footage
-                .as_ref()
-                .map_or(0, |af| (af.layer_in_point * 1000.0).round() as i64),
-            active_footage
-                .as_ref()
-                .map_or(0, |af| (af.layer_out_point * 1000.0).round() as i64),
-            active_footage
-                .as_ref()
-                .map_or(10000, |af| (af.layer_stretch * 100.0).round() as i64),
-        );
-        if self.scoped_sub_sig.as_ref() != Some(&next_sig) {
-            self.scoped_cues = if self.loaded_cues.is_empty() {
-                Vec::new()
-            } else if let Some(af) = &active_footage
-                && af.layer_index.is_some()
-                && af.layer_out_point > af.layer_in_point + 0.01
-            {
-                clip_cues_to_layer(
-                    &self.loaded_cues,
-                    af.layer_start_time,
-                    af.layer_in_point,
-                    af.layer_out_point,
-                    af.layer_stretch,
-                )
-            } else {
-                self.loaded_cues.clone()
-            };
-            self.scoped_word_count = if self.scoped_cues.is_empty() {
-                0
-            } else {
-                sub_cues::split_cues_into_words(&self.scoped_cues).len()
-            };
-            self.scoped_sub_sig = Some(next_sig);
-        }
-        let ready_count = if self.scoped_cues.is_empty() {
-            0
-        } else if self.sub_word_mode {
-            self.scoped_word_count
-        } else {
-            self.scoped_cues.len()
-        };
-
-        ui.allocate_ui(Vec2::new(ui.available_width(), body_h), |ui| {
-            ui.set_min_height(body_h);
-            if has_live_layer {
-                let layers = self.snap.sub_layers.clone();
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!("Timeline · {} cues", layers.len()))
-                            .size(10.5)
-                            .color(MUTED),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new("Click time to jump").size(10.0).color(DIM));
-                    });
-                });
-
-                let list_h = (ui.available_height() - 2.0).max(32.0);
-                ScrollArea::vertical()
-                    .id_salt("ae_sub_live_rows")
-                    .max_height(list_h)
-                    .auto_shrink([false, false])
-                    .show_rows(ui, 24.0, layers.len(), |ui, range| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        for idx in range {
-                            let sub = &layers[idx];
-                            let cue_key = (sub.layer_index, sub.key_index);
-                            let draft = self
-                                .sub_drafts
-                                .entry(cue_key)
-                                .or_insert_with(|| sub.text.clone());
-                            let w = ui.available_width();
-                            let (row_r, _) =
-                                ui.allocate_exact_size(Vec2::new(w, 24.0), Sense::hover());
-
-                            // Clickable timecode (left 44px)
-                            let ts_r =
-                                Rect::from_min_size(row_r.min, Vec2::new(44.0, row_r.height()));
-                            let ts_resp = ui
-                                .interact(ts_r, Id::new(("sub_ts", cue_key)), Sense::click())
-                                .on_hover_text("Jump playhead");
-                            if ts_resp.hovered() {
-                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                            }
-                            ui.painter().text(
-                                Pos2::new(ts_r.left(), ts_r.center().y),
-                                Align2::LEFT_CENTER,
-                                sub_cues::format_cue_time(sub.in_point),
-                                FontId::proportional(10.5),
-                                if ts_resp.hovered() {
-                                    AE_BLUE_HOV
-                                } else {
-                                    AE_BLUE
-                                },
-                            );
-                            if ts_resp.clicked() {
-                                self.bridge
-                                    .submit(AeAction::JumpToTime { secs: sub.in_point });
-                            }
-
-                            // Quiet delete × (right 18px)
-                            let del_r = Rect::from_min_size(
-                                Pos2::new(row_r.right() - 18.0, row_r.center().y - 9.0),
-                                Vec2::new(18.0, 18.0),
-                            );
-                            let del_resp = ui
-                                .interact(del_r, Id::new(("sub_del", cue_key)), Sense::click())
-                                .on_hover_text("Delete cue");
-                            if del_resp.hovered() {
-                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                ui.painter().rect_filled(del_r, 2.0, HOVER);
-                            }
-                            ui.painter().text(
-                                del_r.center(),
-                                Align2::CENTER_CENTER,
-                                "×",
-                                FontId::proportional(12.0),
-                                if del_resp.hovered() { DANGER } else { DIM },
-                            );
-                            if del_resp.clicked() {
-                                self.bridge.submit(AeAction::DeleteSubtitle {
-                                    layer_index: sub.layer_index,
-                                    key_index: sub.key_index,
-                                });
-                            }
-
-                            // Direct inline frameless text editor
-                            let edit_r = Rect::from_min_max(
-                                Pos2::new(ts_r.right() + 4.0, row_r.top() + 2.0),
-                                Pos2::new(del_r.left() - 4.0, row_r.bottom() - 2.0),
-                            );
-                            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(edit_r));
-                            let te = child.add(
-                                egui::TextEdit::singleline(draft)
-                                    .id(Id::new(("sub_edit", cue_key)))
-                                    .frame(false)
-                                    .desired_width(edit_r.width())
-                                    .font(FontId::proportional(11.0))
-                                    .text_color(TEXT),
-                            );
-                            if te.has_focus() {
-                                self.focused_sub_cue = Some(cue_key);
-                            } else if self.focused_sub_cue == Some(cue_key) {
-                                self.focused_sub_cue = None;
-                            }
-                            if te.lost_focus() && *draft != sub.text {
-                                self.bridge.submit(AeAction::UpdateSubtitleText {
-                                    layer_index: sub.layer_index,
-                                    key_index: sub.key_index,
-                                    new_text: draft.clone(),
-                                });
-                            }
-
-                            ui.painter().line_segment(
-                                [
-                                    Pos2::new(row_r.left(), row_r.bottom() - 0.5),
-                                    Pos2::new(row_r.right(), row_r.bottom() - 0.5),
-                                ],
-                                Stroke::new(1.0_f32, HAIRLINE),
-                            );
-                        }
-                    });
-            } else if !self.scoped_cues.is_empty() {
-                let unit_lbl = if self.sub_word_mode { "words" } else { "lines" };
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!("Preview · {ready_count} {unit_lbl}"))
-                            .size(10.5)
-                            .color(MUTED),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new("Synced to clip cut").size(10.0).color(DIM));
-                    });
-                });
-
-                let list_h = (ui.available_height() - 2.0).max(32.0);
-                let total_preview = self.scoped_cues.len();
-                ScrollArea::vertical()
-                    .id_salt("ae_sub_preview_rows")
-                    .max_height(list_h)
-                    .auto_shrink([false, false])
-                    .show_rows(ui, 21.0, total_preview, |ui, range| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        for idx in range {
-                            let c = &self.scoped_cues[idx];
-                            let (row_r, _) = ui.allocate_exact_size(
-                                Vec2::new(ui.available_width(), 21.0),
-                                Sense::hover(),
-                            );
-                            ui.painter().text(
-                                Pos2::new(row_r.left(), row_r.center().y),
-                                Align2::LEFT_CENTER,
-                                sub_cues::format_cue_time(c.start_secs),
-                                FontId::proportional(10.0),
-                                DIM,
-                            );
-                            let line_txt = c.text.replace('\n', " ");
-                            paint_clipped(
-                                ui,
-                                Pos2::new(row_r.left() + 46.0, row_r.center().y),
-                                (row_r.width() - 48.0).max(20.0),
-                                &line_txt,
-                                FontId::proportional(11.0),
-                                MUTED,
-                            );
-                            ui.painter().line_segment(
-                                [
-                                    Pos2::new(row_r.left(), row_r.bottom() - 0.5),
-                                    Pos2::new(row_r.right(), row_r.bottom() - 0.5),
-                                ],
-                                Stroke::new(1.0_f32, HAIRLINE),
-                            );
-                        }
-                    });
-            } else if !self.loaded_cues.is_empty() {
-                quiet_empty(
-                    ui,
-                    "No subtitle lines inside this trimmed clip range. Extend the layer or move to a dialogue section.",
-                );
-            } else if self.extracting_sub_key.is_some() {
-                quiet_empty(ui, "Reading subtitle track…");
-            } else if sub_extract_err.is_some() {
-                quiet_empty(
-                    ui,
-                    "This track cannot be converted to text (image/PGS subtitles). Choose another track or click File… (.SRT / .ASS).",
-                );
-            } else {
-                quiet_empty(
-                    ui,
-                    "Choose a subtitle track above or click File… (.SRT / .ASS).",
-                );
-            }
-        });
-
-        hairline(ui);
-        ui.horizontal(|ui| {
-            if has_live_layer && ghost_link(ui, "Clear", DANGER) {
-                self.bridge.submit(AeAction::DeleteAllSubtitles);
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let can = ready_count > 0 && self.snap.comp_name.is_some();
-                let btn_lbl = if ready_count == 0 {
-                    "Apply".to_owned()
-                } else if has_live_layer {
+                }
+            } else if ready_count > 0 {
+                let can = self.snap.comp_name.is_some() && self.editing_sub_cue.is_none();
+                let btn_lbl = if has_live_layer {
                     format!("Replace ({ready_count})")
                 } else {
                     format!("Apply ({ready_count})")
                 };
-                if accent_btn(ui, &btn_lbl, can) {
+                if accent_btn(ui, &btn_lbl, can) && !edit_just_committed {
                     let cues = if self.sub_word_mode {
                         sub_cues::split_cues_into_words(&self.scoped_cues)
                     } else {
@@ -1786,14 +2506,27 @@ impl AePanelApp {
                         .unwrap_or(0.0);
                     self.bridge.submit(AeAction::AddSubtitles {
                         cues,
+                        font: self.sub_font_ps.clone(),
                         font_size: self.sub_font_size,
                         y_percent: self.sub_y_percent,
                         outline: self.sub_outline,
+                        wrap_chars: if self.sub_word_mode {
+                            0
+                        } else {
+                            self.sub_wrap_chars
+                        },
                         offset_secs: 0.0,
                         clip_in_point: clip_in,
                     });
                 }
-            });
+                if has_live_layer && can {
+                    ui.add_space(10.0);
+                    if ghost_link(ui, "Sync style", MUTED) {
+                        self.sub_font_ps.clear();
+                        self.bridge.submit(AeAction::SyncSubtitleFontFromPlayhead);
+                    }
+                }
+            }
         });
     }
 
@@ -1873,14 +2606,14 @@ impl AePanelApp {
             .crop_box
             .get_or_insert_with(|| CropBox::full(src_w, src_h));
         let w = ui.available_width();
-        let footer_h = 34.0;
-        let body_h = (ui.available_height() - footer_h).max(160.0);
+        // Exact vertical budget: body_h + 6px + 1px hairline + 6px + 24px footer = available_height()
+        let body_h = (ui.available_height() - 37.0).max(168.0);
 
         ui.allocate_ui(Vec2::new(w, body_h), |ui| {
             ui.set_min_height(body_h);
 
-            // Anchored full-width aspect stage (consistent with Subtitles preview)
-            let stage_h = (w * (crop.src_h as f32 / crop.src_w.max(1) as f32)).clamp(76.0, 114.0);
+            // Crisp aspect stage (zero nested pills)
+            let stage_h = (w * (crop.src_h as f32 / crop.src_w.max(1) as f32)).clamp(84.0, 120.0);
             let (slot, _) = ui.allocate_exact_size(Vec2::new(w, stage_h), Sense::hover());
             ui.painter().rect(
                 slot,
@@ -1889,7 +2622,7 @@ impl AePanelApp {
                 Stroke::new(1.0_f32, HAIRLINE),
                 StrokeKind::Inside,
             );
-            let inner = slot.shrink(5.0);
+            let inner = slot.shrink(6.0);
             let ar = (crop.src_w as f32 / crop.src_h.max(1) as f32).clamp(0.4, 3.0);
             let (fw, fh) = if inner.width() / inner.height().max(1.0) > ar {
                 (inner.height() * ar, inner.height())
@@ -1901,7 +2634,7 @@ impl AePanelApp {
                 frame_r,
                 1.0,
                 Color32::from_rgb(0x11, 0x11, 0x11),
-                Stroke::new(1.0_f32, BORDER),
+                Stroke::new(1.0_f32, Color32::from_rgb(0x34, 0x34, 0x34)),
                 StrokeKind::Inside,
             );
             let sx = fw / crop.src_w.max(1) as f32;
@@ -1916,7 +2649,7 @@ impl AePanelApp {
             ui.painter().rect(
                 active_r,
                 0.0,
-                Color32::from_rgb(0x28, 0x2D, 0x33),
+                Color32::from_rgb(0x23, 0x2B, 0x34),
                 Stroke::new(1.0_f32, AE_BLUE),
                 StrokeKind::Inside,
             );
@@ -1928,43 +2661,104 @@ impl AePanelApp {
                 TEXT,
             );
 
-            ui.add_space(6.0);
+            ui.add_space(4.0);
 
-            // Aligned 2-column Effect-Controls property rows (frameless AE-blue scrubs)
+            // Flat Figma Inspector section (zero outer card shell)
+            let insp_h = 88.0;
+            let (ci, _) = ui.allocate_exact_size(Vec2::new(w, insp_h), Sense::hover());
+            let gap = 6.0;
+            let tile_w = ((ci.width() - gap) * 0.5).max(80.0);
+            let sw_w = (ci.width() - 58.0).clamp(136.0, 180.0);
+
+            // Row 1: Framing label + right-anchored segmented control
+            ui.painter().text(
+                Pos2::new(ci.left(), ci.top() + 11.5),
+                Align2::LEFT_CENTER,
+                "Framing",
+                FontId::proportional(10.5),
+                MUTED,
+            );
+            let sw_r = Rect::from_min_size(
+                Pos2::new(ci.right() - sw_w, ci.top()),
+                Vec2::new(sw_w, 23.0),
+            );
+            let mut f_ui = ui.new_child(egui::UiBuilder::new().max_rect(sw_r));
+            if let Some(m) = pill_switch(
+                &mut f_ui,
+                "ae_crop_m",
+                &[
+                    (CropMode::Fill, "Fill"),
+                    (CropMode::Fit, "Fit"),
+                    (CropMode::Exact, "Comp"),
+                ],
+                self.crop_mode,
+                sw_w,
+                TRACK_WELL,
+            ) {
+                self.crop_mode = m;
+            }
+
+            // Rows 2 & 3: 2x2 flat Figma scrub tiles for Top / Bottom / Left / Right
             let mut top = crop.top();
             let mut bottom = crop.bottom();
             let mut left = crop.left();
             let mut right = crop.right();
             let mut changed = false;
 
-            prop_row(ui, "Top / Bot", |ui| {
-                changed |= ae_scrub_u32(ui, &mut top, 0..=src_h.saturating_sub(32), "px");
-                ui.label(RichText::new("/").size(10.5).color(DIM));
-                changed |= ae_scrub_u32(ui, &mut bottom, 0..=src_h.saturating_sub(32), "px");
-            });
-            prop_row(ui, "Left / Right", |ui| {
-                changed |= ae_scrub_u32(ui, &mut left, 0..=src_w.saturating_sub(32), "px");
-                ui.label(RichText::new("/").size(10.5).color(DIM));
-                changed |= ae_scrub_u32(ui, &mut right, 0..=src_w.saturating_sub(32), "px");
-            });
+            let r1_y = ci.top() + 33.0;
+            let r2_y = r1_y + 30.0;
+            let max_v = src_h.saturating_sub(32);
+            let max_h = src_w.saturating_sub(32);
+
+            changed |= figma_scrub_u32_cell(
+                ui,
+                Rect::from_min_size(Pos2::new(ci.left(), r1_y), Vec2::new(tile_w, 24.0)),
+                "ae_cr_top",
+                "Top",
+                &mut top,
+                0..=max_v,
+                "px",
+                CHIP,
+            );
+            changed |= figma_scrub_u32_cell(
+                ui,
+                Rect::from_min_size(
+                    Pos2::new(ci.left() + tile_w + gap, r1_y),
+                    Vec2::new(tile_w, 24.0),
+                ),
+                "ae_cr_bot",
+                "Bottom",
+                &mut bottom,
+                0..=max_v,
+                "px",
+                CHIP,
+            );
+            changed |= figma_scrub_u32_cell(
+                ui,
+                Rect::from_min_size(Pos2::new(ci.left(), r2_y), Vec2::new(tile_w, 24.0)),
+                "ae_cr_left",
+                "Left",
+                &mut left,
+                0..=max_h,
+                "px",
+                CHIP,
+            );
+            changed |= figma_scrub_u32_cell(
+                ui,
+                Rect::from_min_size(
+                    Pos2::new(ci.left() + tile_w + gap, r2_y),
+                    Vec2::new(tile_w, 24.0),
+                ),
+                "ae_cr_right",
+                "Right",
+                &mut right,
+                0..=max_h,
+                "px",
+                CHIP,
+            );
             if changed {
                 self.crop_box = Some(CropBox::from_insets(src_w, src_h, top, bottom, left, right));
             }
-
-            prop_row(ui, "Framing", |ui| {
-                if let Some(m) = inline_toggle(
-                    ui,
-                    "ae_crop_m",
-                    &[
-                        (CropMode::Fill, "Fill"),
-                        (CropMode::Fit, "Fit"),
-                        (CropMode::Exact, "Comp"),
-                    ],
-                    self.crop_mode,
-                ) {
-                    self.crop_mode = m;
-                }
-            });
 
             ui.add_space(4.0);
             let mode_hint = match self.crop_mode {
@@ -1972,58 +2766,63 @@ impl AePanelApp {
                 CropMode::Fit => "Removes bars and fits content inside the frame.",
                 CropMode::Exact => "Removes bars and resizes the composition to match.",
             };
-            ui.label(RichText::new(mode_hint).size(10.5).color(MUTED));
+            ui.label(RichText::new(mode_hint).size(10.0).color(MUTED));
         });
 
         hairline(ui);
 
-        // Pinned AE-native footer matching Audio and Subtitles tabs
+        // Clean bottom action bar matching Audio & Subtitles
         let can_apply = !self.snap.selected_layers.is_empty() || ct.layer_index.is_some();
-        ui.horizontal(|ui| {
-            if quiet_btn(
-                ui,
-                if self.detecting_crop {
-                    "Detecting…"
-                } else {
-                    "Auto-Detect"
-                },
-                false,
-            ) && !self.detecting_crop
-            {
-                if cached_ffmpeg_pair().is_some() {
-                    self.detecting_crop = true;
-                    self.crop_target_key = Some(ct.key.clone());
-                    self.bridge.submit(AeAction::QueryCropFocus {
-                        target_key: ct.key.clone(),
-                        layer_index: ct.layer_index,
-                        fallback_path: ct.path.clone(),
-                        duration_secs: dur,
-                        src_w,
-                        src_h,
-                    });
-                } else {
-                    self.toast("FFmpeg not found", true);
-                }
+        let (foot_r, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
+        let mut foot_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(foot_r)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        if quiet_btn(
+            &mut foot_ui,
+            if self.detecting_crop {
+                "Detecting…"
+            } else {
+                "Auto-Detect"
+            },
+            false,
+        ) && !self.detecting_crop
+        {
+            if cached_ffmpeg_pair().is_some() {
+                self.detecting_crop = true;
+                self.crop_target_key = Some(ct.key.clone());
+                self.bridge.submit(AeAction::QueryCropFocus {
+                    target_key: ct.key.clone(),
+                    layer_index: ct.layer_index,
+                    fallback_path: ct.path.clone(),
+                    duration_secs: dur,
+                    src_w,
+                    src_h,
+                });
+            } else {
+                self.toast("FFmpeg not found", true);
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                if accent_btn(ui, "Apply", can_apply)
-                    && let Some(c) = self.crop_box
-                {
-                    self.bridge.submit(AeAction::ApplyCrop {
-                        crop: c,
-                        mode: self.crop_mode,
-                        resize_comp: self.crop_mode == CropMode::Exact,
-                        fallback_layer_index: ct.layer_index,
-                    });
-                }
-                if can_apply && ghost_link(ui, "Reset", MUTED) {
-                    self.crop_box = Some(CropBox::full(src_w, src_h));
-                    self.bridge.submit(AeAction::ResetCrop {
-                        fallback_layer_index: ct.layer_index,
-                    });
-                }
-            });
+        }
+        foot_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if accent_btn(ui, "Apply", can_apply)
+                && let Some(c) = self.crop_box
+            {
+                self.bridge.submit(AeAction::ApplyCrop {
+                    crop: c,
+                    mode: self.crop_mode,
+                    resize_comp: self.crop_mode == CropMode::Exact,
+                    fallback_layer_index: ct.layer_index,
+                });
+            }
+            if can_apply && ghost_link(ui, "Reset", MUTED) {
+                self.crop_box = Some(CropBox::full(src_w, src_h));
+                self.bridge.submit(AeAction::ResetCrop {
+                    fallback_layer_index: ct.layer_index,
+                });
+            }
         });
     }
 }
@@ -2054,57 +2853,247 @@ fn pick_default_sub_track(probe: &MediaProbe) -> usize {
 // Authentic Windows / After Effects Typography & Micro-Primitives
 // ---------------------------------------------------------------------------
 
-static NATIVE_FONT: OnceLock<Option<Arc<FontData>>> = OnceLock::new();
+enum ScriptFontState {
+    Loading,
+    Ready(Arc<FontData>),
+    Missing,
+}
 
-pub(crate) fn install_native_fonts(ctx: &Context) {
-    let font = NATIVE_FONT.get_or_init(|| {
-        for p in [
-            r"C:\Windows\Fonts\segoeui.ttf",
-            r"C:\Windows\Fonts\arial.ttf",
-        ] {
-            if let Ok(bytes) = std::fs::read(p) {
-                return Some(Arc::new(FontData::from_owned(bytes)));
+static NATIVE_FONT: OnceLock<Option<Arc<FontData>>> = OnceLock::new();
+static SCRIPT_FONTS: OnceLock<Mutex<Vec<(&'static str, ScriptFontState)>>> = OnceLock::new();
+
+fn script_fonts_store() -> &'static Mutex<Vec<(&'static str, ScriptFontState)>> {
+    SCRIPT_FONTS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn fonts_dir() -> PathBuf {
+    std::env::var_os("WINDIR")
+        .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from)
+        .join("Fonts")
+}
+
+/// Scripts in `text` whose glyphs are missing from `segoeui.ttf` / `arial.ttf`.
+fn scripts_in(text: &str) -> Vec<&'static str> {
+    let mut found = Vec::new();
+    let mut has_kana = false;
+    for c in text.chars() {
+        let key = match c {
+            '\u{0530}'..='\u{08FF}' | '\u{10A0}'..='\u{10FF}' | '\u{FB13}'..='\u{FEFC}' => "ar",
+            '\u{0900}'..='\u{0DFF}' => "hi",
+            '\u{0E00}'..='\u{0E7F}' => "th",
+            '\u{3040}'..='\u{30FF}' | '\u{31F0}'..='\u{31FF}' => {
+                has_kana = true;
+                "ja"
             }
+            '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}' | '\u{AC00}'..='\u{D7AF}' => "ko",
+            '\u{2E80}'..='\u{303F}'
+            | '\u{3200}'..='\u{9FFF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{FF00}'..='\u{FFEF}' => "zh-Hans",
+            _ => continue,
+        };
+        if !found.contains(&key) {
+            found.push(key);
         }
-        None
-    });
-    if let Some(data) = font {
-        let mut defs = FontDefinitions::default();
+    }
+    // Prefer Japanese glyphs (including CJK symbols like 【】「」) whenever kana is present.
+    if has_kana {
+        found.retain(|k| *k != "zh-Hans");
+    }
+    found
+}
+
+fn load_script_font(key: &'static str) -> Option<Arc<FontData>> {
+    let tweak = match key {
+        "zh-Hans" => FontTweak {
+            scale: 1.03,
+            y_offset_factor: -0.01,
+            y_offset: 0.0,
+        },
+        "ja" | "ko" | "hi" | "ar" => FontTweak {
+            scale: 1.05,
+            y_offset_factor: -0.02,
+            y_offset: 0.0,
+        },
+        _ => FontTweak::default(),
+    };
+    let cands: &[(&str, u32)] = match key {
+        "ja" => &[("YuGothM.ttc", 1), ("meiryo.ttc", 0), ("YuGothR.ttc", 0)],
+        "ko" => &[("malgun.ttf", 0)],
+        "zh-Hans" => &[("msyh.ttc", 1), ("msyh.ttc", 0)],
+        "hi" => &[("Nirmala.ttc", 0), ("mangal.ttf", 0)],
+        "th" => &[("leelawui.ttf", 0)],
+        "ar" => &[("segoeui.ttf", 0), ("arial.ttf", 0)],
+        _ => &[],
+    };
+    let root = fonts_dir();
+    cands.iter().find_map(|(name, index)| {
+        let bytes = std::fs::read(root.join(name)).ok()?;
+        let mut data = FontData::from_owned(bytes);
+        data.index = *index;
+        data.tweak = tweak;
+        Some(Arc::new(data))
+    })
+}
+
+fn build_font_definitions(base: Option<&Arc<FontData>>) -> (FontDefinitions, usize) {
+    let mut defs = FontDefinitions::default();
+    if let Some(data) = base {
         defs.font_data.insert("ae_ui".into(), data.clone());
         defs.families
             .entry(FontFamily::Proportional)
             .or_default()
             .insert(0, "ae_ui".into());
+    }
+    let store = script_fonts_store()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut ready = 0usize;
+    for (key, state) in store.iter() {
+        let ScriptFontState::Ready(data) = state else {
+            continue;
+        };
+        ready += 1;
+        let name = format!("ae_script_{key}");
+        defs.font_data.insert(name.clone(), Arc::clone(data));
+        defs.families
+            .entry(FontFamily::Proportional)
+            .or_default()
+            .push(name.clone());
+        defs.families
+            .entry(FontFamily::Monospace)
+            .or_default()
+            .push(name);
+    }
+    (defs, ready)
+}
+
+fn native_base_font() -> Option<&'static Arc<FontData>> {
+    NATIVE_FONT
+        .get_or_init(|| {
+            let root = fonts_dir();
+            for p in ["segoeui.ttf", "arial.ttf"] {
+                if let Ok(bytes) = std::fs::read(root.join(p)) {
+                    let mut data = FontData::from_owned(bytes);
+                    // Segoe UI's OS/2 WinAscent (2210 vs -514 descent) adds ~0.06em of diacritic
+                    // headroom above caps; -0.055 optically centers cap-height inside tight pills.
+                    data.tweak = FontTweak {
+                        scale: 1.0,
+                        y_offset_factor: -0.055,
+                        y_offset: 0.0,
+                    };
+                    return Some(Arc::new(data));
+                }
+            }
+            None
+        })
+        .as_ref()
+}
+
+pub(crate) fn install_native_fonts(ctx: &Context) {
+    let (defs, ready) = build_font_definitions(native_base_font());
+    ctx.set_fonts(defs);
+    ctx.data_mut(|d| d.insert_temp(Id::new("ae_script_fonts"), ready));
+}
+
+fn ensure_script_fonts_for_keys(ctx: &Context, keys: &[&'static str]) {
+    let (ready, loading) = {
+        let mut store = script_fonts_store()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for &key in keys {
+            if store.iter().any(|(known, _)| *known == key) {
+                continue;
+            }
+            store.push((key, ScriptFontState::Loading));
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let loaded =
+                    load_script_font(key).map_or(ScriptFontState::Missing, ScriptFontState::Ready);
+                let mut store = script_fonts_store()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(slot) = store.iter_mut().find(|(known, _)| *known == key) {
+                    slot.1 = loaded;
+                }
+                drop(store);
+                ctx.request_repaint();
+            });
+        }
+        let ready = store
+            .iter()
+            .filter(|(_, f)| matches!(f, ScriptFontState::Ready(_)))
+            .count();
+        let loading = keys.iter().any(|k| {
+            store
+                .iter()
+                .find(|(known, _)| known == k)
+                .is_some_and(|(_, f)| matches!(f, ScriptFontState::Loading))
+        });
+        (ready, loading)
+    };
+    let installed = ctx.data(|d| d.get_temp::<usize>(Id::new("ae_script_fonts")));
+    if ready != installed.unwrap_or(0) {
+        let (defs, count) = build_font_definitions(native_base_font());
         ctx.set_fonts(defs);
+        ctx.data_mut(|d| d.insert_temp(Id::new("ae_script_fonts"), count));
+    }
+    if loading {
+        ctx.request_repaint_after(Duration::from_millis(50));
     }
 }
 
 fn apply_ae_visuals(ctx: &Context) {
+    let mut s = (*ctx.style()).clone();
+    s.text_styles.insert(
+        egui::TextStyle::Small,
+        FontId::new(10.0, FontFamily::Proportional),
+    );
+    s.text_styles.insert(
+        egui::TextStyle::Body,
+        FontId::new(11.0, FontFamily::Proportional),
+    );
+    s.text_styles.insert(
+        egui::TextStyle::Button,
+        FontId::new(11.0, FontFamily::Proportional),
+    );
+    s.text_styles.insert(
+        egui::TextStyle::Monospace,
+        FontId::new(11.0, FontFamily::Proportional),
+    );
+    s.text_styles.insert(
+        egui::TextStyle::Heading,
+        FontId::new(12.5, FontFamily::Proportional),
+    );
+
     let mut v = egui::Visuals::dark();
     v.panel_fill = BG;
-    v.window_fill = BG;
+    v.window_fill = Color32::from_rgb(0x27, 0x27, 0x27);
+    v.window_corner_radius = CornerRadius::same(4);
+    v.window_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0x3C, 0x3C, 0x3C));
     v.extreme_bg_color = FIELD;
     v.faint_bg_color = HOVER;
     v.widgets.noninteractive.bg_fill = BG;
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, HAIRLINE);
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT);
-    v.widgets.noninteractive.corner_radius = CornerRadius::same(2);
+    v.widgets.noninteractive.corner_radius = CornerRadius::same(3);
     v.widgets.inactive.bg_fill = FIELD;
-    v.widgets.inactive.weak_bg_fill = Color32::from_rgb(0x2A, 0x2A, 0x2A);
+    v.widgets.inactive.weak_bg_fill = CARD;
     v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER);
     v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT);
-    v.widgets.inactive.corner_radius = CornerRadius::same(2);
-    v.widgets.hovered.bg_fill = HOVER;
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0x52, 0x52, 0x52));
+    v.widgets.inactive.corner_radius = CornerRadius::same(3);
+    v.widgets.hovered.bg_fill = CARD_HOV;
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0x4C, 0x4C, 0x4C));
     v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, TEXT);
-    v.widgets.hovered.corner_radius = CornerRadius::same(2);
-    v.widgets.active.bg_fill = Color32::from_rgb(0x36, 0x36, 0x36);
+    v.widgets.hovered.corner_radius = CornerRadius::same(3);
+    v.widgets.active.bg_fill = Color32::from_rgb(0x38, 0x38, 0x38);
     v.widgets.active.bg_stroke = Stroke::new(1.0_f32, AE_BLUE);
     v.widgets.active.fg_stroke = Stroke::new(1.0_f32, TEXT);
-    v.widgets.active.corner_radius = CornerRadius::same(2);
+    v.widgets.active.corner_radius = CornerRadius::same(3);
     v.selection.bg_fill = Color32::from_rgb(0x1E, 0x45, 0x6E);
     v.selection.stroke = Stroke::new(1.0_f32, AE_BLUE);
-    ctx.set_visuals(v);
+    s.visuals = v;
+    ctx.set_style(s);
 }
 
 fn hairline(ui: &mut Ui) {
@@ -2123,27 +3112,37 @@ fn quiet_empty(ui: &mut Ui, body: &str) {
     ui.label(RichText::new(body).size(11.5).color(MUTED));
 }
 
-/// Consistent 2-column AE Effect-Controls row: fixed left label (`68px`), all controls start
-/// on the exact same vertical axis so rows never stair-step.
-fn prop_row(ui: &mut Ui, label: &str, content: impl FnOnce(&mut Ui)) {
-    const LABEL_W: f32 = 68.0;
-    let w = ui.available_width();
-    let (r, _) = ui.allocate_exact_size(Vec2::new(w, 24.0), Sense::hover());
-    ui.painter().text(
-        Pos2::new(r.left(), r.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        FontId::proportional(11.5),
-        MUTED,
+fn paint_pencil_icon(painter: &egui::Painter, center: Pos2, color: Color32) {
+    let s = Stroke::new(1.25_f32, color);
+    let tip = Pos2::new(center.x - 3.6, center.y + 3.6);
+    let body_b = Pos2::new(center.x - 1.7, center.y + 3.2);
+    let body_l = Pos2::new(center.x - 3.2, center.y + 1.7);
+    let top_r = Pos2::new(center.x + 2.3, center.y - 3.8);
+    let top_b = Pos2::new(center.x + 3.8, center.y - 2.3);
+    painter.line_segment([body_l, top_r], s);
+    painter.line_segment([body_b, top_b], s);
+    painter.line_segment([top_r, top_b], s);
+    painter.line_segment([body_l, tip], s);
+    painter.line_segment([body_b, tip], s);
+}
+
+fn paint_close_icon(painter: &egui::Painter, center: Pos2, color: Color32) {
+    let s = Stroke::new(1.3_f32, color);
+    let d = 3.1;
+    painter.line_segment(
+        [
+            Pos2::new(center.x - d, center.y - d),
+            Pos2::new(center.x + d, center.y + d),
+        ],
+        s,
     );
-    let ctrl_r = Rect::from_min_max(Pos2::new(r.left() + LABEL_W, r.top()), r.max);
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(ctrl_r)
-            .layout(Layout::left_to_right(Align::Center)),
+    painter.line_segment(
+        [
+            Pos2::new(center.x + d, center.y - d),
+            Pos2::new(center.x - d, center.y + d),
+        ],
+        s,
     );
-    child.spacing_mut().item_spacing.x = 4.0;
-    content(&mut child);
 }
 
 fn paint_clipped(ui: &Ui, left_center: Pos2, max_w: f32, text: &str, font: FontId, color: Color32) {
@@ -2165,14 +3164,14 @@ fn paint_clipped(ui: &Ui, left_center: Pos2, max_w: f32, text: &str, font: FontI
     );
 }
 
-/// Compact AE-blue primary button (sized cleanly to its label — never a loud full-width brick).
+/// Compact AE-blue primary button with crisp 3px corners.
 fn accent_btn(ui: &mut Ui, label: &str, enabled: bool) -> bool {
     let g = ui
         .painter()
-        .layout_no_wrap(label.to_owned(), FontId::proportional(11.5), TEXT);
+        .layout_no_wrap(label.to_owned(), FontId::proportional(11.0), TEXT);
     let w = (g.size().x + 20.0).max(58.0);
     let (r, resp) = ui.allocate_exact_size(
-        Vec2::new(w, 23.0),
+        Vec2::new(w, 24.0),
         if enabled {
             Sense::click()
         } else {
@@ -2183,25 +3182,19 @@ fn accent_btn(ui: &mut Ui, label: &str, enabled: bool) -> bool {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
     let fill = if !enabled {
-        Color32::from_rgb(0x2B, 0x2B, 0x2B)
+        CARD
     } else if resp.hovered() {
         AE_BLUE_HOV
     } else {
         AE_BLUE
     };
     let fg = if enabled { Color32::WHITE } else { DIM };
-    ui.painter().rect(
-        r,
-        2.0,
-        fill,
-        Stroke::new(1.0_f32, if enabled { fill } else { BORDER }),
-        StrokeKind::Inside,
-    );
+    ui.painter().rect_filled(r, 3.0, fill);
     ui.painter().text(
         r.center(),
         Align2::CENTER_CENTER,
         label,
-        FontId::proportional(11.5),
+        FontId::proportional(11.0),
         fg,
     );
     enabled && resp.clicked()
@@ -2211,22 +3204,31 @@ fn quiet_btn(ui: &mut Ui, label: &str, active: bool) -> bool {
     let g = ui
         .painter()
         .layout_no_wrap(label.to_owned(), FontId::proportional(11.0), TEXT);
-    let (r, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 14.0, 22.0), Sense::click());
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 16.0, 24.0), Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
     let fill = if active {
-        Color32::from_rgb(0x36, 0x36, 0x36)
+        Color32::from_rgb(0x38, 0x38, 0x38)
     } else if resp.hovered() {
-        HOVER
+        CARD_HOV
     } else {
-        Color32::from_rgb(0x28, 0x28, 0x28)
+        CARD
     };
     ui.painter().rect(
         r,
-        2.0,
+        3.0,
         fill,
-        Stroke::new(1.0_f32, if active { AE_BLUE } else { BORDER }),
+        Stroke::new(
+            1.0_f32,
+            if active {
+                AE_BLUE
+            } else if resp.hovered() {
+                Color32::from_rgb(0x4A, 0x4A, 0x4A)
+            } else {
+                BORDER
+            },
+        ),
         StrokeKind::Inside,
     );
     ui.painter().text(
@@ -2237,7 +3239,7 @@ fn quiet_btn(ui: &mut Ui, label: &str, active: bool) -> bool {
         if active || resp.hovered() {
             TEXT
         } else {
-            Color32::from_rgb(0xBE, 0xBE, 0xBE)
+            Color32::from_rgb(0xC8, 0xC8, 0xC8)
         },
     );
     resp.clicked()
@@ -2247,13 +3249,13 @@ fn ghost_link(ui: &mut Ui, label: &str, col: Color32) -> bool {
     let g = ui
         .painter()
         .layout_no_wrap(label.to_owned(), FontId::proportional(11.0), col);
-    let (r, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 6.0, 20.0), Sense::click());
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(g.size().x, 22.0), Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
     let fg = if resp.hovered() {
         if col == DANGER {
-            Color32::from_rgb(0xF0, 0x70, 0x70)
+            Color32::from_rgb(0xF5, 0x76, 0x76)
         } else {
             TEXT
         }
@@ -2270,100 +3272,324 @@ fn ghost_link(ui: &mut Ui, label: &str, col: Color32) -> bool {
     resp.clicked()
 }
 
-fn inline_toggle<T: Copy + PartialEq>(
+struct ScrubResult {
+    changed: bool,
+    commit: bool,
+}
+
+/// Consumes only plain `Enter` (no Shift/Ctrl/Alt). `egui::InputState::consume_key`
+/// uses `matches_logically`, which ignores extra `Shift` and swallows `Shift+Enter`.
+fn consume_plain_enter(ui: &mut Ui) -> bool {
+    ui.input_mut(|i| {
+        let mut hit = false;
+        i.events.retain(|ev| {
+            if let egui::Event::Key {
+                key: egui::Key::Enter,
+                pressed: true,
+                modifiers,
+                ..
+            } = ev
+                && modifiers.matches_exact(egui::Modifiers::NONE)
+            {
+                hit = true;
+                false
+            } else {
+                true
+            }
+        });
+        hit
+    })
+}
+
+fn dark_scroll_area(ui: &mut Ui, id_salt: &str, max_h: f32, add: impl FnOnce(&mut Ui)) {
+    ui.scope(|ui| {
+        let sv = &mut ui.visuals_mut().widgets;
+        sv.inactive.bg_fill = Color32::from_rgb(0x4A, 0x4A, 0x4A);
+        sv.hovered.bg_fill = Color32::from_rgb(0x62, 0x62, 0x62);
+        sv.active.bg_fill = Color32::from_rgb(0x76, 0x76, 0x76);
+        sv.inactive.bg_stroke = Stroke::NONE;
+        sv.hovered.bg_stroke = Stroke::NONE;
+        sv.active.bg_stroke = Stroke::NONE;
+        ScrollArea::vertical()
+            .id_salt(id_salt)
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+            .max_height(max_h)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                *ui.visuals_mut() = ui.ctx().style().visuals.clone();
+                add(ui);
+            });
+    });
+}
+
+fn pill_switch<T: Copy + PartialEq>(
     ui: &mut Ui,
-    id: &str,
-    items: &[(T, &str)],
+    id_salt: &str,
+    opts: &[(T, &str)],
     current: T,
+    total_w: f32,
+    track_bg: Color32,
 ) -> Option<T> {
+    let n = opts.len().max(1) as f32;
+    let h = 23.0;
+    let (track_r, _) = ui.allocate_exact_size(Vec2::new(total_w, h), Sense::hover());
+    ui.painter().rect_filled(track_r, 3.0, track_bg);
+    let inner = track_r.shrink(2.0);
+    let seg_w = inner.width() / n;
     let mut picked = None;
-    let mut widths = Vec::with_capacity(items.len());
-    let mut total = 0.0_f32;
-    for &(_, lbl) in items {
-        let w = ui
-            .painter()
-            .layout_no_wrap(lbl.to_owned(), FontId::proportional(11.0), TEXT)
-            .size()
-            .x
-            + 12.0;
-        widths.push(w);
-        total += w;
-    }
-    let (outer, _) = ui.allocate_exact_size(Vec2::new(total, 20.0), Sense::hover());
-    ui.painter().rect(
-        outer,
-        2.0,
-        FIELD,
-        Stroke::new(1.0_f32, BORDER),
-        StrokeKind::Inside,
-    );
-    let mut x = outer.left();
-    for (i, (&(val, lbl), &w)) in items.iter().zip(widths.iter()).enumerate() {
-        let r = Rect::from_min_size(Pos2::new(x, outer.top()), Vec2::new(w, outer.height()));
-        let resp = ui.interact(r, Id::new((id, i)), Sense::click());
-        let active = val == current;
+    for (i, (val, label)) in opts.iter().enumerate() {
+        let seg_r = Rect::from_min_size(
+            Pos2::new(inner.left() + seg_w * i as f32, inner.top()),
+            Vec2::new(seg_w, inner.height()),
+        );
+        let resp = ui.interact(seg_r, Id::new((id_salt, i)), Sense::click());
         if resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
+        let active = *val == current;
         if active {
             ui.painter()
-                .rect_filled(r.shrink(1.0), 1.5, Color32::from_rgb(0x3B, 0x3B, 0x3B));
+                .rect_filled(seg_r, 2.0, Color32::from_rgb(0x3A, 0x3A, 0x3A));
+        } else if resp.hovered() {
+            ui.painter()
+                .rect_filled(seg_r, 2.0, Color32::from_rgb(0x26, 0x26, 0x26));
         }
         ui.painter().text(
-            r.center(),
+            seg_r.center(),
             Align2::CENTER_CENTER,
-            lbl,
-            FontId::proportional(11.0),
-            if active { TEXT } else { MUTED },
+            *label,
+            FontId::proportional(10.0),
+            if active {
+                Color32::from_rgb(0xF2, 0xF2, 0xF2)
+            } else {
+                MUTED
+            },
         );
-        if resp.clicked() {
-            picked = Some(val);
+        if resp.clicked() && !active {
+            picked = Some(*val);
         }
-        x += w;
     }
     picked
 }
 
-/// Frameless AE-blue scrubbable number (exact After Effects Effect Controls feel!).
-fn ae_scrub(
+fn figma_scrub_readonly_cell(ui: &mut Ui, rect: Rect, label: &str, value_text: &str) {
+    ui.painter()
+        .rect_filled(rect, 2.0, Color32::from_rgb(0x1E, 0x1E, 0x1E));
+    ui.painter().text(
+        Pos2::new(rect.left() + 7.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(10.5),
+        Color32::from_rgb(0x5E, 0x5E, 0x5E),
+    );
+    ui.painter().text(
+        Pos2::new(rect.right() - 7.0, rect.center().y),
+        Align2::RIGHT_CENTER,
+        value_text,
+        FontId::proportional(10.5),
+        Color32::from_rgb(0x6E, 0x6E, 0x6E),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn figma_scrub_cell(
     ui: &mut Ui,
+    rect: Rect,
+    id_salt: impl std::hash::Hash,
+    label: &str,
     val: &mut f32,
     range: std::ops::RangeInclusive<f32>,
     suffix: &str,
-) -> bool {
-    ui.scope(|ui| {
-        ui.visuals_mut().widgets.inactive.bg_fill = Color32::TRANSPARENT;
-        ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
-        ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::NONE;
-        ui.visuals_mut().widgets.inactive.fg_stroke = Stroke::new(1.0_f32, AE_BLUE);
-        ui.visuals_mut().widgets.hovered.bg_fill = FIELD;
-        ui.visuals_mut().widgets.hovered.weak_bg_fill = FIELD;
-        ui.visuals_mut().widgets.hovered.fg_stroke = Stroke::new(1.0_f32, AE_BLUE_HOV);
-        ui.add(
-            egui::DragValue::new(val)
-                .range(range)
-                .speed(0.5)
-                .fixed_decimals(0)
-                .suffix(suffix),
-        )
-        .changed()
-    })
-    .inner
+    bg: Color32,
+) -> ScrubResult {
+    let hovered = ui.rect_contains_pointer(rect);
+    ui.painter().rect(
+        rect,
+        2.0,
+        if hovered {
+            Color32::from_rgb(0x27, 0x27, 0x27)
+        } else {
+            bg
+        },
+        if hovered {
+            Stroke::new(1.0_f32, Color32::from_rgb(0x45, 0x45, 0x45))
+        } else {
+            Stroke::NONE
+        },
+        StrokeKind::Inside,
+    );
+    let lbl_col = Color32::from_rgb(0x8A, 0x8A, 0x8A);
+    let lbl_g = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), FontId::proportional(10.5), lbl_col);
+    let lbl_w = lbl_g.size().x;
+    ui.painter().galley(
+        Pos2::new(rect.left() + 7.0, rect.center().y - lbl_g.size().y * 0.5),
+        lbl_g,
+        lbl_col,
+    );
+    let val_left = (rect.left() + 7.0 + lbl_w + 4.0).min(rect.right() - 24.0);
+    let val_r =
+        Rect::from_min_max(Pos2::new(val_left, rect.top()), rect.max).shrink2(Vec2::new(6.0, 0.0));
+    let mut vui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(val_r)
+            .layout(Layout::right_to_left(Align::Center)),
+    );
+    let resp = vui
+        .push_id(id_salt, |ui| {
+            ui.spacing_mut().button_padding = Vec2::new(2.0, 0.0);
+            ui.spacing_mut().interact_size = Vec2::new(24.0, rect.height());
+            ui.visuals_mut().widgets.inactive.bg_fill = Color32::TRANSPARENT;
+            ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+            ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::NONE;
+            ui.visuals_mut().widgets.inactive.fg_stroke =
+                Stroke::new(1.0_f32, if hovered { AE_BLUE_HOV } else { TEXT });
+            ui.visuals_mut().widgets.hovered.bg_fill = Color32::TRANSPARENT;
+            ui.visuals_mut().widgets.hovered.weak_bg_fill = Color32::TRANSPARENT;
+            ui.visuals_mut().widgets.hovered.fg_stroke = Stroke::new(1.0_f32, AE_BLUE_HOV);
+            ui.add(
+                egui::DragValue::new(val)
+                    .range(range)
+                    .speed(0.5)
+                    .fixed_decimals(0)
+                    .suffix(suffix),
+            )
+        })
+        .inner;
+    ScrubResult {
+        changed: resp.changed(),
+        commit: resp.drag_stopped() || resp.lost_focus(),
+    }
 }
 
-fn ae_scrub_u32(
+fn figma_scrub_wrap_cell(ui: &mut Ui, rect: Rect, val: &mut u32, bg: Color32) -> ScrubResult {
+    let hovered = ui.rect_contains_pointer(rect);
+    ui.painter().rect(
+        rect,
+        2.0,
+        if hovered {
+            Color32::from_rgb(0x27, 0x27, 0x27)
+        } else {
+            bg
+        },
+        if hovered {
+            Stroke::new(1.0_f32, Color32::from_rgb(0x45, 0x45, 0x45))
+        } else {
+            Stroke::NONE
+        },
+        StrokeKind::Inside,
+    );
+    ui.painter().text(
+        Pos2::new(rect.left() + 7.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        "Wrap",
+        FontId::proportional(10.5),
+        Color32::from_rgb(0x8A, 0x8A, 0x8A),
+    );
+    let val_r = Rect::from_min_max(Pos2::new(rect.left() + 38.0, rect.top()), rect.max)
+        .shrink2(Vec2::new(6.0, 0.0));
+    let mut vui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(val_r)
+            .layout(Layout::right_to_left(Align::Center)),
+    );
+    let resp = vui
+        .push_id("ae_fg_wrap", |ui| {
+            ui.spacing_mut().button_padding = Vec2::new(2.0, 0.0);
+            ui.spacing_mut().interact_size = Vec2::new(24.0, rect.height());
+            ui.visuals_mut().widgets.inactive.bg_fill = Color32::TRANSPARENT;
+            ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+            ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::NONE;
+            ui.visuals_mut().widgets.inactive.fg_stroke =
+                Stroke::new(1.0_f32, if hovered { AE_BLUE_HOV } else { TEXT });
+            ui.visuals_mut().widgets.hovered.bg_fill = Color32::TRANSPARENT;
+            ui.visuals_mut().widgets.hovered.weak_bg_fill = Color32::TRANSPARENT;
+            ui.visuals_mut().widgets.hovered.fg_stroke = Stroke::new(1.0_f32, AE_BLUE_HOV);
+            ui.add(
+                egui::DragValue::new(val)
+                    .range(0..=80)
+                    .speed(0.5)
+                    .custom_formatter(|v, _| {
+                        let n = v.round() as u32;
+                        if n == 0 {
+                            "Off".to_owned()
+                        } else {
+                            format!("{n}ch")
+                        }
+                    })
+                    .custom_parser(|s| {
+                        let t = s.trim().to_ascii_lowercase();
+                        if t == "off" || t == "0" {
+                            Some(0.0)
+                        } else {
+                            t.trim_end_matches("ch").trim().parse::<f64>().ok()
+                        }
+                    }),
+            )
+        })
+        .inner;
+    ScrubResult {
+        changed: resp.changed(),
+        commit: resp.drag_stopped() || resp.lost_focus(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn figma_scrub_u32_cell(
     ui: &mut Ui,
+    rect: Rect,
+    id_salt: impl std::hash::Hash,
+    label: &str,
     val: &mut u32,
     range: std::ops::RangeInclusive<u32>,
     suffix: &str,
+    bg: Color32,
 ) -> bool {
-    ui.scope(|ui| {
+    let hovered = ui.rect_contains_pointer(rect);
+    ui.painter().rect(
+        rect,
+        2.0,
+        if hovered {
+            Color32::from_rgb(0x27, 0x27, 0x27)
+        } else {
+            bg
+        },
+        if hovered {
+            Stroke::new(1.0_f32, Color32::from_rgb(0x45, 0x45, 0x45))
+        } else {
+            Stroke::NONE
+        },
+        StrokeKind::Inside,
+    );
+    let lbl_col = Color32::from_rgb(0x8A, 0x8A, 0x8A);
+    let lbl_g = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), FontId::proportional(10.5), lbl_col);
+    let lbl_w = lbl_g.size().x;
+    ui.painter().galley(
+        Pos2::new(rect.left() + 7.0, rect.center().y - lbl_g.size().y * 0.5),
+        lbl_g,
+        lbl_col,
+    );
+    let val_left = (rect.left() + 7.0 + lbl_w + 4.0).min(rect.right() - 24.0);
+    let val_r =
+        Rect::from_min_max(Pos2::new(val_left, rect.top()), rect.max).shrink2(Vec2::new(6.0, 0.0));
+    let mut vui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(val_r)
+            .layout(Layout::right_to_left(Align::Center)),
+    );
+    vui.push_id(id_salt, |ui| {
+        ui.spacing_mut().button_padding = Vec2::new(2.0, 0.0);
+        ui.spacing_mut().interact_size = Vec2::new(24.0, rect.height());
         ui.visuals_mut().widgets.inactive.bg_fill = Color32::TRANSPARENT;
         ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
         ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::NONE;
-        ui.visuals_mut().widgets.inactive.fg_stroke = Stroke::new(1.0_f32, AE_BLUE);
-        ui.visuals_mut().widgets.hovered.bg_fill = FIELD;
-        ui.visuals_mut().widgets.hovered.weak_bg_fill = FIELD;
+        ui.visuals_mut().widgets.inactive.fg_stroke =
+            Stroke::new(1.0_f32, if hovered { AE_BLUE_HOV } else { TEXT });
+        ui.visuals_mut().widgets.hovered.bg_fill = Color32::TRANSPARENT;
+        ui.visuals_mut().widgets.hovered.weak_bg_fill = Color32::TRANSPARENT;
         ui.visuals_mut().widgets.hovered.fg_stroke = Stroke::new(1.0_f32, AE_BLUE_HOV);
         ui.add(egui::DragValue::new(val).range(range).suffix(suffix))
             .changed()
@@ -2483,6 +3709,8 @@ mod visual_tests {
                     text: "Burnish flare is rising!".into(),
                     in_point: 1.2,
                     out_point: 3.8,
+                    font_size: 48.0,
+                    font: "CenturyGothic-Bold".into(),
                 },
                 AeSubLayer {
                     layer_index: 4,
@@ -2491,6 +3719,8 @@ mod visual_tests {
                     text: "Let's put it out together.".into(),
                     in_point: 4.1,
                     out_point: 6.5,
+                    font_size: 42.0,
+                    font: "CenturyGothic-Bold".into(),
                 },
             ],
             sub_sig: (4, 4),
@@ -2661,7 +3891,93 @@ mod visual_tests {
         app.sub_embedded_mode = false;
         render_ae_png(&mut app, &ctx, &mut sw, 280, 420, &dir.join("02_subs.png"));
 
+        app.editing_sub_cue = Some((4, 1));
+        render_ae_png(
+            &mut app,
+            &ctx,
+            &mut sw,
+            280,
+            420,
+            &dir.join("02_subs_editing.png"),
+        );
+        app.editing_sub_cue = None;
+
         app.tab = AeTab::Crop;
         render_ae_png(&mut app, &ctx, &mut sw, 280, 420, &dir.join("03_crop.png"));
+
+        // Empty state Subtitles audit (selected clip with zero embedded subtitle tracks)
+        let empty_bridge = AeNativeBridge::new();
+        let clean_p = PathBuf::from(r"D:\Footage\Opening_Clean.mp4");
+        empty_bridge.update_snapshot(AeSnapshot {
+            comp_name: Some("Main Edit".into()),
+            comp_width: 1920,
+            comp_height: 1080,
+            comp_fps: 23.976,
+            active_footage: Some(ActiveFootage {
+                path: clean_p.clone(),
+                label: "Opening_Clean.mp4".into(),
+                item_id: 20,
+                width: 1920,
+                height: 1080,
+                layer_index: Some(1),
+                layer_start_time: 0.0,
+                layer_in_point: 0.0,
+                layer_out_point: 30.0,
+                layer_stretch: 100.0,
+            }),
+            ..Default::default()
+        });
+        let mut empty_app = AePanelApp::new(&ctx, empty_bridge);
+        empty_app.probes.insert(
+            clean_p.clone(),
+            Some(MediaProbe {
+                path: clean_p,
+                format_name: "mp4".into(),
+                duration_secs: Some(30.0),
+                size_bytes: 80_000_000,
+                start_time_secs: Some(0.0),
+                streams: vec![],
+                mp4_faststart: Some(true),
+            }),
+        );
+        empty_app.tab = AeTab::Subtitles;
+        render_ae_png(
+            &mut empty_app,
+            &ctx,
+            &mut sw,
+            280,
+            420,
+            &dir.join("02_subs_empty.png"),
+        );
+    }
+
+    #[test]
+    fn scripts_in_detects_japanese_and_covers_all_filename_glyphs() {
+        let title = "【原神】ストーリームービー「無垢なる夜明けに捧ぐ」[m2HcJZ9Y9ck].mp4";
+        assert_eq!(scripts_in(title), vec!["ja"]);
+        assert_eq!(scripts_in("plain_english_clip.mp4"), Vec::<&str>::new());
+        assert_eq!(scripts_in("【原神】.mp4"), vec!["zh-Hans"]);
+        assert_eq!(scripts_in("한국어 자막"), vec!["ko"]);
+
+        #[cfg(windows)]
+        {
+            use ab_glyph::{Font, FontRef};
+            let ja = load_script_font("ja").expect("expected Windows Japanese fallback font");
+            let bytes = match &ja.font {
+                std::borrow::Cow::Borrowed(b) => *b,
+                std::borrow::Cow::Owned(b) => b.as_slice(),
+            };
+            let face = FontRef::try_from_slice_and_index(bytes, ja.index)
+                .expect("valid Japanese font face");
+            for ch in title.chars() {
+                assert_ne!(
+                    face.glyph_id(ch).0,
+                    0,
+                    "missing glyph for {:?} (U+{:04X}) in ja fallback font",
+                    ch,
+                    ch as u32
+                );
+            }
+        }
     }
 }

@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 #[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const CREATE_NO_WINDOW: u32 = super::vram_cache::BACKGROUND_PROCESS_FLAGS;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SubCue {
@@ -209,6 +209,8 @@ pub fn extract_embedded_cues_range(
         "-nostdin",
         "-v",
         "error",
+        "-threads",
+        "1",
         "-probesize",
         "2M",
         "-analyzeduration",

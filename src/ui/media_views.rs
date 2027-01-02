@@ -24,9 +24,9 @@ type CollectedPaths = (
     HashMap<PathBuf, Vec<PathBuf>>,
 );
 
-const THUMB_CACHE_CAP: usize = 200;
-const PREVIEW_CACHE_CAP: usize = 32;
-const TIMELINE_CACHE_CAP: usize = 16;
+const THUMB_CACHE_CAP: usize = 96;
+const PREVIEW_CACHE_CAP: usize = 12;
+const TIMELINE_CACHE_CAP: usize = 8;
 
 type TimelineSlot = Arc<(std::sync::Mutex<Option<(PathBuf, f64)>>, std::sync::Condvar)>;
 type TimelineTile = (PathBuf, usize, usize, media::ThumbnailImage);
@@ -761,6 +761,7 @@ pub(crate) struct MediaState {
     pub timelines: HashMap<PathBuf, TimelineState>,
     timeline_order: VecDeque<PathBuf>,
     timeline_slot: Option<TimelineSlot>,
+    timeline_cancel: Arc<AtomicBool>,
     timeline_rx: Option<mpsc::Receiver<TimelineTile>>,
     pub(super) trim_view: super::timeline::TimeView,
     pub(super) zoom_tiles: super::timeline::ZoomTiles,
@@ -872,6 +873,7 @@ impl Default for MediaState {
             timelines: HashMap::new(),
             timeline_order: VecDeque::new(),
             timeline_slot: None,
+            timeline_cancel: Arc::new(AtomicBool::new(false)),
             timeline_rx: None,
             trim_view: Default::default(),
             zoom_tiles: Default::default(),
@@ -1504,7 +1506,7 @@ impl MediaState {
                 std::sync::Condvar::new(),
             ));
             let (done_tx, done_rx) = mpsc::channel::<(PathBuf, Option<media::ThumbnailImage>)>();
-            let workers = std::thread::available_parallelism().map_or(3, |n| n.get().clamp(2, 4));
+            let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 2));
             for _ in 0..workers {
                 let worker_q = Arc::clone(&shared);
                 let tx = done_tx.clone();
@@ -1646,12 +1648,13 @@ impl MediaState {
             let slot: TimelineSlot =
                 Arc::new((std::sync::Mutex::new(None), std::sync::Condvar::new()));
             let worker_slot = Arc::clone(&slot);
+            let cancel_flag = Arc::clone(&self.timeline_cancel);
             let (done_tx, done_rx) = mpsc::channel::<TimelineTile>();
             let repaint = ctx.clone();
             std::thread::spawn(move || {
                 let backend = FfmpegBackend::new(ff_paths);
-                let cancel = AtomicBool::new(false);
                 while let Some((p, dur)) = next_wanted(&worker_slot) {
+                    cancel_flag.store(false, Ordering::Release);
                     let tx = &done_tx;
                     let rp = &repaint;
                     let p_ref = &p;
@@ -1659,7 +1662,7 @@ impl MediaState {
                         p_ref,
                         dur,
                         16,
-                        &cancel,
+                        &cancel_flag,
                         |total, idx, _ts, img| {
                             if tx.send((p_ref.clone(), total, idx, img)).is_ok() {
                                 rp.request_repaint();
@@ -1671,6 +1674,8 @@ impl MediaState {
             self.timeline_slot = Some(slot);
             self.timeline_rx = Some(done_rx);
         }
+        // Immediately cancel any previous clip's FFmpeg filmstrip pipe so switching clips is instant.
+        self.timeline_cancel.store(true, Ordering::Release);
         let key = path.to_path_buf();
         let replaced = if let Some(slot) = &self.timeline_slot
             && let Ok(mut guard) = slot.0.lock()
@@ -3632,6 +3637,7 @@ impl App {
             }
             if let Some((f_pts, rgba)) = frame {
                 let ci = egui::ColorImage::from_rgba_unmultiplied(dims, &rgba);
+                player.recycle_frame(rgba);
                 match &mut self.media.trim_player_tex {
                     Some((tp, ts, tex)) => {
                         *tp = p_path.clone();

@@ -624,6 +624,7 @@ pub const imBadFormatIndex: prMALError = 301;
 
 pub const kRandomAccessImport: i32 = 0;
 pub const alphaNone: u8 = 0;
+pub const alphaStraight: u8 = 1;
 pub const alphaOpaque: u8 = 5;
 pub const kPrOpenFileAccess_ReadOnly: i32 = 0;
 
@@ -911,17 +912,60 @@ pub unsafe fn is_after_effects(basic: *mut SPBasicSuite) -> bool {
     }
 }
 
+const MAX_LOG_BYTES: u64 = 512 * 1024;
+static LOG_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+
 pub fn log_line(msg: &str) {
+    let _guard = LOG_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         let dir = std::path::PathBuf::from(local).join("Ars");
         let _ = std::fs::create_dir_all(&dir);
+        let log_path = dir.join("premiere-plugin.log");
+        if std::fs::metadata(&log_path)
+            .map(|m| m.len() >= MAX_LOG_BYTES)
+            .unwrap_or(false)
+        {
+            let old_path = dir.join("premiere-plugin.old.log");
+            let _ = std::fs::remove_file(&old_path);
+            let _ = std::fs::rename(&log_path, &old_path);
+        }
         if let Ok(mut f) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(dir.join("premiere-plugin.log"))
+            .open(&log_path)
         {
             use std::io::Write;
-            let _ = writeln!(f, "{msg}");
+            let _ = writeln!(f, "[ars-pr] {msg}");
+        }
+    }
+}
+
+/// Removes stale `ars-pr-aud-*.f32` temp audio files (> 2 hours old) left behind if Premiere
+/// Pro or Adobe Media Encoder crashed mid-export.
+pub fn sweep_stale_pr_temps() {
+    let now = std::time::SystemTime::now();
+    let ttl = std::time::Duration::from_secs(2 * 3600);
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if name.starts_with("ars-pr-aud-")
+            && name.ends_with(".f32")
+            && entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| now.duration_since(t).ok())
+                .is_some_and(|age| age > ttl)
+        {
+            let _ = std::fs::remove_file(&path);
         }
     }
 }

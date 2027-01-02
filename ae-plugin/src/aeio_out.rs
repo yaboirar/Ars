@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock};
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const CREATE_NO_WINDOW: u32 = ars::media::vram_cache::BACKGROUND_PROCESS_FLAGS;
 const ARSO_SIG: AEIO_ModuleSignature = 0x4152_534F; // 'ARSO'
 const OPT_MAGIC: u32 = 0x4152_5332; // 'ARS2'
 const VIDEO_PIPE_BUF: usize = 2 * 1024 * 1024;
@@ -1039,12 +1039,10 @@ fn append_video_args(
     }
     if opts.codec == CODEC_PRORES_4444 {
         vf_parts.push(
-            "scale=out_color_matrix=bt709:out_range=tv:flags=lanczos+accurate_rnd+full_chroma_int,format=yuva444p10le",
+            "scale=out_color_matrix=bt709:out_range=tv:flags=bilinear+accurate_rnd,format=yuva444p10le",
         );
     } else {
-        vf_parts.push(
-            "scale=out_color_matrix=bt709:out_range=tv:flags=lanczos+accurate_rnd+full_chroma_int",
-        );
+        vf_parts.push("scale=out_color_matrix=bt709:out_range=tv:flags=bilinear+accurate_rnd");
     }
     if !vf_parts.is_empty() {
         cmd.args(["-vf", &vf_parts.join(",")]);
@@ -1441,14 +1439,17 @@ unsafe extern "C" fn start_adding(
         let mut cmd = Command::new(ffmpeg);
         cmd.creation_flags(CREATE_NO_WINDOW);
         cmd.args(["-y", "-nostdin", "-v", "error"]);
-        // On GPU hardware encodes, cap FFmpeg's CPU swscale/filter threads so it doesn't spawn
-        // 16-32 worker threads (~500 MB private RAM) competing with After Effects' render threads.
+        // Cap FFmpeg threads cleanly on both GPU and CPU encodes so it never pegs 100% CPU
+        // or spawns 16-32 worker threads (~500 MB private RAM) fighting After Effects.
         if opts.encoder_mode == ENC_AUTO_GPU
             && !opts.is_prores()
             && opts.container != CONT_GIF
             && opts.codec != CODEC_VP9
         {
-            cmd.args(["-filter_threads", "2", "-threads", "4"]);
+            cmd.args(["-filter_threads", "2", "-threads", "2"]);
+        } else {
+            let enc_threads = ars::media::vram_cache::recommended_encode_threads().to_string();
+            cmd.args(["-filter_threads", "2", "-threads", &enc_threads]);
         }
         cmd.args([
             "-f",

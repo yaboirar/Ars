@@ -18,11 +18,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
-use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
 use serde::{Deserialize, Serialize};
 
 use crate::media::crop::{self, CropBox};
 use crate::media::sub_cues::{self, SubCue};
+use crate::media::sub_render::{
+    RenderedSubBitmap, cached_font_stack, find_active_text as find_active_cue_text,
+    rasterize_subtitle,
+};
 
 /// EffectCraft external helper protocol version.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -560,19 +563,28 @@ impl FrameExchange {
         Ok((pixels, byte_len))
     }
 
-    fn read_pixels(&mut self, image: &ImageRef) -> Result<Vec<[f32; 4]>, String> {
+    fn read_pixels_into(
+        &mut self,
+        image: &ImageRef,
+        out: &mut Vec<[f32; 4]>,
+    ) -> Result<(), String> {
         let (pixels, _) = self.checked_bounds(image)?;
+        out.clear();
         if pixels == 0 {
-            return Ok(Vec::new());
+            return Ok(());
         }
-        let mut out = vec![[0.0f32; 4]; pixels];
+        // Shrink oversized pooled buffers when frame resolution drops significantly (> 4x).
+        if out.capacity() > pixels.saturating_mul(4) && out.capacity() > 262_144 {
+            *out = Vec::with_capacity(pixels);
+        }
+        out.resize(pixels, [0.0f32; 4]);
         self.file
             .seek(SeekFrom::Start(image.offset))
             .map_err(|e| format!("frame exchange seek failed: {e}"))?;
         self.file
-            .read_exact(bytemuck::cast_slice_mut(&mut out))
+            .read_exact(bytemuck::cast_slice_mut(out.as_mut_slice()))
             .map_err(|e| format!("frame exchange read failed: {e}"))?;
-        Ok(out)
+        Ok(())
     }
 
     fn write_pixels(&mut self, image: &ImageRef, pixels: &[[f32; 4]]) -> Result<(), String> {
@@ -732,15 +744,37 @@ fn sample_bilinear_clamped(
     ]
 }
 
+fn crop_is_manual_noop(manifest: &PluginManifest, req: &RenderRequest) -> bool {
+    let params = ParamView {
+        manifest,
+        flat: &req.flat,
+        texts: &req.texts,
+    };
+    if params.b("auto_detect") {
+        return false;
+    }
+    let scale = if req.frame.scale.is_finite() && req.frame.scale > 0.0 {
+        req.frame.scale
+    } else {
+        1.0
+    };
+    let top = (params.f("top").clamp(0.0, 2000.0) * scale).round() as usize;
+    let bottom = (params.f("bottom").clamp(0.0, 2000.0) * scale).round() as usize;
+    let left = (params.f("left").clamp(0.0, 2000.0) * scale).round() as usize;
+    let right = (params.f("right").clamp(0.0, 2000.0) * scale).round() as usize;
+    top == 0 && bottom == 0 && left == 0 && right == 0
+}
+
 fn render_crop(
     manifest: &PluginManifest,
     req: &RenderRequest,
     pixels: &mut [[f32; 4]],
-) -> Result<(), String> {
+    scratch: &mut Vec<[f32; 4]>,
+) -> Result<bool, String> {
     let w = req.frame.width as usize;
     let h = req.frame.height as usize;
     if w == 0 || h == 0 || pixels.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
 
     let params = ParamView {
@@ -794,7 +828,7 @@ fn render_crop(
     };
 
     if top == 0 && bottom == 0 && left == 0 && right == 0 {
-        return Ok(());
+        return Ok(false);
     }
 
     let l = left.min(w.saturating_sub(1));
@@ -831,25 +865,35 @@ fn render_crop(
         }
         // Mode 1: Fill - stretch the active content cleanly across the full frame without cutting off content.
         1 => {
-            let src = pixels.to_vec();
+            if scratch.capacity() > pixels.len().saturating_mul(4) && scratch.capacity() > 262_144 {
+                *scratch = Vec::with_capacity(pixels.len());
+            }
+            scratch.clear();
+            scratch.extend_from_slice(pixels);
             let cw_f = cw as f64;
             let ch_f = ch as f64;
-            let w_f = w as f64;
-            let h_f = h as f64;
+            let inv_w = 1.0 / (w as f64);
+            let inv_h = 1.0 / (h as f64);
             let l_f = l as f64;
             let t_f = t as f64;
+            let sx_lut: Vec<f64> = (0..w)
+                .map(|x| l_f + ((x as f64 + 0.5) * inv_w) * cw_f - 0.5)
+                .collect();
             for y in 0..h {
-                let sy = t_f + ((y as f64 + 0.5) / h_f) * ch_f - 0.5;
+                let sy = t_f + ((y as f64 + 0.5) * inv_h) * ch_f - 0.5;
                 let row_off = y * w;
-                for x in 0..w {
-                    let sx = l_f + ((x as f64 + 0.5) / w_f) * cw_f - 0.5;
-                    pixels[row_off + x] = sample_bilinear_clamped(&src, w, sx, sy, bounds);
+                for (x, &sx) in sx_lut.iter().enumerate() {
+                    pixels[row_off + x] = sample_bilinear_clamped(scratch, w, sx, sy, bounds);
                 }
             }
         }
         // Mode 2: Fit - scale uniformly preserving cropped content aspect ratio, centered in frame.
         _ => {
-            let src = pixels.to_vec();
+            if scratch.capacity() > pixels.len().saturating_mul(4) && scratch.capacity() > 262_144 {
+                *scratch = Vec::with_capacity(pixels.len());
+            }
+            scratch.clear();
+            scratch.extend_from_slice(pixels);
             let cw_f = cw as f64;
             let ch_f = ch as f64;
             let w_f = w as f64;
@@ -859,8 +903,16 @@ fn render_crop(
             let fit_h = ch_f * fit_scale;
             let off_x = (w_f - fit_w) * 0.5;
             let off_y = (h_f - fit_h) * 0.5;
+            let inv_fit_w = 1.0 / fit_w;
+            let inv_fit_h = 1.0 / fit_h;
             let l_f = l as f64;
             let t_f = t as f64;
+            let sx_lut: Vec<Option<f64>> = (0..w)
+                .map(|x| {
+                    let fx = (x as f64 + 0.5) - off_x;
+                    (fx >= 0.0 && fx < fit_w).then_some(l_f + (fx * inv_fit_w) * cw_f - 0.5)
+                })
+                .collect();
 
             for y in 0..h {
                 let fy = (y as f64 + 0.5) - off_y;
@@ -869,21 +921,19 @@ fn render_crop(
                     pixels[row_off..row_off + w].fill([0.0, 0.0, 0.0, 0.0]);
                     continue;
                 }
-                let sy = t_f + (fy / fit_h) * ch_f - 0.5;
-                for x in 0..w {
-                    let fx = (x as f64 + 0.5) - off_x;
-                    if fx < 0.0 || fx >= fit_w {
-                        pixels[row_off + x] = [0.0, 0.0, 0.0, 0.0];
+                let sy = t_f + (fy * inv_fit_h) * ch_f - 0.5;
+                for (x, sx_opt) in sx_lut.iter().enumerate() {
+                    if let Some(sx) = *sx_opt {
+                        pixels[row_off + x] = sample_bilinear_clamped(scratch, w, sx, sy, bounds);
                     } else {
-                        let sx = l_f + (fx / fit_w) * cw_f - 0.5;
-                        pixels[row_off + x] = sample_bilinear_clamped(&src, w, sx, sy, bounds);
+                        pixels[row_off + x] = [0.0, 0.0, 0.0, 0.0];
                     }
                 }
             }
         }
     }
 
-    Ok(())
+    Ok(true)
 }
 
 // ---------------------------------------------------------------------------
@@ -898,53 +948,11 @@ struct SubCacheKey {
     track: usize,
 }
 
-static SUB_CUE_CACHE: OnceLock<Mutex<HashMap<SubCacheKey, Arc<Vec<SubCue>>>>> = OnceLock::new();
-static SUB_FONT: OnceLock<Option<FontArc>> = OnceLock::new();
+type SubWindowEntry = (f64, f64, Arc<Vec<SubCue>>);
 
-fn cached_font() -> Option<&'static FontArc> {
-    SUB_FONT
-        .get_or_init(|| {
-            let mut candidates: Vec<PathBuf> = Vec::new();
-            #[cfg(windows)]
-            {
-                let windir = std::env::var_os("WINDIR")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-                let fonts = windir.join("Fonts");
-                for name in [
-                    "segoeuib.ttf",
-                    "arialbd.ttf",
-                    "segoeui.ttf",
-                    "arial.ttf",
-                    "tahoma.ttf",
-                    "calibri.ttf",
-                ] {
-                    candidates.push(fonts.join(name));
-                }
-            }
-            #[cfg(not(windows))]
-            {
-                for p in [
-                    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-                    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-                    "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
-                    "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
-                    "/System/Library/Fonts/Helvetica.ttc",
-                ] {
-                    candidates.push(PathBuf::from(p));
-                }
-            }
-            for path in candidates {
-                if let Ok(bytes) = std::fs::read(&path)
-                    && let Ok(font) = FontArc::try_from_vec(bytes)
-                {
-                    return Some(font);
-                }
-            }
-            None
-        })
-        .as_ref()
-}
+static SUB_CUE_CACHE: OnceLock<Mutex<HashMap<SubCacheKey, Arc<Vec<SubCue>>>>> = OnceLock::new();
+static SUB_WINDOW_CACHE: OnceLock<Mutex<HashMap<SubCacheKey, SubWindowEntry>>> = OnceLock::new();
+static SUB_EXTRACTING: OnceLock<Mutex<HashSet<SubCacheKey>>> = OnceLock::new();
 
 fn is_text_subtitle_ext(path: &Path) -> bool {
     matches!(
@@ -956,7 +964,33 @@ fn is_text_subtitle_ext(path: &Path) -> bool {
     )
 }
 
-fn load_cached_cues(path: &Path, track: usize) -> Option<Arc<Vec<SubCue>>> {
+fn spawn_full_embedded_extract(ffmpeg: PathBuf, source: PathBuf, key: SubCacheKey) {
+    let set = SUB_EXTRACTING.get_or_init(|| Mutex::new(HashSet::new()));
+    {
+        let mut g = set.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.insert(key.clone()) {
+            return;
+        }
+    }
+    std::thread::spawn(move || {
+        let mut extracted =
+            sub_cues::extract_embedded_cues(&ffmpeg, &source, key.track).unwrap_or_default();
+        extracted.sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
+        let cache = SUB_CUE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.len() >= MAX_CACHE_ENTRIES {
+                guard.clear();
+            }
+            guard.insert(key.clone(), Arc::new(extracted));
+        }
+        if let Some(set) = SUB_EXTRACTING.get() {
+            set.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        }
+    });
+}
+
+fn load_cached_cues(path: &Path, track: usize, t_secs: f64) -> Option<Arc<Vec<SubCue>>> {
     let (path_lower, mtime_nanos, file_len) = file_fingerprint(path)?;
     let key = SubCacheKey {
         path_lower,
@@ -975,239 +1009,47 @@ fn load_cached_cues(path: &Path, track: usize) -> Option<Arc<Vec<SubCue>>> {
         return Some(hit);
     }
 
-    let mut cues = if is_text_subtitle_ext(path) {
-        sub_cues::parse_subtitle_file(path).unwrap_or_default()
-    } else if let Some((ffmpeg, _)) = crate::discover_ffmpeg_pair() {
-        sub_cues::extract_embedded_cues(&ffmpeg, path, track).unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    cues.sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
-    let arc = Arc::new(cues);
-
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.len() >= MAX_CACHE_ENTRIES {
-        guard.clear();
-    }
-    guard.insert(key, Arc::clone(&arc));
-    Some(arc)
-}
-
-/// O(log N) lookup for active cues at `t_secs` (joins overlapping cues with `\n`).
-fn find_active_cue_text(cues: &[SubCue], t_secs: f64) -> Option<String> {
-    if cues.is_empty() || !t_secs.is_finite() {
-        return None;
-    }
-    let idx = cues.partition_point(|c| c.start_secs <= t_secs);
-    if idx == 0 {
-        return None;
-    }
-    let mut lines: Vec<&str> = Vec::new();
-    for cue in &cues[..idx] {
-        if cue.start_secs <= t_secs && t_secs < cue.end_secs && !cue.text.trim().is_empty() {
-            lines.push(cue.text.trim());
+    if is_text_subtitle_ext(path) {
+        let mut cues = sub_cues::parse_subtitle_file(path).unwrap_or_default();
+        cues.sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
+        let arc = Arc::new(cues);
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_CACHE_ENTRIES {
+            guard.clear();
         }
+        guard.insert(key, Arc::clone(&arc));
+        return Some(arc);
     }
-    if lines.is_empty() {
-        None
-    } else {
-        Some(lines.join("\n"))
-    }
-}
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct BitmapKey {
-    text: String,
-    font_px_tenths: u32,
-    outline_px_tenths: u32,
-    max_width: usize,
-}
-
-struct RenderedSubBitmap {
-    width: usize,
-    height: usize,
-    /// Interleaved `[fill_alpha, outline_alpha]` pairs (`0..=255`).
-    alpha_pairs: Vec<u8>,
-}
-
-static BITMAP_CACHE: OnceLock<Mutex<HashMap<BitmapKey, Arc<RenderedSubBitmap>>>> = OnceLock::new();
-
-fn wrap_lines(font: &FontArc, scale: PxScale, text: &str, max_width: f32) -> Vec<String> {
-    let sf = font.as_scaled(scale);
-    let space_w = sf.h_advance(font.glyph_id(' '));
-    let mut out = Vec::new();
-    for raw_line in text.lines() {
-        let mut cur = String::new();
-        let mut cur_w = 0.0f32;
-        for word in raw_line.split_whitespace() {
-            let mut word_w = 0.0f32;
-            let mut prev = None;
-            for ch in word.chars() {
-                let gid = font.glyph_id(ch);
-                if let Some(p) = prev {
-                    word_w += sf.kern(p, gid);
-                }
-                word_w += sf.h_advance(gid);
-                prev = Some(gid);
-            }
-            if !cur.is_empty() && cur_w + space_w + word_w > max_width {
-                out.push(std::mem::take(&mut cur));
-                cur_w = 0.0;
-            }
-            if !cur.is_empty() {
-                cur.push(' ');
-                cur_w += space_w;
-            }
-            cur.push_str(word);
-            cur_w += word_w;
-        }
-        if !cur.is_empty() {
-            out.push(cur);
-        }
-    }
-    out
-}
-
-fn rasterize_subtitle(
-    font: &FontArc,
-    text: &str,
-    font_px: f32,
-    outline_px: f32,
-    max_width: usize,
-) -> Option<Arc<RenderedSubBitmap>> {
-    let font_px = font_px.clamp(8.0, 240.0);
-    let outline_px = outline_px.clamp(0.0, 18.0);
-    let key = BitmapKey {
-        text: text.to_owned(),
-        font_px_tenths: (font_px * 10.0).round() as u32,
-        outline_px_tenths: (outline_px * 10.0).round() as u32,
-        max_width,
-    };
-
-    let cache = BITMAP_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(hit) = cache
+    // Embedded container subtitle track: extract a fast window around `t_secs` immediately so
+    // the first frame renders without stalling, while full-file extraction finishes in background.
+    let (ffmpeg, _) = crate::discover_ffmpeg_pair()?;
+    let win_cache = SUB_WINDOW_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let win_hit = win_cache
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&key)
-        .cloned()
-    {
-        return Some(hit);
+        .filter(|(lo, hi, _)| t_secs >= *lo && t_secs <= *hi)
+        .map(|(_, _, c)| Arc::clone(c));
+
+    spawn_full_embedded_extract(ffmpeg.clone(), path.to_path_buf(), key.clone());
+
+    if let Some(cues) = win_hit {
+        return Some(cues);
     }
 
-    let scale = PxScale::from(font_px);
-    let sf = font.as_scaled(scale);
-    let lines = wrap_lines(font, scale, text, (max_width as f32).max(40.0));
-    if lines.is_empty() {
-        return None;
+    let lo = (t_secs - 20.0).max(0.0);
+    let hi = (t_secs + 120.0).max(lo + 60.0);
+    let mut extracted = sub_cues::extract_embedded_cues_range(&ffmpeg, path, track, Some((lo, hi)))
+        .unwrap_or_default();
+    extracted.sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
+    let arc = Arc::new(extracted);
+    let mut g = win_cache.lock().unwrap_or_else(|e| e.into_inner());
+    if g.len() >= MAX_CACHE_ENTRIES {
+        g.clear();
     }
-
-    let ascent = sf.ascent();
-    let descent = sf.descent().abs();
-    let line_h = (ascent + descent + sf.line_gap().max(font_px * 0.18)).ceil();
-    let pad = (outline_px.ceil() as usize) + 3;
-
-    let mut line_widths = Vec::with_capacity(lines.len());
-    let mut widest = 0.0f32;
-    for line in &lines {
-        let mut w = 0.0f32;
-        let mut prev = None;
-        for ch in line.chars() {
-            let gid = font.glyph_id(ch);
-            if let Some(p) = prev {
-                w += sf.kern(p, gid);
-            }
-            w += sf.h_advance(gid);
-            prev = Some(gid);
-        }
-        widest = widest.max(w);
-        line_widths.push(w);
-    }
-
-    let bw = ((widest.ceil() as usize) + pad * 2)
-        .min(max_width + pad * 2)
-        .max(1);
-    let bh = ((line_h * lines.len() as f32).ceil() as usize + pad * 2).max(1);
-    let mut fill = vec![0u8; bw * bh];
-
-    for (li, (line, &lw)) in lines.iter().zip(line_widths.iter()).enumerate() {
-        let mut x = ((bw as f32 - lw) * 0.5).max(pad as f32);
-        let baseline = pad as f32 + ascent + li as f32 * line_h;
-        let mut prev = None;
-        for ch in line.chars() {
-            let gid = font.glyph_id(ch);
-            if let Some(p) = prev {
-                x += sf.kern(p, gid);
-            }
-            let glyph = gid.with_scale_and_position(scale, ab_glyph::point(x, baseline));
-            if let Some(og) = font.outline_glyph(glyph) {
-                let bounds = og.px_bounds();
-                og.draw(|gx, gy, cov| {
-                    let px = bounds.min.x.floor() as i32 + gx as i32;
-                    let py = bounds.min.y.floor() as i32 + gy as i32;
-                    if px >= 0 && py >= 0 && (px as usize) < bw && (py as usize) < bh {
-                        let idx = (py as usize) * bw + (px as usize);
-                        let a = (cov.clamp(0.0, 1.0) * 255.0).round() as u8;
-                        if a > fill[idx] {
-                            fill[idx] = a;
-                        }
-                    }
-                });
-            }
-            x += sf.h_advance(gid);
-            prev = Some(gid);
-        }
-    }
-
-    let rad = outline_px.round() as i32;
-    let mut stroke = vec![0u8; bw * bh];
-    if rad > 0 {
-        let mut offsets = Vec::new();
-        let r2 = (outline_px + 0.35) * (outline_px + 0.35);
-        for dy in -rad..=rad {
-            for dx in -rad..=rad {
-                if ((dx * dx + dy * dy) as f32) <= r2 {
-                    offsets.push((dx, dy));
-                }
-            }
-        }
-        for y in 0..bh {
-            let row = y * bw;
-            for x in 0..bw {
-                let v = fill[row + x];
-                if v == 0 {
-                    continue;
-                }
-                for &(dx, dy) in &offsets {
-                    let nx = x as i32 + dx;
-                    let ny = y as i32 + dy;
-                    if nx >= 0 && ny >= 0 && (nx as usize) < bw && (ny as usize) < bh {
-                        let ni = (ny as usize) * bw + (nx as usize);
-                        if v > stroke[ni] {
-                            stroke[ni] = v;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let mut alpha_pairs = Vec::with_capacity(bw * bh * 2);
-    for i in 0..(bw * bh) {
-        alpha_pairs.push(fill[i]);
-        alpha_pairs.push(stroke[i]);
-    }
-    let bmp = Arc::new(RenderedSubBitmap {
-        width: bw,
-        height: bh,
-        alpha_pairs,
-    });
-
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.len() >= MAX_CACHE_ENTRIES {
-        guard.clear();
-    }
-    guard.insert(key, Arc::clone(&bmp));
-    Some(bmp)
+    g.insert(key, (lo, hi, Arc::clone(&arc)));
+    Some(arc)
 }
 
 fn composite_subtitle_premul_f32(
@@ -1226,18 +1068,18 @@ fn composite_subtitle_premul_f32(
     let min_y = 4.min(max_y);
     let dst_y0 = (anchor_y - bmp.height as i32).clamp(min_y, max_y);
 
-    for by in 0..bmp.height {
-        let dy = dst_y0 + by as i32;
-        if dy < 0 || (dy as usize) >= dh {
-            continue;
-        }
-        let dst_row = (dy as usize) * dw;
+    let by_start = (-dst_y0).max(0) as usize;
+    let by_end = (dh as i32 - dst_y0).clamp(0, bmp.height as i32) as usize;
+    let bx_start = (-dst_x0).max(0) as usize;
+    let bx_end = (dw as i32 - dst_x0).clamp(0, bmp.width as i32) as usize;
+    const INV_255: f32 = 1.0 / 255.0;
+
+    for by in by_start..by_end {
+        let dy = (dst_y0 + by as i32) as usize;
+        let dst_row = dy * dw;
         let bmp_row = by * bmp.width;
-        for bx in 0..bmp.width {
-            let dx = dst_x0 + bx as i32;
-            if dx < 0 || (dx as usize) >= dw {
-                continue;
-            }
+        for bx in bx_start..bx_end {
+            let dx = (dst_x0 + bx as i32) as usize;
             let p_idx = (bmp_row + bx) * 2;
             let fa = bmp.alpha_pairs[p_idx];
             let sa = bmp.alpha_pairs[p_idx + 1];
@@ -1245,30 +1087,30 @@ fn composite_subtitle_premul_f32(
                 continue;
             }
             // White fill (rgb=1) composited over black outline (rgb=0) -> premultiplied sub pixel.
-            let fill_a = f32::from(fa) / 255.0;
-            let stroke_a = f32::from(sa) / 255.0;
-            let sub_a = (fill_a + stroke_a * (1.0 - fill_a)).clamp(0.0, 1.0);
-            let sub_rgb_premul = fill_a;
+            let fill_a = f32::from(fa) * INV_255;
+            let stroke_a = f32::from(sa) * INV_255;
+            let sub_a = (fill_a + stroke_a * (1.0 - fill_a)).min(1.0);
             let inv_a = 1.0 - sub_a;
 
-            let dst = &mut pixels[dst_row + (dx as usize)];
-            dst[0] = sub_rgb_premul + dst[0] * inv_a;
-            dst[1] = sub_rgb_premul + dst[1] * inv_a;
-            dst[2] = sub_rgb_premul + dst[2] * inv_a;
+            let dst = &mut pixels[dst_row + dx];
+            dst[0] = fill_a + dst[0] * inv_a;
+            dst[1] = fill_a + dst[1] * inv_a;
+            dst[2] = fill_a + dst[2] * inv_a;
             dst[3] = sub_a + dst[3] * inv_a;
         }
     }
 }
 
-fn render_subtitles(
+/// Resolves and rasterizes the active subtitle bitmap BEFORE touching the shared frame exchange
+/// file so silent frames (between cues) do zero file I/O and zero RAM work.
+fn prepare_subtitle_bitmap(
     manifest: &PluginManifest,
     req: &RenderRequest,
-    pixels: &mut [[f32; 4]],
-) -> Result<(), String> {
+) -> Result<Option<(Arc<RenderedSubBitmap>, f32)>, String> {
     let w = req.frame.width as usize;
     let h = req.frame.height as usize;
-    if w == 0 || h == 0 || pixels.is_empty() {
-        return Ok(());
+    if w == 0 || h == 0 {
+        return Ok(None);
     }
 
     let params = ParamView {
@@ -1278,7 +1120,7 @@ fn render_subtitles(
     };
 
     let Some(source_path) = clean_user_path(params.text("source_file")) else {
-        return Ok(());
+        return Ok(None);
     };
     let track_param = params.f("track").round().clamp(0.0, 16.0) as i32;
     let embedded_track = if track_param <= 0 {
@@ -1291,14 +1133,14 @@ fn render_subtitles(
     let outline = params.f("outline").clamp(0.0, 12.0);
     let time_offset = params.f("time_offset").clamp(-60.0, 60.0);
 
-    let Some(cues) = load_cached_cues(&source_path, embedded_track) else {
-        return Ok(());
-    };
     let cue_time = req.time + time_offset;
-    let Some(active_text) = find_active_cue_text(&cues, cue_time) else {
-        return Ok(());
+    let Some(cues) = load_cached_cues(&source_path, embedded_track, cue_time) else {
+        return Ok(None);
     };
-    let Some(font) = cached_font() else {
+    let Some(active_text) = find_active_cue_text(&cues, cue_time) else {
+        return Ok(None);
+    };
+    let Some(font) = cached_font_stack() else {
         return Err("no system font available for subtitle rendering".to_owned());
     };
 
@@ -1311,10 +1153,7 @@ fn render_subtitles(
     let outline_px = (outline * scale) as f32;
     let max_width = ((w as f64) * 0.90).round().max(32.0) as usize;
 
-    if let Some(bmp) = rasterize_subtitle(font, &active_text, font_px, outline_px, max_width) {
-        composite_subtitle_premul_f32(pixels, w, h, &bmp, y_pos);
-    }
-    Ok(())
+    Ok(rasterize_subtitle(font, &active_text, font_px, outline_px, max_width).map(|b| (b, y_pos)))
 }
 
 // ---------------------------------------------------------------------------
@@ -1326,6 +1165,9 @@ struct HelperSession {
     crop_manifest: PluginManifest,
     subtitles_manifest: PluginManifest,
     instances: HashSet<u64>,
+    /// Reusable per-session pixel buffers (zero per-frame heap churn on 1080p/4K f32 frames).
+    frame_buf: Vec<[f32; 4]>,
+    scratch_buf: Vec<[f32; 4]>,
 }
 
 impl HelperSession {
@@ -1335,6 +1177,8 @@ impl HelperSession {
             crop_manifest: crop_manifest(),
             subtitles_manifest: subtitles_manifest(),
             instances: HashSet::new(),
+            frame_buf: Vec::new(),
+            scratch_buf: Vec::new(),
         }
     }
 
@@ -1396,6 +1240,11 @@ impl HelperSession {
             },
             Request::Destroy { instance } => {
                 self.instances.remove(&instance);
+                if self.instances.is_empty() {
+                    // Release pooled frame buffers immediately when no effect instances remain.
+                    self.frame_buf = Vec::new();
+                    self.scratch_buf = Vec::new();
+                }
                 None
             }
             Request::Ping => Some(Reply::Pong),
@@ -1415,13 +1264,45 @@ impl HelperSession {
             .exchange
             .as_mut()
             .ok_or_else(|| "no frame exchange file (send hello first)".to_owned())?;
-        let mut pixels = exchange.read_pixels(&req.frame)?;
+
         match req.effect.as_str() {
-            EFFECT_CROP_ID => render_crop(&self.crop_manifest, req, &mut pixels)?,
-            EFFECT_SUBTITLES_ID => render_subtitles(&self.subtitles_manifest, req, &mut pixels)?,
-            other => return Err(format!("unknown effect `{other}`")),
+            EFFECT_CROP_ID => {
+                // Validate frame bounds even on manual no-op so protocol errors are never masked.
+                let _ = exchange.checked_bounds(&req.frame)?;
+                if crop_is_manual_noop(&self.crop_manifest, req) {
+                    return Ok(());
+                }
+                exchange.read_pixels_into(&req.frame, &mut self.frame_buf)?;
+                let modified = render_crop(
+                    &self.crop_manifest,
+                    req,
+                    &mut self.frame_buf,
+                    &mut self.scratch_buf,
+                )?;
+                if modified {
+                    exchange.write_pixels(&req.frame, &self.frame_buf)?;
+                }
+                Ok(())
+            }
+            EFFECT_SUBTITLES_ID => {
+                // Validate frame bounds first, then skip disk I/O completely when no cue is active.
+                let _ = exchange.checked_bounds(&req.frame)?;
+                let Some((bmp, y_pos)) = prepare_subtitle_bitmap(&self.subtitles_manifest, req)?
+                else {
+                    return Ok(());
+                };
+                exchange.read_pixels_into(&req.frame, &mut self.frame_buf)?;
+                composite_subtitle_premul_f32(
+                    &mut self.frame_buf,
+                    req.frame.width as usize,
+                    req.frame.height as usize,
+                    &bmp,
+                    y_pos,
+                );
+                exchange.write_pixels(&req.frame, &self.frame_buf)
+            }
+            other => Err(format!("unknown effect `{other}`")),
         }
-        exchange.write_pixels(&req.frame, &pixels)
     }
 }
 

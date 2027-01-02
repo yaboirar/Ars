@@ -297,6 +297,11 @@ pub fn escape_concat_path(path: &Path) -> Result<String, String> {
 }
 
 fn push_reencode_args(args: &mut Vec<OsString>, encoder: VideoEncoder, ext: &str, has_audio: bool) {
+    let enc_threads = super::vram_cache::recommended_encode_threads().to_string();
+    args.push(OsString::from("-filter_threads"));
+    args.push(OsString::from("2"));
+    args.push(OsString::from("-threads"));
+    args.push(OsString::from(enc_threads));
     args.push(OsString::from("-c:v"));
     args.push(OsString::from(encoder.ffmpeg_name()));
     match encoder {

@@ -4,19 +4,29 @@
 //! - Unified `Arc<SharedPrMedia>` per file path: opening multi-stream MKVs shares one probe
 //!   and one video decoder instead of spawning duplicate processes.
 //! - Lock-free immutable `PrMediaMeta`: audio decoding never stalls on video seeks.
-//! - Warm recycled frame buffer pool + 16-frame LRU BGRA cache for responsive scrubbing.
+//! - Universal L1 D3D11 GPU VRAM Frame Pool (`ars::media::vram_cache`) with direct single-copy
+//!   PPix readback on discrete GPUs (`0 MB` persistent DRAM frame cache) and automatic L2
+//!   Adaptive DRAM LRU fallback (`32–128 MB`) on low-end/integrated GPUs or under GPU pressure.
+//! - Buffered `512 KB` video pipe reads, half-frame MKV seek guard, alpha-aware `-hwaccel`
+//!   gating, `aresample=async=1:first_pts=0` audio sync, and `ffmpeg_file_arg` path safety.
 //! - Explicit `CREATE_NO_WINDOW` + `Drop` cleanup so no orphan `ffmpeg.exe` ever lingers.
+use crate::pr_abi::copy_bgra_top_down_to_ppix;
+use ars::media::ffmpeg::ffmpeg_file_arg;
+use ars::media::vram_cache;
 use std::collections::{HashMap, VecDeque};
-use std::io::Read;
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
 #[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const CREATE_NO_WINDOW: u32 = vram_cache::BACKGROUND_PROCESS_FLAGS;
+
+static NEXT_FILE_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug)]
 pub struct AudioTrackMeta {
@@ -30,6 +40,7 @@ pub struct AudioTrackMeta {
 pub struct PrMediaMeta {
     pub path: PathBuf,
     pub has_video: bool,
+    pub has_alpha: bool,
     pub width: u32,
     pub height: u32,
     pub fps_num: u32,
@@ -212,7 +223,7 @@ pub fn probe_media(path: &Path) -> Option<PrMediaMeta> {
         "-show_format",
         "-show_streams",
     ])
-    .arg(path)
+    .arg(ffmpeg_file_arg(path))
     .stdin(Stdio::null())
     .stdout(Stdio::piped())
     .stderr(Stdio::null());
@@ -232,6 +243,7 @@ pub fn probe_media(path: &Path) -> Option<PrMediaMeta> {
 
     let streams = val.get("streams")?.as_array()?;
     let mut has_video = false;
+    let mut has_alpha = false;
     let mut width = 0u32;
     let mut height = 0u32;
     let mut fps_num = 24000u32;
@@ -258,9 +270,40 @@ pub fn probe_media(path: &Path) -> Option<PrMediaMeta> {
             if attached != 0 {
                 continue;
             }
-            let w = st.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-            let h = st.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let mut w = st.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let mut h = st.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
             if w > 0 && h > 0 {
+                // Detect 90/270-degree rotation so decoded FFmpeg frames match reported dimensions.
+                let mut rot = st
+                    .get("tags")
+                    .and_then(|t| t.get("rotate"))
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| s.trim().parse::<i32>().ok())
+                    .unwrap_or(0);
+                if rot == 0
+                    && let Some(sd_list) = st.get("side_data_list").and_then(|v| v.as_array())
+                {
+                    for sd in sd_list {
+                        if let Some(r) = sd.get("rotation").and_then(|v| v.as_i64()) {
+                            rot = r as i32;
+                            break;
+                        }
+                    }
+                }
+                if rot.rem_euclid(180) == 90 {
+                    std::mem::swap(&mut w, &mut h);
+                }
+                let pix_fmt = st
+                    .get("pix_fmt")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                has_alpha = pix_fmt.contains("yuva")
+                    || pix_fmt.contains("rgba")
+                    || pix_fmt.contains("bgra")
+                    || pix_fmt.contains("argb")
+                    || pix_fmt.contains("abgr")
+                    || pix_fmt.contains("gbrap");
                 has_video = true;
                 width = w;
                 height = h;
@@ -326,6 +369,7 @@ pub fn probe_media(path: &Path) -> Option<PrMediaMeta> {
     Some(PrMediaMeta {
         path: path.to_path_buf(),
         has_video,
+        has_alpha,
         width,
         height,
         fps_num,
@@ -360,13 +404,13 @@ pub(crate) fn parse_frac(s: &str) -> Option<(u32, u32)> {
     Some((rn, rd))
 }
 
-// ── Persistent Video Decoder with Warm Frame Pool + LRU Cache ───────────────
+// ── Persistent Video Decoder (L1 D3D11 VRAM -> L2 Adaptive DRAM LRU) ────────
 
-const MAX_CACHED_FRAMES: usize = 16;
+const MAX_DRAM_FRAMES: usize = 24;
 
 struct VideoPipe {
     child: Child,
-    stdout: ChildStdout,
+    stdout: BufReader<ChildStdout>,
     next_frame: u32,
 }
 
@@ -380,7 +424,8 @@ impl Drop for VideoPipe {
 struct VideoDecoderState {
     pipe: Option<VideoPipe>,
     hw_failed: bool,
-    cache: VecDeque<(u32, Arc<Vec<u8>>)>,
+    dram_cache: VecDeque<(u32, Arc<Vec<u8>>)>,
+    dram_bytes: usize,
     free_pool: Vec<Vec<u8>>,
 }
 
@@ -389,8 +434,9 @@ impl VideoDecoderState {
         Self {
             pipe: None,
             hw_failed: false,
-            cache: VecDeque::with_capacity(MAX_CACHED_FRAMES + 1),
-            free_pool: Vec::with_capacity(4),
+            dram_cache: VecDeque::with_capacity(MAX_DRAM_FRAMES + 1),
+            dram_bytes: 0,
+            free_pool: Vec::with_capacity(2),
         }
     }
 
@@ -403,20 +449,50 @@ impl VideoDecoderState {
         }
     }
 
-    fn insert_cache_into(
-        cache: &mut VecDeque<(u32, Arc<Vec<u8>>)>,
-        free_pool: &mut Vec<Vec<u8>>,
+    fn clear_dram_cache(&mut self) {
+        self.dram_cache.clear();
+        self.dram_bytes = 0;
+        self.free_pool.clear();
+    }
+
+    fn cache_frame_after_decode(
+        &mut self,
+        file_id: u64,
+        w: usize,
+        h: usize,
         frame: u32,
         buf: Arc<Vec<u8>>,
     ) {
-        if cache.len() >= MAX_CACHED_FRAMES
-            && let Some((_, old)) = cache.pop_front()
-            && let Ok(v) = Arc::try_unwrap(old)
-            && free_pool.len() < 4
-        {
-            free_pool.push(v);
+        // L1 GPU VRAM (discrete GPUs): keep decoded frames on GPU VRAM with 0 MB persistent DRAM.
+        if vram_cache::put_frame((file_id, i64::from(frame), w, h), w, h, &buf) {
+            if !self.dram_cache.is_empty() {
+                self.dram_cache.clear();
+                self.dram_bytes = 0;
+            }
+            return;
         }
-        cache.push_back((frame, buf));
+        // L2 Adaptive DRAM fallback (integrated GPUs or high VRAM pressure): byte-budgeted LRU.
+        let (dram_cap, _) = vram_cache::budgets();
+        let fbytes = buf.len();
+        if let Some(pos) = self.dram_cache.iter().position(|(f, _)| *f == frame)
+            && let Some((_, old)) = self.dram_cache.remove(pos)
+        {
+            self.dram_bytes = self.dram_bytes.saturating_sub(old.len());
+        }
+        while self.dram_cache.len() >= MAX_DRAM_FRAMES
+            || (self.dram_bytes.saturating_add(fbytes) > dram_cap && !self.dram_cache.is_empty())
+        {
+            if let Some((_, old)) = self.dram_cache.pop_front() {
+                self.dram_bytes = self.dram_bytes.saturating_sub(old.len());
+                if let Ok(v) = Arc::try_unwrap(old)
+                    && self.free_pool.len() < 2
+                {
+                    self.free_pool.push(v);
+                }
+            }
+        }
+        self.dram_bytes = self.dram_bytes.saturating_add(fbytes);
+        self.dram_cache.push_back((frame, buf));
     }
 
     fn spawn_pipe(
@@ -426,20 +502,40 @@ impl VideoDecoderState {
         use_hw: bool,
     ) -> Option<VideoPipe> {
         let (ffmpeg, _) = cached_ffmpeg_pair()?;
-        let seek_secs = (start_frame as f64 / meta.fps()).max(0.0);
+        // Seek half a frame early so 1ms MKV PTS truncation never skips `start_frame` by +1 frame.
+        let seek_secs = if start_frame > 0 {
+            ((f64::from(start_frame) - 0.5) / meta.fps()).max(0.0)
+        } else {
+            0.0
+        };
         let mut cmd = Command::new(ffmpeg);
         cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
-        if use_hw && let Some(accel) = cached_hw_decode() {
+        // Never use GPU hwaccel on alpha-channel video (several GPU decoders drop the alpha plane).
+        if use_hw
+            && !meta.has_alpha
+            && let Some(accel) = cached_hw_decode()
+        {
             cmd.args(["-hwaccel", accel]);
         }
-        if seek_secs > 0.001 {
+        if seek_secs > 0.0005 {
             cmd.args(["-ss", &format!("{seek_secs:.6}")]);
         }
+        let dec_threads = vram_cache::recommended_decode_threads().to_string();
         cmd.arg("-i")
-            .arg(&meta.path)
+            .arg(ffmpeg_file_arg(&meta.path))
             .args([
-                "-map", "0:v:0", "-an", "-sn", "-dn", "-threads", "4", "-pix_fmt", "bgra", "-f",
-                "rawvideo", "pipe:1",
+                "-map",
+                "0:v:0",
+                "-an",
+                "-sn",
+                "-dn",
+                "-threads",
+                &dec_threads,
+                "-pix_fmt",
+                "bgra",
+                "-f",
+                "rawvideo",
+                "pipe:1",
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -447,7 +543,7 @@ impl VideoDecoderState {
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
         let mut child = cmd.spawn().ok()?;
-        let stdout = child.stdout.take()?;
+        let stdout = BufReader::with_capacity(512 * 1024, child.stdout.take()?);
         Some(VideoPipe {
             child,
             stdout,
@@ -455,19 +551,24 @@ impl VideoDecoderState {
         })
     }
 
-    fn decode_frame(&mut self, meta: &PrMediaMeta, target_frame: u32) -> Option<Arc<Vec<u8>>> {
+    fn decode_frame(
+        &mut self,
+        file_id: u64,
+        meta: &PrMediaMeta,
+        target_frame: u32,
+    ) -> Option<Arc<Vec<u8>>> {
         let clamped = target_frame.min(meta.total_video_frames().saturating_sub(1));
-        if let Some(pos) = self.cache.iter().position(|(f, _)| *f == clamped)
-            && let Some(entry) = self.cache.remove(pos)
+        if let Some(pos) = self.dram_cache.iter().position(|(f, _)| *f == clamped)
+            && let Some(entry) = self.dram_cache.remove(pos)
         {
             let hit = Arc::clone(&entry.1);
-            self.cache.push_back(entry);
+            self.dram_cache.push_back(entry);
             return Some(hit);
         }
 
-        let frame_bytes = (meta.width as usize)
-            .checked_mul(meta.height as usize)?
-            .checked_mul(4)?;
+        let w = meta.width as usize;
+        let h = meta.height as usize;
+        let frame_bytes = w.checked_mul(h)?.checked_mul(4)?;
 
         let need_respawn = match &self.pipe {
             Some(p) => clamped < p.next_frame || clamped.saturating_sub(p.next_frame) > 12,
@@ -475,43 +576,46 @@ impl VideoDecoderState {
         };
         if need_respawn {
             self.pipe = None;
-            let try_hw = !self.hw_failed;
+            let try_hw = !self.hw_failed && !meta.has_alpha;
             self.pipe = self.spawn_pipe(meta, clamped, try_hw);
         }
 
         for attempt in 0..2 {
             let mut ok = true;
             let mut found: Option<Arc<Vec<u8>>> = None;
-            if let Some(pipe) = self.pipe.as_mut() {
-                while pipe.next_frame <= clamped {
-                    let mut buf = Self::alloc_buf_from(&mut self.free_pool, frame_bytes);
-                    if pipe.stdout.read_exact(&mut buf).is_err() {
-                        ok = false;
-                        break;
+            loop {
+                let next_f = match self.pipe.as_ref() {
+                    Some(p) if p.next_frame <= clamped => p.next_frame,
+                    _ => break,
+                };
+                let mut buf = Self::alloc_buf_from(&mut self.free_pool, frame_bytes);
+                let read_ok = self
+                    .pipe
+                    .as_mut()
+                    .is_some_and(|p| p.stdout.read_exact(&mut buf).is_ok());
+                if !read_ok {
+                    if self.free_pool.len() < 2 {
+                        self.free_pool.push(buf);
                     }
-                    let fidx = pipe.next_frame;
-                    pipe.next_frame += 1;
-                    let arc = Arc::new(buf);
-                    Self::insert_cache_into(
-                        &mut self.cache,
-                        &mut self.free_pool,
-                        fidx,
-                        Arc::clone(&arc),
-                    );
-                    if fidx == clamped {
-                        found = Some(arc);
-                        break;
-                    }
+                    ok = false;
+                    break;
                 }
-            } else {
-                break;
+                if let Some(p) = self.pipe.as_mut() {
+                    p.next_frame = next_f + 1;
+                }
+                let arc = Arc::new(buf);
+                self.cache_frame_after_decode(file_id, w, h, next_f, Arc::clone(&arc));
+                if next_f == clamped {
+                    found = Some(arc);
+                    break;
+                }
             }
             if let Some(arc) = found {
                 return Some(arc);
             }
             if !ok {
                 self.pipe = None;
-                if attempt == 0 && !self.hw_failed {
+                if attempt == 0 && !self.hw_failed && !meta.has_alpha {
                     self.hw_failed = true;
                     self.pipe = self.spawn_pipe(meta, clamped, false);
                     continue;
@@ -527,7 +631,7 @@ impl VideoDecoderState {
 
 struct AudioPipe {
     child: Child,
-    stdout: ChildStdout,
+    stdout: BufReader<ChildStdout>,
     cursor_sample: i64,
     ring: VecDeque<f32>,
     byte_rem: [u8; 4],
@@ -635,18 +739,28 @@ impl AudioDecoderState {
         let (ffmpeg, _) = cached_ffmpeg_pair()?;
         let seek_secs = (start_sample.max(0) as f64 / track.sample_rate as f64).max(0.0);
         let mut cmd = Command::new(ffmpeg);
-        cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
-        if seek_secs > 0.001 {
-            cmd.args(["-ss", &format!("{seek_secs:.6}")]);
-        }
+        // Always pass `-ss` paired with `aresample=async=1:first_pts=0` so non-zero MKV/Opus
+        // leading audio offsets stay sample-exact from t=0 and after timeline seeks.
+        cmd.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-threads",
+            "1",
+            "-ss",
+            &format!("{seek_secs:.6}"),
+        ]);
         cmd.arg("-i")
-            .arg(&meta.path)
+            .arg(ffmpeg_file_arg(&meta.path))
             .args([
                 "-map",
                 &format!("0:a:{}", track.stream_ordinal),
                 "-vn",
                 "-sn",
                 "-dn",
+                "-af",
+                "aresample=async=1:first_pts=0",
                 "-ac",
                 &track.channels.to_string(),
                 "-ar",
@@ -661,7 +775,7 @@ impl AudioDecoderState {
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
         let mut child = cmd.spawn().ok()?;
-        let stdout = child.stdout.take()?;
+        let stdout = BufReader::with_capacity(64 * 1024, child.stdout.take()?);
         Some(AudioPipe {
             child,
             stdout,
@@ -751,24 +865,61 @@ impl AudioDecoderState {
 // ── Unified Shared Media Handle ─────────────────────────────────────────────
 
 pub struct SharedPrMedia {
+    pub file_id: u64,
     pub meta: PrMediaMeta,
     video: Mutex<VideoDecoderState>,
     audio: Mutex<AudioDecoderState>,
+}
+
+impl Drop for SharedPrMedia {
+    fn drop(&mut self) {
+        vram_cache::evict_file(self.file_id);
+    }
 }
 
 impl SharedPrMedia {
     #[cfg(test)]
     pub(crate) fn from_meta_for_test(meta: PrMediaMeta) -> Arc<Self> {
         Arc::new(Self {
+            file_id: NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed),
             meta,
             video: Mutex::new(VideoDecoderState::new()),
             audio: Mutex::new(AudioDecoderState::new()),
         })
     }
 
-    pub fn decode_video_frame(&self, frame_idx: u32) -> Option<Arc<Vec<u8>>> {
+    /// Decodes `frame_idx` directly into a Premiere Pro `BGRA_4444_8u` PPix buffer.
+    /// On discrete GPUs, cache hits copy straight from L1 D3D11 VRAM into the PPix
+    /// (single copy, zero intermediate DRAM allocation).
+    ///
+    /// # Safety
+    /// `dst_base` must be valid for writes across `0..meta.height` rows stepped by `rowbytes`.
+    pub unsafe fn decode_video_frame_to_ppix(
+        &self,
+        frame_idx: u32,
+        dst_base: *mut u8,
+        rowbytes: i32,
+    ) -> bool {
+        let clamped = frame_idx.min(self.meta.total_video_frames().saturating_sub(1));
+        let w = self.meta.width as usize;
+        let h = self.meta.height as usize;
+        // Fast path: L1 GPU VRAM hit -> direct single-copy into Premiere's PPix!
+        if unsafe {
+            vram_cache::copy_frame_to_ppix(
+                (self.file_id, i64::from(clamped), w, h),
+                dst_base,
+                rowbytes,
+                w,
+                h,
+            )
+        } {
+            return true;
+        }
         let mut g = self.video.lock().unwrap_or_else(|e| e.into_inner());
-        g.decode_frame(&self.meta, frame_idx)
+        let Some(bgra) = g.decode_frame(self.file_id, &self.meta, clamped) else {
+            return false;
+        };
+        unsafe { copy_bgra_top_down_to_ppix(&bgra, dst_base, w, h, rowbytes) }
     }
 
     pub fn read_audio_planar(
@@ -790,10 +941,12 @@ impl SharedPrMedia {
     pub fn quiet_decoders(&self) {
         if let Ok(mut v) = self.video.lock() {
             v.pipe = None;
+            v.clear_dram_cache();
         }
         if let Ok(mut a) = self.audio.lock() {
             a.pipes.clear();
         }
+        vram_cache::evict_file(self.file_id);
     }
 
     /// Stops decode pipes for one Premiere `inStreamIdx` without tearing down other streams on the same file.
@@ -827,6 +980,7 @@ pub fn open_shared_media(path: &Path) -> Option<Arc<SharedPrMedia>> {
     }
     let meta = probe_media(path)?;
     let shared = Arc::new(SharedPrMedia {
+        file_id: NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed),
         meta,
         video: Mutex::new(VideoDecoderState::new()),
         audio: Mutex::new(AudioDecoderState::new()),
@@ -840,6 +994,23 @@ pub fn open_shared_media(path: &Path) -> Option<Arc<SharedPrMedia>> {
     Some(shared)
 }
 
+/// Trims importer DRAM & L1 VRAM caches (called before starting an export so NVENC/Mercury
+/// gets maximum headroom).
+pub fn trim_all_idle_caches() {
+    if let Some(reg) = MEDIA_REGISTRY.get() {
+        let mut g = reg.lock().unwrap_or_else(|e| e.into_inner());
+        g.retain(|_, w| w.strong_count() > 0);
+        for w in g.values() {
+            if let Some(m) = w.upgrade()
+                && let Ok(mut v) = m.video.lock()
+            {
+                v.clear_dram_cache();
+            }
+        }
+    }
+    vram_cache::trim_idle();
+}
+
 pub fn shutdown_all_media() {
     if let Some(reg) = MEDIA_REGISTRY.get() {
         let mut g = reg.lock().unwrap_or_else(|e| e.into_inner());
@@ -850,6 +1021,7 @@ pub fn shutdown_all_media() {
         }
         g.clear();
     }
+    vram_cache::shutdown();
 }
 
 #[cfg(test)]
@@ -877,6 +1049,7 @@ mod tests {
         let meta = PrMediaMeta {
             path: PathBuf::from("test.mkv"),
             has_video: true,
+            has_alpha: false,
             width: 1920,
             height: 1080,
             fps_num: 24000,
@@ -953,6 +1126,7 @@ mod tests {
         let meta = PrMediaMeta {
             path: PathBuf::from("multi.mkv"),
             has_video: true,
+            has_alpha: false,
             width: 1920,
             height: 1080,
             fps_num: 24000,
@@ -974,6 +1148,7 @@ mod tests {
             ],
         };
         let media = SharedPrMedia {
+            file_id: NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed),
             meta,
             video: Mutex::new(VideoDecoderState::new()),
             audio: Mutex::new(AudioDecoderState::new()),

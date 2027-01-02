@@ -139,6 +139,7 @@ dependencies = [
  "unicode-bidi",
  "walkdir",
  "wgpu",
+ "windows",
  "windows-sys 0.61.2",
  "winit",
  "winresource",
@@ -168,7 +169,6 @@ dependencies = [
 name = "ars-pr-fx"
 version = "0.0.3"
 dependencies = [
- "ab_glyph",
  "ars",
  "premiere-sys",
  "rfd",

@@ -151,8 +151,7 @@ pub fn run_command_cancelable_ex(
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.creation_flags(super::vram_cache::BACKGROUND_PROCESS_FLAGS);
     }
     #[cfg(target_os = "linux")]
     {

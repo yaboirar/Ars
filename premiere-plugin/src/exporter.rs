@@ -32,8 +32,6 @@ static AUDIO_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const ARS_EXP_FOURCC: u32 = fourcc(b"ArsR");
 const ARS_PARAM_VERSION: u32 = 1;
@@ -358,6 +356,7 @@ unsafe fn on_startup(std_parms: *mut exportStdParms, info: *mut exExporterInfoRe
         (*info).isCacheable = 0;
         (*info).canConformToMatchParams = 0;
     }
+    sweep_stale_pr_temps();
     log_line("ArsPremiere Exporter (Ars Render) started");
     exportReturn_ErrNone
 }
@@ -1257,7 +1256,8 @@ unsafe fn on_export(rec: *mut exDoExportRec) -> i32 {
         return exportReturn_InternalError;
     }
 
-    // 5. Build audited FFmpeg command (NVENC/QSV/AMF/CPU + bounded threads on GPU)
+    // 5. Trim idle importer VRAM/DRAM caches before spawning FFmpeg so NVENC/Mercury gets headroom
+    crate::media_engine::trim_all_idle_caches();
     let hw = cached_hw_encoders();
     let args = build_ffmpeg_args(
         w,
@@ -1288,13 +1288,13 @@ unsafe fn on_export(rec: *mut exDoExportRec) -> i32 {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.creation_flags(ars::media::vram_cache::BACKGROUND_PROCESS_FLAGS);
     let Ok(mut child) = cmd.spawn() else {
         let _ = unsafe { rel_vid(ex_id, vid_id) };
         log_line("Ars Render failed to spawn ffmpeg");
         return exportReturn_InternalError;
     };
-    let Some(mut ff_stdin) = child.stdin.take() else {
+    let Some(ff_stdin) = child.stdin.take() else {
         let _ = child.kill();
         let _ = child.wait();
         let _ = unsafe { rel_vid(ex_id, vid_id) };
@@ -1302,22 +1302,23 @@ unsafe fn on_export(rec: *mut exDoExportRec) -> i32 {
     };
     let mut child_guard = ChildGuard(Some(child));
 
-    // 6. Bounded 2-frame async writer thread + warm buffer recycler (flat RAM usage!)
+    // 6. Double-buffered async 2 MB BufWriter thread + 2-frame recycler (flat RAM, minimal syscalls!)
     let frame_bytes = (w as usize) * (h as usize) * 4;
-    let (tx_frame, rx_frame) = mpsc::sync_channel::<Vec<u8>>(2);
-    let (tx_recycle, rx_recycle) = mpsc::sync_channel::<Vec<u8>>(3);
-    for _ in 0..3 {
+    let (tx_frame, rx_frame) = mpsc::sync_channel::<Vec<u8>>(1);
+    let (tx_recycle, rx_recycle) = mpsc::sync_channel::<Vec<u8>>(2);
+    for _ in 0..2 {
         let _ = tx_recycle.try_send(vec![0u8; frame_bytes]);
     }
     let writer_handle = std::thread::spawn(move || -> bool {
+        let mut writer = BufWriter::with_capacity(2 * 1024 * 1024, ff_stdin);
         let mut ok = true;
         while let Ok(buf) = rx_frame.recv() {
-            if ok && ff_stdin.write_all(&buf).is_err() {
+            if ok && writer.write_all(&buf).is_err() {
                 ok = false;
             }
             let _ = tx_recycle.try_send(buf);
         }
-        let _ = ff_stdin.flush();
+        let _ = writer.flush();
         ok
     });
 
@@ -1476,7 +1477,9 @@ fn build_ffmpeg_args(
             "-ac".into(),
             aud_ch.to_string(),
             "-i".into(),
-            af.to_string_lossy().into_owned(),
+            ars::media::ffmpeg::ffmpeg_file_arg(af)
+                .to_string_lossy()
+                .into_owned(),
             "-map".into(),
             "0:v:0".into(),
             "-map".into(),
@@ -1493,10 +1496,31 @@ fn build_ffmpeg_args(
                 .into(),
             "-loop".into(),
             "0".into(),
-            out_path.to_string_lossy().into_owned(),
+            ars::media::ffmpeg::ffmpeg_file_arg(out_path)
+                .to_string_lossy()
+                .into_owned(),
         ]);
         return a;
     }
+
+    // Exact BT.709 RGB->YUV matrix conversion and color metadata tagging (prevents gamma washout).
+    let bt709_vf = if codec == CODEC_PRORES_4444 {
+        "scale=out_color_matrix=bt709:out_range=tv:flags=bilinear+accurate_rnd,format=yuva444p10le"
+    } else {
+        "scale=out_color_matrix=bt709:out_range=tv:flags=bilinear+accurate_rnd"
+    };
+    a.extend([
+        "-vf".into(),
+        bt709_vf.into(),
+        "-colorspace".into(),
+        "bt709".into(),
+        "-color_primaries".into(),
+        "bt709".into(),
+        "-color_trc".into(),
+        "bt709".into(),
+        "-color_range".into(),
+        "tv".into(),
+    ]);
 
     let eff_kbps = match rate_mode {
         RATE_BITRATE => (bitrate_mbps * 1000.0).round() as u32,
@@ -1533,7 +1557,15 @@ fn build_ffmpeg_args(
             "-filter_threads".into(),
             "2".into(),
             "-threads".into(),
-            "4".into(),
+            "2".into(),
+        ]);
+    } else {
+        let enc_threads = ars::media::vram_cache::recommended_encode_threads().to_string();
+        a.extend([
+            "-filter_threads".into(),
+            "2".into(),
+            "-threads".into(),
+            enc_threads,
         ]);
     }
 
@@ -1872,7 +1904,11 @@ fn build_ffmpeg_args(
         a.extend(["-movflags".into(), "+faststart".into()]);
     }
 
-    a.push(out_path.to_string_lossy().into_owned());
+    a.push(
+        ars::media::ffmpeg::ffmpeg_file_arg(out_path)
+            .to_string_lossy()
+            .into_owned(),
+    );
     a
 }
 
@@ -1917,11 +1953,12 @@ mod tests {
         assert!(has_pair(&args, "-c:v", "h264_nvenc"));
         assert!(has_pair(&args, "-cq", "18"));
         assert!(has_pair(&args, "-filter_threads", "2"));
-        assert!(has_pair(&args, "-threads", "4"));
+        assert!(has_pair(&args, "-threads", "2"));
         assert!(has_pair(&args, "-c:a", "aac"));
         assert!(has_pair(&args, "-b:a", "256k"));
         assert!(has_pair(&args, "-movflags", "+faststart"));
-        assert_eq!(args.last().unwrap(), "out.mp4");
+        assert!(has_pair(&args, "-colorspace", "bt709"));
+        assert!(args.last().unwrap().ends_with("out.mp4"));
     }
 
     #[test]
@@ -1984,7 +2021,8 @@ mod tests {
         assert!(has_pair(&mkv, "-c:v", "libx265"));
         assert!(has_pair(&mkv, "-pix_fmt", "yuv420p10le"));
         assert!(!mkv.iter().any(|x| x == "-tag:v"));
-        assert!(!mkv.iter().any(|x| x == "-filter_threads"));
+        assert!(has_pair(&mkv, "-filter_threads", "2"));
+        assert!(mkv.iter().any(|x| x == "-threads"));
         assert!(!mkv.iter().any(|x| x == "-movflags"));
         assert!(has_pair(&mkv, "-c:a", "libopus"));
         // 50 MB * 0.97 over 100s ~= 4070 kbps - 128 kbps ~= 3942k
@@ -2137,7 +2175,7 @@ mod tests {
         assert!(gif.iter().any(|x| x.contains("palettegen")));
         assert!(has_pair(&gif, "-loop", "0"));
         assert!(gif.iter().any(|x| x == "-an"));
-        assert_eq!(gif.last().unwrap(), "out.gif");
+        assert!(gif.last().unwrap().ends_with("out.gif"));
     }
 
     #[test]

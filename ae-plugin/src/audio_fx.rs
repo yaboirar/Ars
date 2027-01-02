@@ -19,21 +19,21 @@ use std::ptr;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const CREATE_NO_WINDOW: u32 = ars::media::vram_cache::BACKGROUND_PROCESS_FLAGS;
 const NUM_TRACK_PARAMS: usize = 8;
 
-/// Keep 20 seconds behind the read cursor so RAM preview loops / scrubs hit RAM instantly.
-const LOOKBEHIND_SECS: u64 = 20;
-/// Pre-decode up to 90 seconds ahead in the background (~34 MB max at 48 kHz stereo f32).
-const LOOKAHEAD_SECS: u64 = 90;
-/// Auto-close idle streaming FFmpeg children after 30 seconds of no audio renders.
-const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Keep 10 seconds behind the read cursor so RAM preview loops / scrubs hit RAM instantly.
+const LOOKBEHIND_SECS: u64 = 10;
+/// Pre-decode up to 30 seconds ahead in the background (~11 MB max at 48 kHz stereo f32).
+const LOOKAHEAD_SECS: u64 = 30;
+/// Auto-close idle streaming FFmpeg children after 15 seconds of no audio renders.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 /// If AE requests a jump within 3 seconds past our current decode head, wait briefly rather than respawning.
 const FORWARD_CATCHUP_SECS: u64 = 3;
 /// Max concurrent cursors per `(file, track)` so multiple timeline cuts don't kill each other's stream.
 const MAX_STREAMS_PER_KEY: usize = 3;
-/// Max concurrent cached audio streams globally across open comps/layers.
-const MAX_ACTIVE_STREAMS: usize = 6;
+/// Max concurrent cached audio streams globally across open comps/layers (~60 MB max total).
+const MAX_ACTIVE_STREAMS: usize = 4;
 
 /// Effect version matching `build.rs` (`pf_version(1, 0, 0, Release, 1)`).
 pub const FX_VERSION: u32 = (1 << 19) | (3 << 9) | 1;
@@ -96,7 +96,7 @@ impl PersistentAudioStream {
             "-v",
             "error",
             "-threads",
-            "2",
+            "1",
             "-ss",
             &format!("{start_secs:.6}"),
         ]);
@@ -150,7 +150,7 @@ impl PersistentAudioStream {
 
         let shared = Arc::new((
             Mutex::new(StreamShared {
-                buf: VecDeque::with_capacity(rate_hz as usize * channels * 16),
+                buf: VecDeque::with_capacity(rate_hz as usize * channels * 4),
                 buf_start_frame: start_frame,
                 last_read_frame: start_frame,
                 last_access: Instant::now(),

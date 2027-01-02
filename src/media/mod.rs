@@ -14,9 +14,11 @@ pub(crate) mod recover;
 pub(crate) mod sandbox;
 pub(crate) mod sha256;
 pub mod sub_cues;
+pub mod sub_render;
 pub(crate) mod subs;
 pub(crate) mod tracks;
 pub(crate) mod trim;
+pub mod vram_cache;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;

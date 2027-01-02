@@ -13,7 +13,6 @@ crate-type = ["cdylib"]
 [dependencies]
 ars = { path = ".." }
 premiere-sys = "0.4.0"
-ab_glyph = "0.2"
 rfd = "0.15"
 
 [target.'cfg(windows)'.dependencies]

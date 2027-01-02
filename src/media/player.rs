@@ -6,7 +6,7 @@
 //! sound is over, and supports 0 ms in-place Pause / Resume without re-spawning FFmpeg.
 use super::audio_out::{AudioOut, Loudness, Position};
 use super::ffmpeg::{FFMPEG_INPUT_FORMAT_WHITELIST, FFMPEG_PROTOCOL_WHITELIST, ffmpeg_file_arg};
-use std::io::Read;
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,8 +32,7 @@ pub fn preview_dimensions(src_w: u32, src_h: u32) -> (u32, u32) {
 #[cfg(windows)]
 fn hide_console(cmd: &mut Command) {
     use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.creation_flags(super::vram_cache::BACKGROUND_PROCESS_FLAGS);
 }
 
 #[cfg(target_os = "linux")]
@@ -108,6 +107,7 @@ pub struct PreviewPlayer {
     video_ready: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     video_rx: Option<mpsc::Receiver<(f64, Vec<u8>)>>,
+    recycle_tx: Option<mpsc::SyncSender<Vec<u8>>>,
     pending: Option<(f64, Vec<u8>)>,
     video_child: Option<Child>,
     audio_child: Option<Child>,
@@ -167,7 +167,9 @@ impl PreviewPlayer {
         };
         let scale = format!("fps={fps:.3}:start_time=0,scale={width}:{height}:flags=fast_bilinear");
         let mut video_child = open()
-            .args(["-map", "0:v:0", "-an", "-sn", "-dn", "-vf", &scale])
+            .args([
+                "-map", "0:v:0", "-an", "-sn", "-dn", "-threads", "2", "-vf", &scale,
+            ])
             .args(["-pix_fmt", "rgba", "-f", "rawvideo"])
             .args(["-flush_packets", "1", "pipe:1"])
             .spawn()
@@ -187,7 +189,7 @@ impl PreviewPlayer {
         let mut sound = None;
         if !muted && has_audio {
             let child = open()
-                .args(["-map", "0:a:0", "-vn", "-sn", "-dn"])
+                .args(["-map", "0:a:0", "-vn", "-sn", "-dn", "-threads", "1"])
                 .args(["-af", "aresample=48000:async=1:first_pts=0"])
                 .args(["-ac", "2", "-ar", "48000", "-f", "s16le"])
                 .args(["-flush_packets", "1", "pipe:1"])
@@ -204,18 +206,25 @@ impl PreviewPlayer {
                 audio_child = Some(child);
             }
         }
-        let mut stdout = video_child
+        let stdout = video_child
             .stdout
             .take()
             .ok_or_else(|| "Could not read preview frames.".to_owned())?;
         let stop_flag = Arc::clone(&stop);
         let v_ready_flag = Arc::clone(&video_ready);
-        let (tx, rx) = mpsc::sync_channel::<(f64, Vec<u8>)>(6);
+        let (tx, rx) = mpsc::sync_channel::<(f64, Vec<u8>)>(4);
+        let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<u8>>(4);
         let reader = std::thread::spawn(move || {
+            let mut br = BufReader::with_capacity(256 * 1024, stdout);
             let mut idx: u64 = 0;
             while !stop_flag.load(Ordering::Relaxed) {
-                let mut buf = vec![0u8; frame_bytes];
-                if stdout.read_exact(&mut buf).is_err() {
+                let mut buf = recycle_rx
+                    .try_recv()
+                    .unwrap_or_else(|_| vec![0u8; frame_bytes]);
+                if buf.len() != frame_bytes {
+                    buf.resize(frame_bytes, 0);
+                }
+                if br.read_exact(&mut buf).is_err() {
                     v_ready_flag.store(true, Ordering::Release);
                     break;
                 }
@@ -244,6 +253,7 @@ impl PreviewPlayer {
             video_ready,
             stop,
             video_rx: Some(rx),
+            recycle_tx: Some(recycle_tx),
             pending: None,
             video_child: Some(video_child),
             audio_child,
@@ -252,6 +262,13 @@ impl PreviewPlayer {
             job,
             reader: Some(reader),
         })
+    }
+
+    /// Returns a consumed RGBA frame buffer to the reader thread's warm pool (zero per-frame allocs).
+    pub fn recycle_frame(&self, buf: Vec<u8>) {
+        if let Some(rtx) = &self.recycle_tx {
+            let _ = rtx.try_send(buf);
+        }
     }
 
     pub fn set_paused(&mut self, pause: bool) {
@@ -333,7 +350,11 @@ impl PreviewPlayer {
                     Ok((pts, buf)) => {
                         self.got_frame = true;
                         if pts <= target_pts + 0.018 {
-                            latest = Some((pts, buf));
+                            if let Some((_, dropped)) = latest.replace((pts, buf))
+                                && let Some(rtx) = &self.recycle_tx
+                            {
+                                let _ = rtx.try_send(dropped);
+                            }
                         } else {
                             self.pending = Some((pts, buf));
                             break;
@@ -371,6 +392,7 @@ impl Drop for PreviewPlayer {
         self.stop.store(true, Ordering::Release);
         // Drop the receiver FIRST so a reader thread blocked in sync_channel::send unblocks immediately.
         drop(self.video_rx.take());
+        drop(self.recycle_tx.take());
         self.sound = None;
         #[cfg(windows)]
         if let Some(j) = self.job.take() {

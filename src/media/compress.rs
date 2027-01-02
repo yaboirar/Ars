@@ -1095,6 +1095,13 @@ fn push_video_codec_args_ex(
     pass: Option<(u8, &Path)>,
     cuda_surface: bool,
 ) {
+    // Gentle CPU thread pacing so Ars Compress never pegs 100% CPU or balloons encoder RAM.
+    if encoder.is_hardware() {
+        push(args, &["-filter_threads", "2", "-threads", "2"]);
+    } else {
+        let enc_threads = super::vram_cache::recommended_encode_threads().to_string();
+        push(args, &["-filter_threads", "2", "-threads", &enc_threads]);
+    }
     push(args, &["-c:v"]);
     args.push(OsString::from(encoder.ffmpeg_name()));
     if encoder.is_h265() && matches!(plan.output_ext, "mp4" | "m4v" | "mov") {

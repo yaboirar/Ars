@@ -13,6 +13,7 @@ mod options_dlg;
 #[cfg(windows)]
 mod panel_win;
 mod sub_fx;
+mod sys_fonts;
 
 use ae_abi::{
     AEGP_CreatePanelRefcon, AEGP_FlyoutMenuCmdID, AEGP_FlyoutMenuItem, AEGP_PanelFunctions1,
@@ -51,6 +52,8 @@ struct PluginState {
     menu_cmd: AEGP_Command,
     bridge: Arc<AeNativeBridge>,
     last_poll: Instant,
+    has_polled: bool,
+    last_fast: ae_abi::AeFastState,
     last_sub_sig: (Option<String>, i32, i32),
     cached_subs: Vec<ae_native::AeSubLayer>,
     #[cfg(windows)]
@@ -285,7 +288,7 @@ unsafe extern "C" fn idle_hook(
             }
         };
         if !max_sleep_pl.is_null() {
-            *max_sleep_pl = if panel_visible { 180 } else { 500 };
+            *max_sleep_pl = if panel_visible { 220 } else { 500 };
         }
 
         // Never run ExtendScript while After Effects is actively rendering in Render Queue
@@ -347,26 +350,49 @@ unsafe extern "C" fn idle_hook(
             }
         }
 
+        // Pure-C selection check (never calls ExtendScript, never deadlocks Character panel
+        // font dropdowns, never cancels Type Tool text selection).
+        let fast = state.suites.fast_ui_state();
+        let prev_fast = state.last_fast;
         let mut dirty = had_actions;
-        if panel_visible
-            && (had_actions || state.last_poll.elapsed() >= Duration::from_millis(1200))
-        {
-            state.last_poll = Instant::now();
-            let mut snap = ae_native::poll_snapshot(&state.suites);
-            if state.bridge.want_subtitles() {
-                let sig = (snap.comp_name.clone(), snap.sub_sig.0, snap.sub_sig.1);
-                if had_actions || sig != state.last_sub_sig {
-                    state.cached_subs = if snap.sub_sig.1 > 0 {
-                        ae_native::poll_subtitle_cues(&state.suites)
-                    } else {
-                        Vec::new()
-                    };
-                    state.last_sub_sig = sig;
+        if panel_visible {
+            let fast_changed = !state.has_polled
+                || !fast.available
+                || fast.active_item != prev_fast.active_item
+                || fast.num_layers != prev_fast.num_layers
+                || fast.active_layer != prev_fast.active_layer;
+
+            // Never run passive `AEGP_ExecuteScript` while a Text layer is active OR while
+            // `active_layer == 0` (Character panel / Paragraph panel / font combobox focused,
+            // where AEGP_GetActiveLayer returns NULL even during an active Type Tool edit!).
+            let should_poll = if had_actions || !state.has_polled {
+                true
+            } else if fast.available {
+                fast.active_layer != 0 && !fast.active_layer_is_text && fast_changed
+            } else {
+                state.last_poll.elapsed() >= Duration::from_millis(1500)
+            };
+
+            if should_poll {
+                state.last_poll = Instant::now();
+                state.has_polled = true;
+                let mut snap = ae_native::poll_snapshot(&state.suites);
+                if state.bridge.want_subtitles() {
+                    let sig = (snap.comp_name.clone(), snap.sub_sig.0, snap.sub_sig.1);
+                    if had_actions || sig != state.last_sub_sig {
+                        state.cached_subs = if snap.sub_sig.1 > 0 {
+                            ae_native::poll_subtitle_cues(&state.suites)
+                        } else {
+                            Vec::new()
+                        };
+                        state.last_sub_sig = sig;
+                    }
+                    snap.sub_layers = state.cached_subs.clone();
                 }
-                snap.sub_layers = state.cached_subs.clone();
+                dirty |= state.bridge.update_snapshot(snap);
             }
-            dirty |= state.bridge.update_snapshot(snap);
         }
+        state.last_fast = fast;
 
         if dirty {
             #[cfg(windows)]
@@ -399,6 +425,7 @@ unsafe extern "C" fn death_hook(
         audio_fx::shutdown_all_streams();
         aeio_in::shutdown_all_decoders();
         aeio_out::shutdown_all_encodes();
+        ars::media::vram_cache::shutdown();
         if let Some(panel_s) = state.suites.panel
             && let Some(unreg) = (*panel_s).AEGP_UnRegisterCreatePanelHook
         {
@@ -433,6 +460,7 @@ unsafe fn init_plugin(
         return 1;
     }
     register_offline_ffmpeg_dirs();
+    ars::media::vram_cache::set_logger(ae_abi::log_line);
     ae_abi::sweep_ae_audio_cache();
     log_line(&format!(
         "EntryPointFunc v{major_version}.{minor_version} plugin_id={aegp_plugin_id}"
@@ -469,6 +497,8 @@ unsafe fn init_plugin(
         menu_cmd,
         bridge,
         last_poll: Instant::now() - Duration::from_secs(1),
+        has_polled: false,
+        last_fast: ae_abi::AeFastState::default(),
         last_sub_sig: (None, -1, -1),
         cached_subs: Vec::new(),
         #[cfg(windows)]

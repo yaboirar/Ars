@@ -52,16 +52,18 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_CAPTION, WS_CLIPCHILDREN, WS_EX_DLGMODALFRAME, WS_OVERLAPPED, WS_SYSMENU,
 };
 
-// Authentic After Effects CC / 2020–2026 Dark Palette
+// Authentic After Effects CC / 2020–2026 Dark + Figma Tonal Palette
 const BG: Color32 = Color32::from_rgb(0x23, 0x23, 0x23);
-const BG_TOP: Color32 = Color32::from_rgb(0x1D, 0x1D, 0x1D);
+const BG_TOP: Color32 = Color32::from_rgb(0x1C, 0x1C, 0x1C);
+const CARD: Color32 = Color32::from_rgb(0x2B, 0x2B, 0x2B);
+const CHIP: Color32 = Color32::from_rgb(0x1E, 0x1E, 0x1E);
+const TRACK_WELL: Color32 = Color32::from_rgb(0x1B, 0x1B, 0x1B);
 const FIELD: Color32 = Color32::from_rgb(0x1A, 0x1A, 0x1A);
-const HOVER: Color32 = Color32::from_rgb(0x2D, 0x2D, 0x2D);
-const HAIRLINE: Color32 = Color32::from_rgb(0x30, 0x30, 0x30);
-const BORDER: Color32 = Color32::from_rgb(0x3C, 0x3C, 0x3C);
-const TEXT: Color32 = Color32::from_rgb(0xD8, 0xD8, 0xD8);
+const HOVER: Color32 = Color32::from_rgb(0x32, 0x32, 0x32);
+const HAIRLINE: Color32 = Color32::from_rgb(0x2E, 0x2E, 0x2E);
+const BORDER: Color32 = Color32::from_rgb(0x3A, 0x3A, 0x3A);
+const TEXT: Color32 = Color32::from_rgb(0xEC, 0xEC, 0xEC);
 const MUTED: Color32 = Color32::from_rgb(0x8A, 0x8A, 0x8A);
-const DIM: Color32 = Color32::from_rgb(0x5E, 0x5E, 0x5E);
 const AE_BLUE: Color32 = Color32::from_rgb(0x2D, 0x8C, 0xEB);
 const AE_BLUE_HOV: Color32 = Color32::from_rgb(0x46, 0x9E, 0xF5);
 
@@ -146,31 +148,56 @@ pub(crate) enum DlgAction {
 }
 
 pub(crate) fn apply_dlg_visuals(ctx: &Context) {
+    let mut s = (*ctx.style()).clone();
+    s.text_styles.insert(
+        egui::TextStyle::Small,
+        FontId::new(10.0, egui::FontFamily::Proportional),
+    );
+    s.text_styles.insert(
+        egui::TextStyle::Body,
+        FontId::new(11.0, egui::FontFamily::Proportional),
+    );
+    s.text_styles.insert(
+        egui::TextStyle::Button,
+        FontId::new(11.0, egui::FontFamily::Proportional),
+    );
+    s.text_styles.insert(
+        egui::TextStyle::Monospace,
+        FontId::new(11.0, egui::FontFamily::Proportional),
+    );
+    s.text_styles.insert(
+        egui::TextStyle::Heading,
+        FontId::new(12.5, egui::FontFamily::Proportional),
+    );
+
     let mut v = egui::Visuals::dark();
     v.panel_fill = BG;
-    v.window_fill = BG;
+    v.window_fill = Color32::from_rgb(0x27, 0x27, 0x27);
+    v.window_corner_radius = CornerRadius::same(4);
+    v.window_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0x3C, 0x3C, 0x3C));
     v.extreme_bg_color = FIELD;
     v.faint_bg_color = HOVER;
     v.widgets.noninteractive.bg_fill = BG;
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, HAIRLINE);
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT);
-    v.widgets.noninteractive.corner_radius = CornerRadius::same(2);
-    v.widgets.inactive.bg_fill = FIELD;
-    v.widgets.inactive.weak_bg_fill = Color32::from_rgb(0x2A, 0x2A, 0x2A);
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER);
+    v.widgets.noninteractive.corner_radius = CornerRadius::same(3);
+    v.widgets.inactive.bg_fill = CHIP;
+    v.widgets.inactive.weak_bg_fill = CARD;
+    v.widgets.inactive.bg_stroke = Stroke::NONE;
     v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT);
-    v.widgets.inactive.corner_radius = CornerRadius::same(2);
+    v.widgets.inactive.corner_radius = CornerRadius::same(3);
     v.widgets.hovered.bg_fill = HOVER;
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0x52, 0x52, 0x52));
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0x4A, 0x4A, 0x4A));
     v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, TEXT);
-    v.widgets.hovered.corner_radius = CornerRadius::same(2);
-    v.widgets.active.bg_fill = Color32::from_rgb(0x36, 0x36, 0x36);
+    v.widgets.hovered.corner_radius = CornerRadius::same(3);
+    v.widgets.active.bg_fill = Color32::from_rgb(0x38, 0x38, 0x38);
     v.widgets.active.bg_stroke = Stroke::new(1.0_f32, AE_BLUE);
     v.widgets.active.fg_stroke = Stroke::new(1.0_f32, TEXT);
-    v.widgets.active.corner_radius = CornerRadius::same(2);
+    v.widgets.active.corner_radius = CornerRadius::same(3);
     v.selection.bg_fill = Color32::from_rgb(0x1E, 0x45, 0x6E);
     v.selection.stroke = Stroke::new(1.0_f32, AE_BLUE);
-    ctx.set_visuals(v);
+    s.visuals = v;
+    ctx.set_style(s);
 }
 
 pub(crate) fn render_output_options_ui(
@@ -244,9 +271,9 @@ pub(crate) fn render_output_options_ui(
             );
         });
 
-    // Bottom footer bar (anchored cleanly at bottom with summary + Reset / Cancel / OK)
+    // Clean single-row footer bar (Reset defaults on left, Cancel + OK on right — zero redundant summary dump)
     egui::TopBottomPanel::bottom("ars_out_footer")
-        .exact_height(64.0)
+        .exact_height(42.0)
         .show_separator_line(false)
         .frame(egui::Frame::NONE.fill(BG_TOP))
         .show(ctx, |ui| {
@@ -259,42 +286,36 @@ pub(crate) fn render_output_options_ui(
                 Stroke::new(1.0_f32, HAIRLINE),
             );
             let inner = Rect::from_min_max(
-                Pos2::new(r.left() + 14.0, r.top() + 6.0),
-                Pos2::new(r.right() - 14.0, r.bottom() - 8.0),
+                Pos2::new(r.left() + 12.0, r.top()),
+                Pos2::new(r.right() - 12.0, r.bottom()),
             );
-            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
-            child.spacing_mut().item_spacing = Vec2::new(6.0, 8.0);
-
-            // Live summary readout
-            let sum = opts.summary_ascii(hw);
-            child.label(RichText::new(sum).size(10.5).color(MUTED));
-
-            // Action row
-            child.horizontal(|ui| {
-                if ghost_link(ui, "Reset defaults", MUTED) {
-                    *opts = ArsOutputOptions::default();
+            let mut child = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(inner)
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            if ghost_link(&mut child, "Reset defaults", MUTED) {
+                *opts = ArsOutputOptions::default();
+            }
+            child.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if accent_btn(ui, "OK", 72.0) || ctx.input(|i| i.key_pressed(Key::Enter)) {
+                    action = DlgAction::Ok;
                 }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    if accent_btn(ui, "OK", 72.0) || ctx.input(|i| i.key_pressed(Key::Enter)) {
-                        action = DlgAction::Ok;
-                    }
-                    if quiet_btn(ui, "Cancel", false, 72.0)
-                        || ctx.input(|i| i.key_pressed(Key::Escape))
-                    {
-                        action = DlgAction::Cancel;
-                    }
-                });
+                if quiet_btn(ui, "Cancel", false, 72.0) || ctx.input(|i| i.key_pressed(Key::Escape))
+                {
+                    action = DlgAction::Cancel;
+                }
             });
         });
 
-    // Main AE Effect-Controls inspector body
+    // Main flat inspector body (hairline sections, crisp 2-3px inputs, zero pill clutter)
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE.fill(BG).inner_margin(egui::Margin {
             left: 14,
             right: 14,
             top: 10,
-            bottom: 8,
+            bottom: 10,
         }))
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
@@ -302,6 +323,7 @@ pub(crate) fn render_output_options_ui(
             if opts.container == CONT_GIF {
                 section_label(ui, "ANIMATED GIF");
                 prop_row(ui, "Palette", |ui| {
+                    let full_w = ui.available_width();
                     if let Some(q) = seg_row(
                         ui,
                         "gif_q",
@@ -311,16 +333,17 @@ pub(crate) fn render_output_options_ui(
                             (2, "Compact (15fps)"),
                         ],
                         opts.crf.min(2),
+                        full_w,
                     ) {
                         opts.crf = q;
                     }
                 });
-                ui.add_space(6.0);
+                ui.add_space(4.0);
                 ui.label(
                     RichText::new(
                         "2-pass adaptive palettegen + Sierra/Bayer dithering. Loops infinitely.",
                     )
-                    .size(11.0)
+                    .size(10.5)
                     .color(MUTED),
                 );
                 return;
@@ -328,7 +351,6 @@ pub(crate) fn render_output_options_ui(
 
             // ── VIDEO SECTION ──
             section_label(ui, "VIDEO");
-
             let valid_codecs = ArsOutputOptions::valid_codecs_for(opts.container);
             let codec_name = |c: u8| match c {
                 CODEC_PRORES_422 => "ProRes 422 HQ",
@@ -337,14 +359,15 @@ pub(crate) fn render_output_options_ui(
             };
             prop_row(ui, "Codec", |ui| {
                 if valid_codecs.len() <= 1 {
-                    ui.label(RichText::new(codec_name(opts.codec)).size(11.5).color(TEXT));
+                    ui.label(RichText::new(codec_name(opts.codec)).size(11.0).color(TEXT));
                 } else {
-                    ae_combo(ui, "out_codec", 180.0, codec_name(opts.codec), |ui| {
+                    let w_ctrl = ui.available_width();
+                    ae_combo(ui, "out_codec", w_ctrl, codec_name(opts.codec), |ui| {
                         for &c in valid_codecs {
                             if ui
                                 .selectable_label(
                                     opts.codec == c,
-                                    RichText::new(codec_name(c)).size(11.5),
+                                    RichText::new(codec_name(c)).size(11.0),
                                 )
                                 .clicked()
                             {
@@ -365,12 +388,13 @@ pub(crate) fn render_output_options_ui(
                         "out_enc",
                         &[(ENC_AUTO_GPU, "GPU"), (ENC_CPU, "CPU")],
                         opts.encoder_mode,
+                        116.0,
                     ) {
                         opts.encoder_mode = m;
                     }
                     ui.add_space(6.0);
-                    ui.label(RichText::new(badge).size(11.0).color(if is_hw {
-                        AE_BLUE
+                    ui.label(RichText::new(badge).size(10.5).color(if is_hw {
+                        AE_BLUE_HOV
                     } else {
                         MUTED
                     }));
@@ -379,6 +403,7 @@ pub(crate) fn render_output_options_ui(
 
             if !opts.is_prores() {
                 prop_row(ui, "Rate Control", |ui| {
+                    let w_ctrl = ui.available_width();
                     if let Some(rm) = seg_row(
                         ui,
                         "out_rm",
@@ -388,6 +413,7 @@ pub(crate) fn render_output_options_ui(
                             (RATE_TARGET_MB, "Target Size"),
                         ],
                         opts.rate_mode,
+                        w_ctrl,
                     ) {
                         opts.rate_mode = rm;
                     }
@@ -403,13 +429,17 @@ pub(crate) fn render_output_options_ui(
                         };
                         prop_row(ui, "Quality (CQ)", |ui| {
                             ae_scrub_u8(ui, &mut opts.crf, 0..=51, "");
-                            ui.add_space(10.0);
+                            ui.add_space(8.0);
                             for (i, (val, lbl)) in [(hi, "High"), (mid, "Balanced"), (sm, "Small")]
                                 .iter()
                                 .enumerate()
                             {
                                 if i > 0 {
-                                    ui.label(RichText::new("·").size(10.5).color(DIM));
+                                    ui.label(
+                                        RichText::new("·")
+                                            .size(10.5)
+                                            .color(Color32::from_rgb(0x55, 0x55, 0x55)),
+                                    );
                                 }
                                 if preset_link(ui, lbl, opts.crf == *val) {
                                     opts.crf = *val;
@@ -420,13 +450,17 @@ pub(crate) fn render_output_options_ui(
                     RATE_BITRATE => {
                         prop_row(ui, "Bitrate", |ui| {
                             ae_scrub_f32(ui, &mut opts.bitrate_mbps, 1.0..=400.0, " Mbps");
-                            ui.add_space(10.0);
+                            ui.add_space(8.0);
                             for (i, (val, lbl)) in [(8.0f32, "8M"), (20.0, "20M"), (50.0, "50M")]
                                 .iter()
                                 .enumerate()
                             {
                                 if i > 0 {
-                                    ui.label(RichText::new("·").size(10.5).color(DIM));
+                                    ui.label(
+                                        RichText::new("·")
+                                            .size(10.5)
+                                            .color(Color32::from_rgb(0x55, 0x55, 0x55)),
+                                    );
                                 }
                                 if preset_link(ui, lbl, (opts.bitrate_mbps - *val).abs() < 0.5) {
                                     opts.bitrate_mbps = *val;
@@ -437,7 +471,7 @@ pub(crate) fn render_output_options_ui(
                     _ => {
                         prop_row(ui, "Target Size", |ui| {
                             ae_scrub_f32(ui, &mut opts.target_mb, 1.0..=16_384.0, " MB");
-                            ui.add_space(10.0);
+                            ui.add_space(8.0);
                             for (i, (val, lbl)) in [
                                 (10.0f32, "10M"),
                                 (25.0, "25M"),
@@ -448,7 +482,11 @@ pub(crate) fn render_output_options_ui(
                             .enumerate()
                             {
                                 if i > 0 {
-                                    ui.label(RichText::new("·").size(10.5).color(DIM));
+                                    ui.label(
+                                        RichText::new("·")
+                                            .size(10.5)
+                                            .color(Color32::from_rgb(0x55, 0x55, 0x55)),
+                                    );
                                 }
                                 if preset_link(ui, lbl, (opts.target_mb - *val).abs() < 0.5) {
                                     opts.target_mb = *val;
@@ -464,12 +502,13 @@ pub(crate) fn render_output_options_ui(
                     _ => "8-bit 4:2:0",
                 };
                 prop_row(ui, "Color", |ui| {
-                    ae_combo(ui, "out_pf", 132.0, pf_label(opts.pix_fmt), |ui| {
+                    let w_ctrl = ui.available_width();
+                    ae_combo(ui, "out_pf", w_ctrl, pf_label(opts.pix_fmt), |ui| {
                         for pf in [PIX_8BIT_420, PIX_10BIT_420, PIX_8BIT_444] {
                             if ui
                                 .selectable_label(
                                     opts.pix_fmt == pf,
-                                    RichText::new(pf_label(pf)).size(11.5),
+                                    RichText::new(pf_label(pf)).size(11.0),
                                 )
                                 .clicked()
                             {
@@ -485,7 +524,7 @@ pub(crate) fn render_output_options_ui(
                     } else {
                         "10-bit YUV 4:2:2 HQ (BT.709)"
                     };
-                    ui.label(RichText::new(txt).size(11.0).color(AE_BLUE));
+                    ui.label(RichText::new(txt).size(11.0).color(AE_BLUE_HOV));
                 });
             }
 
@@ -498,26 +537,25 @@ pub(crate) fn render_output_options_ui(
                 });
             }
 
-            ui.add_space(6.0);
-            hairline(ui);
             ui.add_space(4.0);
+            hairline(ui);
+            ui.add_space(2.0);
 
             // ── AUDIO SECTION ──
             section_label(ui, "AUDIO");
-
             let valid_aud = ArsOutputOptions::valid_audio_for(opts.container);
             prop_row(ui, "Format", |ui| {
                 if valid_aud.len() <= 1 {
                     ui.label(
                         RichText::new(ArsOutputOptions::audio_codec_label(opts.audio_codec))
-                            .size(11.5)
+                            .size(11.0)
                             .color(TEXT),
                     );
                 } else {
                     ae_combo(
                         ui,
                         "out_ac",
-                        86.0,
+                        88.0,
                         ArsOutputOptions::audio_codec_label(opts.audio_codec),
                         |ui| {
                             for &ac in valid_aud {
@@ -525,7 +563,7 @@ pub(crate) fn render_output_options_ui(
                                     .selectable_label(
                                         opts.audio_codec == ac,
                                         RichText::new(ArsOutputOptions::audio_codec_label(ac))
-                                            .size(11.5),
+                                            .size(11.0),
                                     )
                                     .clicked()
                                 {
@@ -538,13 +576,13 @@ pub(crate) fn render_output_options_ui(
                 ui.add_space(8.0);
                 if opts.audio_codec != AUD_PCM {
                     let cur_kb = format!("{} kbps", opts.audio_kbps);
-                    ae_combo(ui, "out_akb", 96.0, &cur_kb, |ui| {
+                    ae_combo(ui, "out_akb", 98.0, &cur_kb, |ui| {
                         for kb in [128u16, 192, 256, 320] {
                             let lbl = format!("{kb} kbps");
                             if ui
                                 .selectable_label(
                                     opts.audio_kbps == kb,
-                                    RichText::new(lbl).size(11.5),
+                                    RichText::new(lbl).size(11.0),
                                 )
                                 .clicked()
                             {
@@ -553,7 +591,7 @@ pub(crate) fn render_output_options_ui(
                         }
                     });
                 } else {
-                    ui.label(RichText::new("24-bit Lossless").size(11.0).color(MUTED));
+                    ui.label(RichText::new("24-bit Lossless").size(10.5).color(MUTED));
                 }
             });
         });
@@ -562,8 +600,11 @@ pub(crate) fn render_output_options_ui(
 }
 
 fn section_label(ui: &mut Ui, text: &str) {
-    ui.add_space(2.0);
-    ui.label(RichText::new(text).size(10.0).color(DIM));
+    ui.label(
+        RichText::new(text)
+            .size(9.5)
+            .color(Color32::from_rgb(0x76, 0x76, 0x76)),
+    );
 }
 
 fn hairline(ui: &mut Ui) {
@@ -577,17 +618,17 @@ fn hairline(ui: &mut Ui) {
     );
 }
 
-/// Consistent 2-column AE property row: fixed left label column (`96px`), controls aligned on
+/// Consistent 2-column Figma inspector row: fixed left label column (`92px`), controls aligned on
 /// a single shared left axis so rows never stair-step.
 fn prop_row(ui: &mut Ui, label: &str, content: impl FnOnce(&mut Ui)) {
-    const LABEL_W: f32 = 96.0;
+    const LABEL_W: f32 = 92.0;
     let w = ui.available_width();
     let (r, _) = ui.allocate_exact_size(Vec2::new(w, 25.0), Sense::hover());
     ui.painter().text(
         Pos2::new(r.left(), r.center().y),
         Align2::LEFT_CENTER,
         label,
-        FontId::proportional(11.5),
+        FontId::proportional(11.0),
         MUTED,
     );
     let ctrl_r = Rect::from_min_max(Pos2::new(r.left() + LABEL_W, r.top()), r.max);
@@ -602,13 +643,25 @@ fn prop_row(ui: &mut Ui, label: &str, content: impl FnOnce(&mut Ui)) {
 
 fn ae_combo(ui: &mut Ui, id: &str, width: f32, selected: &str, add_contents: impl FnOnce(&mut Ui)) {
     ui.scope(|ui| {
-        ui.spacing_mut().button_padding = Vec2::new(7.0, 2.0);
-        ui.visuals_mut().widgets.inactive.bg_fill = FIELD;
-        ui.visuals_mut().widgets.inactive.weak_bg_fill = FIELD;
-        ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER);
+        ui.spacing_mut().interact_size.y = 24.0;
+        ui.spacing_mut().button_padding = Vec2::new(8.0, 4.0);
+        ui.visuals_mut().widgets.inactive.bg_fill = TRACK_WELL;
+        ui.visuals_mut().widgets.inactive.weak_bg_fill = TRACK_WELL;
+        ui.visuals_mut().widgets.inactive.bg_stroke =
+            Stroke::new(1.0_f32, Color32::from_rgb(0x32, 0x32, 0x32));
+        ui.visuals_mut().widgets.hovered.bg_fill = Color32::from_rgb(0x24, 0x24, 0x24);
+        ui.visuals_mut().widgets.hovered.weak_bg_fill = Color32::from_rgb(0x24, 0x24, 0x24);
+        ui.visuals_mut().widgets.hovered.bg_stroke =
+            Stroke::new(1.0_f32, Color32::from_rgb(0x4A, 0x4A, 0x4A));
+        ui.visuals_mut().widgets.open.bg_fill = Color32::from_rgb(0x24, 0x24, 0x24);
+        ui.visuals_mut().widgets.open.weak_bg_fill = Color32::from_rgb(0x24, 0x24, 0x24);
+        ui.visuals_mut().widgets.open.bg_stroke = Stroke::new(1.0_f32, AE_BLUE);
+        ui.visuals_mut().widgets.inactive.corner_radius = CornerRadius::same(2);
+        ui.visuals_mut().widgets.hovered.corner_radius = CornerRadius::same(2);
+        ui.visuals_mut().widgets.open.corner_radius = CornerRadius::same(2);
         egui::ComboBox::from_id_salt(id)
             .width(width)
-            .selected_text(RichText::new(selected).size(11.5).color(TEXT))
+            .selected_text(RichText::new(selected).size(11.0).color(TEXT))
             .show_ui(ui, |ui| {
                 ui.set_min_width(width);
                 add_contents(ui);
@@ -617,7 +670,7 @@ fn ae_combo(ui: &mut Ui, id: &str, width: f32, selected: &str, add_contents: imp
 }
 
 fn ae_checkbox(ui: &mut Ui, checked: &mut bool, label: &str) -> bool {
-    let font = FontId::proportional(11.5);
+    let font = FontId::proportional(11.0);
     let tw = ui
         .painter()
         .layout_no_wrap(label.to_owned(), font.clone(), TEXT)
@@ -631,7 +684,7 @@ fn ae_checkbox(ui: &mut Ui, checked: &mut bool, label: &str) -> bool {
         *checked = !*checked;
     }
     let cb = Rect::from_center_size(
-        Pos2::new(r.left() + 7.0, r.center().y),
+        Pos2::new(r.left() + 6.5, r.center().y),
         Vec2::new(13.0, 13.0),
     );
     if *checked {
@@ -647,7 +700,14 @@ fn ae_checkbox(ui: &mut Ui, checked: &mut bool, label: &str) -> bool {
             cb,
             CornerRadius::same(2),
             FIELD,
-            Stroke::new(1.0_f32, if resp.hovered() { AE_BLUE } else { BORDER }),
+            Stroke::new(
+                1.0_f32,
+                if resp.hovered() {
+                    Color32::from_rgb(0x52, 0x52, 0x52)
+                } else {
+                    BORDER
+                },
+            ),
             StrokeKind::Inside,
         );
     }
@@ -670,75 +730,64 @@ fn seg_row<T: Copy + PartialEq>(
     salt: &str,
     items: &[(T, &str)],
     current: T,
+    total_w: f32,
 ) -> Option<T> {
     let mut out = None;
-    let font = FontId::proportional(11.0);
-    let widths: Vec<f32> = items
-        .iter()
-        .map(|(_, lbl)| {
-            ui.painter()
-                .layout_no_wrap((*lbl).to_owned(), font.clone(), TEXT)
-                .size()
-                .x
-                + 16.0
-        })
-        .collect();
-    let total_w: f32 = widths.iter().sum();
-    let (r, _) = ui.allocate_exact_size(Vec2::new(total_w, 21.0), Sense::hover());
-    ui.painter().rect(
-        r,
-        2.0,
-        FIELD,
-        Stroke::new(1.0_f32, BORDER),
-        StrokeKind::Inside,
-    );
-    let mut x = r.left();
-    for (i, ((val, lbl), w)) in items.iter().zip(widths.iter()).enumerate() {
-        let cr = Rect::from_min_size(Pos2::new(x, r.top()), Vec2::new(*w, r.height()));
+    let n = items.len().max(1) as f32;
+    let font = FontId::proportional(10.5);
+    let (r, _) = ui.allocate_exact_size(Vec2::new(total_w, 23.0), Sense::hover());
+    ui.painter().rect_filled(r, 3.0, TRACK_WELL);
+    let inner = r.shrink(2.0);
+    let seg_w = inner.width() / n;
+    for (i, (val, lbl)) in items.iter().enumerate() {
+        let cr = Rect::from_min_size(
+            Pos2::new(inner.left() + seg_w * i as f32, inner.top()),
+            Vec2::new(seg_w, inner.height()),
+        );
         let resp = ui.interact(cr, Id::new((salt, i)), Sense::click());
         let active = *val == current;
         if resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
         if active {
-            ui.painter().rect_filled(
-                cr.shrink(1.0),
-                CornerRadius::same(1),
-                Color32::from_rgb(0x3A, 0x3A, 0x3A),
-            );
+            ui.painter()
+                .rect_filled(cr, 2.0, Color32::from_rgb(0x3A, 0x3A, 0x3A));
         } else if resp.hovered() {
             ui.painter()
-                .rect_filled(cr.shrink(1.0), CornerRadius::same(1), HOVER);
+                .rect_filled(cr, 2.0, Color32::from_rgb(0x26, 0x26, 0x26));
         }
         ui.painter().text(
             cr.center(),
             Align2::CENTER_CENTER,
             *lbl,
             font.clone(),
-            if active { TEXT } else { MUTED },
+            if active {
+                Color32::from_rgb(0xF2, 0xF2, 0xF2)
+            } else {
+                MUTED
+            },
         );
-        if resp.clicked() {
+        if resp.clicked() && !active {
             out = Some(*val);
         }
-        x += *w;
     }
     out
 }
 
 fn preset_link(ui: &mut Ui, label: &str, active: bool) -> bool {
-    let font = FontId::proportional(11.0);
+    let font = FontId::proportional(10.5);
     let w = ui
         .painter()
         .layout_no_wrap(label.to_owned(), font.clone(), TEXT)
         .size()
         .x
         + 4.0;
-    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 19.0), Sense::click());
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 20.0), Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
     let fg = if active {
-        AE_BLUE
+        AE_BLUE_HOV
     } else if resp.hovered() {
         TEXT
     } else {
@@ -750,13 +799,38 @@ fn preset_link(ui: &mut Ui, label: &str, active: bool) -> bool {
 }
 
 fn ae_scrub_u8(ui: &mut Ui, val: &mut u8, range: std::ops::RangeInclusive<u8>, suffix: &str) {
-    ui.scope(|ui| {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(48.0, 22.0), Sense::hover());
+    let hovered = ui.rect_contains_pointer(rect);
+    ui.painter().rect(
+        rect,
+        2.0,
+        if hovered {
+            Color32::from_rgb(0x27, 0x27, 0x27)
+        } else {
+            TRACK_WELL
+        },
+        if hovered {
+            Stroke::new(1.0_f32, Color32::from_rgb(0x4A, 0x4A, 0x4A))
+        } else {
+            Stroke::NONE
+        },
+        StrokeKind::Inside,
+    );
+    let mut vui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect.shrink2(Vec2::new(4.0, 0.0)))
+            .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
+    );
+    vui.scope(|ui| {
+        ui.spacing_mut().button_padding = Vec2::new(2.0, 0.0);
+        ui.spacing_mut().interact_size = Vec2::new(24.0, rect.height());
         ui.visuals_mut().widgets.inactive.bg_fill = Color32::TRANSPARENT;
         ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
         ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::NONE;
-        ui.visuals_mut().widgets.inactive.fg_stroke = Stroke::new(1.0_f32, AE_BLUE);
-        ui.visuals_mut().widgets.hovered.bg_fill = FIELD;
-        ui.visuals_mut().widgets.hovered.weak_bg_fill = FIELD;
+        ui.visuals_mut().widgets.inactive.fg_stroke =
+            Stroke::new(1.0_f32, if hovered { AE_BLUE_HOV } else { TEXT });
+        ui.visuals_mut().widgets.hovered.bg_fill = Color32::TRANSPARENT;
+        ui.visuals_mut().widgets.hovered.weak_bg_fill = Color32::TRANSPARENT;
         ui.visuals_mut().widgets.hovered.fg_stroke = Stroke::new(1.0_f32, AE_BLUE_HOV);
         ui.add(
             egui::DragValue::new(val)
@@ -768,13 +842,38 @@ fn ae_scrub_u8(ui: &mut Ui, val: &mut u8, range: std::ops::RangeInclusive<u8>, s
 }
 
 fn ae_scrub_f32(ui: &mut Ui, val: &mut f32, range: std::ops::RangeInclusive<f32>, suffix: &str) {
-    ui.scope(|ui| {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(76.0, 22.0), Sense::hover());
+    let hovered = ui.rect_contains_pointer(rect);
+    ui.painter().rect(
+        rect,
+        2.0,
+        if hovered {
+            Color32::from_rgb(0x27, 0x27, 0x27)
+        } else {
+            TRACK_WELL
+        },
+        if hovered {
+            Stroke::new(1.0_f32, Color32::from_rgb(0x4A, 0x4A, 0x4A))
+        } else {
+            Stroke::NONE
+        },
+        StrokeKind::Inside,
+    );
+    let mut vui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect.shrink2(Vec2::new(4.0, 0.0)))
+            .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
+    );
+    vui.scope(|ui| {
+        ui.spacing_mut().button_padding = Vec2::new(2.0, 0.0);
+        ui.spacing_mut().interact_size = Vec2::new(24.0, rect.height());
         ui.visuals_mut().widgets.inactive.bg_fill = Color32::TRANSPARENT;
         ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
         ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::NONE;
-        ui.visuals_mut().widgets.inactive.fg_stroke = Stroke::new(1.0_f32, AE_BLUE);
-        ui.visuals_mut().widgets.hovered.bg_fill = FIELD;
-        ui.visuals_mut().widgets.hovered.weak_bg_fill = FIELD;
+        ui.visuals_mut().widgets.inactive.fg_stroke =
+            Stroke::new(1.0_f32, if hovered { AE_BLUE_HOV } else { TEXT });
+        ui.visuals_mut().widgets.hovered.bg_fill = Color32::TRANSPARENT;
+        ui.visuals_mut().widgets.hovered.weak_bg_fill = Color32::TRANSPARENT;
         ui.visuals_mut().widgets.hovered.fg_stroke = Stroke::new(1.0_f32, AE_BLUE_HOV);
         ui.add(
             egui::DragValue::new(val)
@@ -787,7 +886,7 @@ fn ae_scrub_f32(ui: &mut Ui, val: &mut f32, range: std::ops::RangeInclusive<f32>
 }
 
 fn accent_btn(ui: &mut Ui, label: &str, min_w: f32) -> bool {
-    let font = FontId::proportional(11.5);
+    let font = FontId::proportional(11.0);
     let w = (ui
         .painter()
         .layout_no_wrap(label.to_owned(), font.clone(), TEXT)
@@ -800,8 +899,7 @@ fn accent_btn(ui: &mut Ui, label: &str, min_w: f32) -> bool {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
     let fill = if resp.hovered() { AE_BLUE_HOV } else { AE_BLUE };
-    ui.painter()
-        .rect(r, 2.0, fill, Stroke::new(1.0_f32, fill), StrokeKind::Inside);
+    ui.painter().rect_filled(r, 3.0, fill);
     ui.painter().text(
         r.center(),
         Align2::CENTER_CENTER,
@@ -813,30 +911,37 @@ fn accent_btn(ui: &mut Ui, label: &str, min_w: f32) -> bool {
 }
 
 fn quiet_btn(ui: &mut Ui, label: &str, active: bool, min_w: f32) -> bool {
-    let font = FontId::proportional(11.5);
+    let font = FontId::proportional(11.0);
     let w = (ui
         .painter()
         .layout_no_wrap(label.to_owned(), font.clone(), TEXT)
         .size()
         .x
-        + 18.0)
+        + 16.0)
         .max(min_w);
     let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 24.0), Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
     let fill = if active {
-        Color32::from_rgb(0x36, 0x36, 0x36)
+        Color32::from_rgb(0x38, 0x38, 0x38)
     } else if resp.hovered() {
         HOVER
     } else {
-        Color32::from_rgb(0x2A, 0x2A, 0x2A)
+        CARD
     };
     ui.painter().rect(
         r,
-        2.0,
+        3.0,
         fill,
-        Stroke::new(1.0_f32, BORDER),
+        Stroke::new(
+            1.0_f32,
+            if resp.hovered() {
+                Color32::from_rgb(0x4A, 0x4A, 0x4A)
+            } else {
+                BORDER
+            },
+        ),
         StrokeKind::Inside,
     );
     ui.painter()
@@ -849,7 +954,7 @@ fn ghost_link(ui: &mut Ui, label: &str, color: Color32) -> bool {
     let g = ui
         .painter()
         .layout_no_wrap(label.to_owned(), font.clone(), color);
-    let (r, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 4.0, 22.0), Sense::click());
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(g.size().x, 24.0), Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
@@ -1101,8 +1206,8 @@ pub fn show_output_options_dialog(initial: ArsOutputOptions) -> Option<ArsOutput
 
     let owner = unsafe { GetActiveWindow() };
     let dpi = window_dpi_scale(owner);
-    let w = (436.0 * dpi).round() as i32;
-    let h = (412.0 * dpi).round() as i32;
+    let w = (432.0 * dpi).round() as i32;
+    let h = (384.0 * dpi).round() as i32;
     let sx = unsafe { GetSystemMetrics(SM_CXSCREEN) };
     let sy = unsafe { GetSystemMetrics(SM_CYSCREEN) };
     let x = ((sx - w) / 2).max(40);
@@ -1199,7 +1304,7 @@ mod visual_tests {
             av1_has_svt: true,
         });
         let mut sw = EguiSoftwareRender::new(ColorFieldOrder::Rgba);
-        let (w, h) = (420usize, 392usize);
+        let (w, h) = (416usize, 362usize);
 
         for (name, mut opts) in [
             ("05_output_mp4.png", ArsOutputOptions::default()),

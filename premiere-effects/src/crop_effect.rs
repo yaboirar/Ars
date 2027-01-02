@@ -167,7 +167,7 @@ impl CropSeqData {
 // ---------------------------------------------------------------------------
 
 /// Samples a single pixel from `src` at fractional coordinates `(sx, sy)` clamped within `rect`
-/// using bilinear interpolation. Returns `[R, G, B, A]`.
+/// using integer fixed-point (8.8) bilinear interpolation. Returns `[R, G, B, A]`.
 #[inline]
 fn sample_bilinear_clamped(src: &StridedFrame<'_>, rect: ActiveRect, sx: f32, sy: f32) -> [u8; 4] {
     let min_x = rect.x0 as f32;
@@ -183,10 +183,10 @@ fn sample_bilinear_clamped(src: &StridedFrame<'_>, rect: ActiveRect, sx: f32, sy
     let x1 = (x0 + 1).min(rect.x1 - 1);
     let y1 = (y0 + 1).min(rect.y1 - 1);
 
-    let fx = cx - x0 as f32;
-    let fy = cy - y0 as f32;
-    let inv_fx = 1.0 - fx;
-    let inv_fy = 1.0 - fy;
+    let fx = ((cx - x0 as f32) * 256.0).round() as u32;
+    let fy = ((cy - y0 as f32) * 256.0).round() as u32;
+    let inv_fx = 256 - fx;
+    let inv_fy = 256 - fy;
 
     let w00 = inv_fx * inv_fy;
     let w10 = fx * inv_fy;
@@ -198,15 +198,32 @@ fn sample_bilinear_clamped(src: &StridedFrame<'_>, rect: ActiveRect, sx: f32, sy
     let p01 = src.get_rgba(x0, y1);
     let p11 = src.get_rgba(x1, y1);
 
-    let mut out = [0u8; 4];
-    for c in 0..4 {
-        let v = f32::from(p00[c]) * w00
-            + f32::from(p10[c]) * w10
-            + f32::from(p01[c]) * w01
-            + f32::from(p11[c]) * w11;
-        out[c] = v.round().clamp(0.0, 255.0) as u8;
-    }
-    out
+    [
+        ((u32::from(p00[0]) * w00
+            + u32::from(p10[0]) * w10
+            + u32::from(p01[0]) * w01
+            + u32::from(p11[0]) * w11
+            + 32768)
+            >> 16) as u8,
+        ((u32::from(p00[1]) * w00
+            + u32::from(p10[1]) * w10
+            + u32::from(p01[1]) * w01
+            + u32::from(p11[1]) * w11
+            + 32768)
+            >> 16) as u8,
+        ((u32::from(p00[2]) * w00
+            + u32::from(p10[2]) * w10
+            + u32::from(p01[2]) * w01
+            + u32::from(p11[2]) * w11
+            + 32768)
+            >> 16) as u8,
+        ((u32::from(p00[3]) * w00
+            + u32::from(p10[3]) * w10
+            + u32::from(p01[3]) * w01
+            + u32::from(p11[3]) * w11
+            + 32768)
+            >> 16) as u8,
+    ]
 }
 
 /// Applies `Crop`, `Fill`, or `Fit` from `src` into `dst` supporting both `BGRA_4444_8u` and

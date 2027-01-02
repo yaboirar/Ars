@@ -206,7 +206,23 @@ pub struct AeSuites {
     pub panel: Option<*const AEGP_PanelSuite1>,
     pub utility: Option<*const AEGP_UtilitySuite5>,
     pub rq_item: Option<*const AEGP_RQItemSuite3>,
+    pub item: Option<*const AEGP_ItemSuite8>,
+    pub comp: Option<*const AEGP_CompSuite7>,
+    pub layer: Option<*const AEGP_LayerSuite7>,
     acquired: Vec<AcquiredSuite>,
+}
+
+/// Pure-C AE selection & playhead snapshot (zero ExtendScript, ~2 microseconds, never
+/// interrupts Type Tool text editing or selection).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AeFastState {
+    pub available: bool,
+    pub active_item: usize,
+    pub num_layers: i32,
+    pub active_layer: usize,
+    pub active_layer_is_text: bool,
+    pub comp_time_val: i64,
+    pub comp_time_scale: u32,
 }
 
 unsafe fn acquire_raw(
@@ -269,12 +285,21 @@ impl AeSuites {
             .map(|p| p as *const AEGP_UtilitySuite5);
         let rq_item = try_get(kAEGPRQItemSuite, kAEGPRQItemSuiteVersion3 as i32)
             .map(|p| p as *const AEGP_RQItemSuite3);
+        let item = try_get(kAEGPItemSuite, kAEGPItemSuiteVersion8 as i32)
+            .map(|p| p as *const AEGP_ItemSuite8);
+        let comp = try_get(kAEGPCompSuite, kAEGPCompSuiteVersion7 as i32)
+            .map(|p| p as *const AEGP_CompSuite7);
+        let layer = try_get(kAEGPLayerSuite, kAEGPLayerSuiteVersion7 as i32)
+            .map(|p| p as *const AEGP_LayerSuite7);
 
         log_line(&format!(
-            "Suites ready: util={} rq={} panel={}",
+            "Suites ready: util={} rq={} panel={} item={} comp={} layer={}",
             utility.is_some(),
             rq_item.is_some(),
             panel.is_some(),
+            item.is_some(),
+            comp.is_some(),
+            layer.is_some(),
         ));
 
         Ok(Self {
@@ -286,6 +311,9 @@ impl AeSuites {
             panel,
             utility,
             rq_item,
+            item,
+            comp,
+            layer,
             acquired,
         })
     }
@@ -301,6 +329,69 @@ impl AeSuites {
         } else {
             0
         }
+    }
+
+    /// Pure-C check for active item, layer count, and active layer (including whether it is a
+    /// Text layer) without calling `AEGP_ExecuteScript` — never exits Type Tool text editing.
+    pub unsafe fn fast_ui_state(&self) -> AeFastState {
+        let (Some(item_s), Some(comp_s), Some(layer_s)) = (self.item, self.comp, self.layer) else {
+            return AeFastState::default();
+        };
+        let mut out = AeFastState {
+            available: true,
+            ..AeFastState::default()
+        };
+        let Some(get_active_item) = (unsafe { (*item_s).AEGP_GetActiveItem }) else {
+            return out;
+        };
+        let mut item_h: AEGP_ItemH = ptr::null_mut();
+        if unsafe { get_active_item(&mut item_h) } != kA_Err_NONE || item_h.is_null() {
+            return out;
+        }
+        out.active_item = item_h as usize;
+
+        if let Some(get_type) = unsafe { (*item_s).AEGP_GetItemType } {
+            let mut item_type: AEGP_ItemType = 0;
+            if unsafe { get_type(item_h, &mut item_type) } == kA_Err_NONE
+                && item_type == AEGP_ItemType_COMP as AEGP_ItemType
+            {
+                if let Some(get_time) = unsafe { (*item_s).AEGP_GetItemCurrentTime } {
+                    let mut ct = A_Time { value: 0, scale: 1 };
+                    if unsafe { get_time(item_h, &mut ct) } == kA_Err_NONE {
+                        out.comp_time_val = ct.value as i64;
+                        out.comp_time_scale = ct.scale;
+                    }
+                }
+                if let Some(get_comp) = unsafe { (*comp_s).AEGP_GetCompFromItem } {
+                    let mut comp_h: AEGP_CompH = ptr::null_mut();
+                    if unsafe { get_comp(item_h, &mut comp_h) } == kA_Err_NONE && !comp_h.is_null()
+                    {
+                        if let Some(get_num) = unsafe { (*layer_s).AEGP_GetCompNumLayers } {
+                            let mut num: A_long = 0;
+                            if unsafe { get_num(comp_h, &mut num) } == kA_Err_NONE {
+                                out.num_layers = num;
+                            }
+                        }
+                        if let Some(get_active_ly) = unsafe { (*layer_s).AEGP_GetActiveLayer } {
+                            let mut ly_h: AEGP_LayerH = ptr::null_mut();
+                            if unsafe { get_active_ly(&mut ly_h) } == kA_Err_NONE && !ly_h.is_null()
+                            {
+                                out.active_layer = ly_h as usize;
+                                if let Some(get_obj) = unsafe { (*layer_s).AEGP_GetLayerObjectType }
+                                {
+                                    let mut obj_type: AEGP_ObjectType = 0;
+                                    if unsafe { get_obj(ly_h, &mut obj_type) } == kA_Err_NONE {
+                                        out.active_layer_is_text =
+                                            obj_type == AEGP_ObjectType_TEXT as AEGP_ObjectType;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Pure-C check returning `true` while After Effects is actively rendering in Render Queue,

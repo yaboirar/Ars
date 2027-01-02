@@ -1379,9 +1379,13 @@ pub fn discover_premiere_pro_with_sources(
     found.sort_by(|a, b| {
         let rank = |inst: &PremiereInstallation| -> u8 {
             let l = inst.label.to_ascii_lowercase();
-            if l.contains("mediacore 7.0") {
+            let p = inst.plugin_dir.to_string_lossy().to_ascii_lowercase();
+            if (p.contains("7.0") && p.contains("mediacore"))
+                || l.contains("mediacore 7.0")
+                || l == "premiere pro & media encoder"
+            {
                 0
-            } else if l.contains("mediacore") {
+            } else if p.contains("mediacore") || l.contains("mediacore") {
                 1
             } else {
                 2
@@ -1569,8 +1573,17 @@ mod win_reg {
 fn registry_ae_plugin_dirs() -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
     win_reg::enum_hklm_subkeys("SOFTWARE\\Adobe\\After Effects", |ver, sub| {
-        let dir = win_reg::path_from_sz(sub, "PluginInstallPath")
-            .or_else(|| win_reg::path_from_sz(sub, "InstallPath").map(|p| p.join("Plug-ins")));
+        let dir = win_reg::path_from_sz(sub, "PluginInstallPath").or_else(|| {
+            win_reg::path_from_sz(sub, "InstallPath").and_then(|p| {
+                let direct = p.join("Plug-ins");
+                if direct.is_dir() {
+                    Some(direct)
+                } else {
+                    let sf = p.join("Support Files").join("Plug-ins");
+                    sf.is_dir().then_some(sf)
+                }
+            })
+        });
         if let Some(dir) = dir
             && dir.is_dir()
         {

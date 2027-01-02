@@ -16,7 +16,9 @@ use crate::pr_host::{
     query_pixel_layout, read_locked_handle_bytes, register_premiere_pixel_formats,
     write_locked_handle_in_place,
 };
-use crate::sub_render::{cached_font, composite_subtitle, find_active_text, rasterize_subtitle};
+use crate::sub_render::{
+    cached_font_stack, composite_subtitle, find_active_text, rasterize_subtitle,
+};
 use ars::media::sub_cues::{self, SubCue};
 use premiere_sys::{
     A_char, A_long, PF_ChangeFlag_CHANGED_VALUE, PF_Cmd, PF_Cmd_ABOUT,
@@ -526,6 +528,11 @@ unsafe fn get_flattened_sequence_data(
 }
 
 unsafe fn sequence_setdown(in_data: *mut PF_InData, out_data: *mut PF_OutData) -> PF_Err {
+    if let Some(id) = unsafe { get_filter_instance_id(in_data) }
+        && let Some(map) = INSTANCE_SUB_PATHS.get()
+    {
+        map.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+    }
     let h = unsafe { (*in_data).sequence_data };
     if !h.is_null() {
         unsafe { dispose_handle(in_data, h) };
@@ -671,7 +678,7 @@ unsafe fn render_frame(
     let Some(text) = find_active_text(&cues, t_secs) else {
         return PF_Err_NONE;
     };
-    let Some(font) = cached_font() else {
+    let Some(font) = cached_font_stack() else {
         return PF_Err_NONE;
     };
 

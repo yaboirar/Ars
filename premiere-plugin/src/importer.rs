@@ -231,6 +231,8 @@ unsafe fn on_init(std_parms: *mut imStdParms, info: *mut imImportInfoRec) -> i32
         (*info).canCalcSizes = 0;
         (*info).avoidAudioConform = 0;
     }
+    ars::media::vram_cache::set_logger(log_line);
+    sweep_stale_pr_temps();
     log_line("ArsPremiere Importer initialized");
     imNoErr
 }
@@ -424,7 +426,11 @@ unsafe fn on_get_info8(
             (*info).vidInfo.depth = 32;
             (*info).vidInfo.subType = PrPixelFormat_PrPixelFormat_BGRA_4444_8u;
             (*info).vidInfo.fieldType = 0; // progressive
-            (*info).vidInfo.alphaType = alphaOpaque;
+            (*info).vidInfo.alphaType = if meta.has_alpha {
+                alphaStraight
+            } else {
+                alphaOpaque
+            };
             (*info).vidInfo.isStill = 0;
             (*info).vidInfo.noDuration = 0;
             (*info).vidInfo.pixelAspectNum = 1;
@@ -525,10 +531,6 @@ unsafe fn on_get_source_video(rec: *mut imSourceVideoRec) -> i32 {
     let secs = (in_time as f64 / ticks_per_sec.max(1) as f64).max(0.0);
     let frame_idx = (secs * meta.fps()).round().max(0.0) as u32;
 
-    let Some(bgra) = inst.media.decode_video_frame(frame_idx) else {
-        return imOtherErr;
-    };
-
     let Some(create_ppix) = (unsafe { (*inst.ppix_creator).CreatePPix }) else {
         return imOtherErr;
     };
@@ -571,19 +573,14 @@ unsafe fn on_get_source_video(rec: *mut imSourceVideoRec) -> i32 {
     if pix_err != 0
         || rb_err != 0
         || !unsafe {
-            copy_bgra_top_down_to_ppix(
-                &bgra,
-                dst_pixels.cast::<u8>(),
-                w as usize,
-                h as usize,
-                rowbytes,
-            )
+            inst.media
+                .decode_video_frame_to_ppix(frame_idx, dst_pixels.cast::<u8>(), rowbytes)
         }
     {
         if let Some(dispose) = unsafe { (*inst.ppix_suite).Dispose } {
             let _ = unsafe { dispose(ppix) };
         }
-        return imMemErr;
+        return imOtherErr;
     }
 
     unsafe {
@@ -642,6 +639,7 @@ mod tests {
         let meta = PrMediaMeta {
             path: PathBuf::from("multi.mkv"),
             has_video: true,
+            has_alpha: false,
             width: 1920,
             height: 1080,
             fps_num: 24000,
